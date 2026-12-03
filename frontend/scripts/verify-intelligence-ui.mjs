@@ -231,3 +231,29 @@ assert(render(StructuredAnswerCard,{payload:oldPayload}).includes('What the evid
 const metricPayload={...structuredPayload,answer:{answer_type:'metric',summary:'Recorded public views.',metrics:[{slot:'content_1',name:'views',availability:'confirmed',value:0},{slot:'content_2',name:'views',availability:'unavailable',value:null}],evidence:[],limitations:[]}};
 const metricCard=render(StructuredAnswerCard,{payload:metricPayload});assert(metricCard.includes('>0<')&&metricCard.includes('Unavailable'));
 console.log('Chat answer contracts passed: explanation first, collapsed sources and caveats, escaped excerpts, actual timestamp ranges, honest observations, legacy compatibility and missing-versus-zero metrics.');
+
+// Observability uses stored counters and timings without inventing cost or live health.
+const {observabilityFixture}=await import('./observability-fixture.mjs');
+const telemetry=observabilityFixture();
+const {OperationCoverage,RunInspection,UsagePanel,SummaryCards}=load(path.join(sourceRoot,'components/CostDashboard.tsx'));
+const latencyCoverage=render(OperationCoverage,{metrics:telemetry});
+assert(latencyCoverage.includes('Pricing coverage')&&latencyCoverage.includes('Latency by stage'));
+assert(latencyCoverage.includes('9.32 s')&&latencyCoverage.includes('Semantic analysis'));
+assert(latencyCoverage.includes('100%')&&latencyCoverage.includes('Samples'));
+assert(!latencyCoverage.includes('4 samples / mean')&&!latencyCoverage.includes('Operation mix and daily reported activity'));
+const usageChart=render(UsagePanel,{metrics:telemetry});assert(usageChart.includes('6,803')&&usageChart.includes('946')&&usageChart.includes('Operation mix')&&usageChart.includes('Recent activity'));
+assert(!usageChart.includes('<pre'));
+const inspected=render(RunInspection,{run:telemetry.runs[0]});
+assert(inspected.includes('Cost breakdown')&&inspected.includes('Output + thinking')&&inspected.includes('synthetic-pricing-1'));
+assert(!inspected.includes('Inference estimate:')&&!inspected.includes('actual provider invocations'));
+assert(!/<details[^>]*\bopen\b/.test(inspected));
+const incomplete=structuredClone(telemetry);incomplete.totals.estimated_cost_usd=null;incomplete.totals.priced_subtotal_usd='0';incomplete.totals.cost_status='unavailable';incomplete.totals.pricing_coverage=null;incomplete.totals.verified_pricing_coverage=null;
+const unknownSummary=render(SummaryCards,{metrics:incomplete,averages:{retrieval:null,llm:null}});
+assert(unknownSummary.includes('Unavailable')&&!unknownSummary.includes('$0.00'));
+assert(render(OperationCoverage,{metrics:incomplete}).includes('Not measured'));
+const partial=structuredClone(incomplete);partial.totals.cost_status='partial';partial.totals.priced_subtotal_usd='.0044059';
+assert(render(SummaryCards,{metrics:partial,averages:{retrieval:450,llm:9320}}).includes('Partial inference estimate'));
+const zeroRun=render(RunInspection,{run:telemetry.runs[1]});assert(zeroRun.includes('$0.00')&&zeroRun.includes('0 model calls'));
+const hostile=structuredClone(telemetry.runs[0]);hostile.llm_model='<script>untrusted</script>';
+assert(!render(RunInspection,{run:hostile}).includes('<script>'));
+console.log('Observability UI contracts passed: stored coverage, independent timing samples, token/activity charts, preserved pricing provenance, unknown/partial/zero costs, closed audit details and escaped metadata.');

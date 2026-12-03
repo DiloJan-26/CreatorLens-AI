@@ -114,9 +114,9 @@ export function CostDashboard() {
         <div className="engineering-meta flex flex-wrap gap-3 justify-between items-center">
           <p className="muted text-sm">
             {projectId
-              ? `Active project ${shortId(projectId)}`
+              ? `Project ${shortId(projectId)}`
               : "Global summary"}{" "}
-            / Stored observations only
+            / Recorded telemetry
           </p>
           {isLoading ? (
             <span role="status" className="muted text-sm">
@@ -164,7 +164,7 @@ export function CostDashboard() {
   );
 }
 
-function SummaryCards({
+export function SummaryCards({
   metrics,
   averages,
 }: {
@@ -175,26 +175,26 @@ function SummaryCards({
     {
       label: "Application operations",
       value: formatInteger(metrics.totals.total_operations ?? metrics.totals.event_count),
-      note: `${metrics.totals.model_invocations ?? 0} reported model invocations / ${metrics.runs.length} recent runs`,
+      note: `${formatInteger(metrics.totals.model_invocations)} model ${metrics.totals.model_invocations === 1 ? "call" : "calls"} / ${metrics.runs.length} recent runs`,
     },
     {
-      label: "Reported token subtotal",
+      label: "Reported tokens",
       value: formatInteger(metrics.totals.total_tokens),
       note: `${formatInteger(metrics.totals.input_tokens)} in · ${formatInteger(metrics.totals.output_tokens)} out`,
     },
     {
       label: metrics.totals.cost_status === "partial" ? "Partial inference estimate" : "Inference estimate",
-      value: formatCost(metrics.totals.estimated_cost_usd ?? metrics.totals.priced_subtotal_usd ?? null),
+      value: formatCost(metrics.totals.estimated_cost_usd ?? (metrics.totals.cost_status === "partial" ? metrics.totals.priced_subtotal_usd ?? null : null)),
       note:
         metrics.totals.cost_status === "partial" ? "Partial subtotal / incomplete pricing" : metrics.totals.estimated_cost_usd === null
           ? "Estimate unavailable / inspect coverage"
           : "Paid-tier equivalent / not actual billing",
     },
     {
-      label: "Mean Gemini inference latency",
+      label: "Mean model latency",
       value:
         averages.llm === null ? "Unavailable" : formatDuration(averages.llm),
-      note: `${metrics.analytics?.latencies?.gemini_inference?.samples ?? 0} invocation samples / ${formatDuration(averages.retrieval)} retrieval · ${formatDuration(averages.llm)} LLM`,
+      note: `${formatInteger(metrics.analytics?.latencies?.gemini_inference?.samples)} inference ${metrics.analytics?.latencies?.gemini_inference?.samples === 1 ? "sample" : "samples"}`,
     },
   ];
 
@@ -217,85 +217,23 @@ function SummaryCards({
   );
 }
 
-function UsagePanel({
-  metrics,
-  averages,
-}: {
-  metrics: CostMetricsResponse;
-  averages: { retrieval: number | null; llm: number | null };
-}) {
-  const totalTokens = metrics.totals.input_tokens != null && metrics.totals.output_tokens != null ? metrics.totals.input_tokens + metrics.totals.output_tokens : 0;
-  const inputShare = totalTokens > 0 ? (metrics.totals.input_tokens ?? 0) / totalTokens : null;
-  const outputShare = totalTokens > 0 ? (metrics.totals.output_tokens ?? 0) / totalTokens : null;
-
-  return (
-    <section className="usage-panel rounded-3xl border border-slate-200 bg-white p-6 shadow-sm sm:p-7">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-teal-700">
-            Usage signals
-          </p>
-          <h2 className="mt-2 text-xl font-semibold">Reported token mix and separate timing populations</h2>
-        </div>
-        <p className="text-xs text-slate-500">
-          Based on available persisted observations
-        </p>
-      </div>
-      <div className="mt-6 grid gap-8 md:grid-cols-2">
-        <div>
-          <SignalBar
-            label="Input tokens"
-            value={formatInteger(metrics.totals.input_tokens)}
-            share={inputShare}
-          />
-          <SignalBar
-            label="Output tokens"
-            value={formatInteger(metrics.totals.output_tokens)}
-            share={outputShare}
-          />
-        </div>
-        <div>
-          <SignalBar
-            label="Average retrieval"
-            value={formatDuration(averages.retrieval)}
-            share={null}
-          />
-          <SignalBar
-            label="Average LLM generation"
-            value={formatDuration(averages.llm)}
-            share={null}
-          />
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function SignalBar({
-  label,
-  value,
-  share,
-}: {
-  label: string;
-  value: string;
-  share: number | null;
-}) {
-  const bounded = share === null ? 0 : Math.min(Math.max(share, 0), 1);
-
-  return (
-    <div className="mb-5 last:mb-0" data-signal={label}>
-      <div className="mb-2 flex items-center justify-between gap-3 text-sm">
-        <span className="font-medium text-slate-700">{label}</span>
-        <span className="font-mono text-xs text-slate-500">{value}</span>
-      </div>
-      {share !== null && <div className="h-2 overflow-hidden rounded-full bg-slate-100">
-        <div
-          className="h-full rounded-full bg-teal-500"
-          style={{ width: `${bounded * 100}%` }}
-        />
-      </div>}
-    </div>
-  );
+export function UsagePanel({ metrics }: { metrics: CostMetricsResponse; averages?: { retrieval: number | null; llm: number | null } }) {
+  const input = metrics.totals.input_tokens;
+  const output = metrics.totals.output_tokens;
+  const total = input != null && output != null ? input + output : null;
+  const operations = Object.entries(metrics.analytics?.operations ?? {}).filter(([, count]) => Number.isFinite(count) && count >= 0);
+  const operationTotal = operations.reduce((sum, [, count]) => sum + count, 0);
+  const days = [...(metrics.analytics?.daily ?? [])].sort((a, b) => a.date.localeCompare(b.date)).slice(-7);
+  const dailyMax = Math.max(1, ...days.flatMap(day => [day.operations, day.model_invocations]));
+  return <section className="observability-panel" aria-label="Token usage and activity">
+    <PanelTitle icon="tokens" title="Token usage" detail="Reported categories" />
+    <div className="obs-token-values"><div><span className="obs-key obs-input">Input</span><strong>{formatInteger(input)}</strong></div><div><span className="obs-key obs-output">Output</span><strong>{formatInteger(output)}</strong></div></div>
+    {total != null && total > 0 ? <div className="obs-token-track" role="img" aria-label={`${input} input tokens and ${output} output tokens`}><span className="obs-token-input" style={{width:`${input! / total * 100}%`}}/><span className="obs-token-output" style={{width:`${output! / total * 100}%`}}/></div> : <p className="obs-empty-inline">{total === 0 ? "No tokens recorded" : "Token split not reported"}</p>}
+    <div className="obs-section-heading"><h3>Operation mix</h3><span>{operations.length ? `${formatInteger(operationTotal)} recorded` : "Not recorded"}</span></div>
+    {operations.length ? <div className="obs-operation-list">{operations.map(([name, count]) => <div key={name}><span>{operationLabel(name)}</span><div className="obs-mini-track"><span style={{width:`${operationTotal ? count / operationTotal * 100 : 0}%`}}/></div><strong>{formatInteger(count)}</strong></div>)}</div> : <p className="obs-empty-inline">No operation breakdown recorded.</p>}
+    <div className="obs-section-heading"><h3>Recent activity</h3><span>UTC / recorded days</span></div>
+    {days.length ? <><div className="obs-activity-chart" role="img" aria-label="Daily application operations and model calls">{days.map(day => <div className="obs-activity-day" key={day.date} title={`${day.date}: ${day.operations} operations, ${day.model_invocations} model calls`}><div className="obs-activity-bars"><span className="obs-activity-operations" style={{height:`${day.operations / dailyMax * 100}%`}}/><span className="obs-activity-calls" style={{height:`${day.model_invocations / dailyMax * 100}%`}}/></div><span>{day.date.slice(5)}</span><span className="sr-only">{day.operations} operations; {day.model_invocations} model calls</span></div>)}</div><div className="obs-chart-legend"><span className="obs-key obs-input">Operations</span><span className="obs-key obs-output">Model calls</span></div></> : <p className="obs-empty-inline">No activity recorded.</p>}
+  </section>;
 }
 
 function RunHistory({
@@ -331,7 +269,7 @@ function RunHistory({
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <p className="truncate text-sm font-semibold">
-                    {run.operation_type?.replaceAll("_", " ") ?? friendlyPrompt(run.prompt_name)}
+                    {run.operation_type ? operationLabel(run.operation_type) : friendlyPrompt(run.prompt_name)}
                   </p>
                   <p className="mt-1 truncate text-xs text-slate-500">
                     {run.llm_model}
@@ -358,175 +296,41 @@ function RunHistory({
   );
 }
 
-function RunInspection({ run }: { run: LlmRunSummary | null }) {
-  if (!run) {
-    return (
-      <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-        <p className="text-xs font-semibold uppercase tracking-[0.16em] text-teal-700">
-          Inspection
-        </p>
-        <h2 className="mt-2 text-xl font-semibold">Run telemetry</h2>
-        <div className="mt-5">
-          <EmptyState text="Select a run to inspect its telemetry." />
-        </div>
-      </section>
-    );
-  }
-
-  const sourceEntries = Object.entries(run.source_balance).filter(
-    ([, value]) => typeof value === "number",
-  ) as [string, number][];
-
-  return (
-    <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="mb-4 space-y-2 text-sm">
-        <p>{run.operation_type?.replaceAll("_", " ") ?? "Legacy operation / classification unavailable"}</p>
-        <p>{run.provider_invocation_count == null ? "Historical invocation count unknown" : `${run.provider_invocation_count} ${run.execution_mode === "runtime" ? "actual provider invocations" : "recorded invocation markers"}`} / {run.execution_mode ?? "legacy mode unknown"}</p>
-        <p>End-to-end: {formatDuration(run.end_to_end_latency_ms ?? null)} / context: {formatDuration(run.context_latency_ms ?? null)}</p>
-        {run.cost_events?.map((event,index) => <div className="rounded-lg border p-3" key={index}>
-          <strong>Inference estimate: {event.estimate_details?.status ?? "legacy estimate / identity unverified"}</strong>
-          <p>{formatCost(event.estimated_cost_usd)} / {event.estimate_details?.service_tier ?? "tier unknown"} / {event.estimate_details?.policy_version ?? "historical policy unknown"}</p>
-          {Object.entries(event.estimate_details?.components ?? {}).map(([name,value]) => <p key={name}>{name.replaceAll("_", " ")}: {formatCost(value)}</p>)}
-          <p>{event.estimate_details?.reason ?? "Historical estimate retained without recalculation."}</p>
-        </div>)}
-        <details><summary>Usage categories and estimate provenance</summary>
-          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all text-xs">{JSON.stringify({usage: run.telemetry?.usage ?? null, estimates: run.cost_events ?? []}, null, 2)}</pre>
-        </details>
-      </div>
-      <p className="text-xs font-semibold uppercase tracking-[0.16em] text-teal-700">
-            Inspection
-          </p>
-          <h2 className="mt-2 text-xl font-semibold">Run telemetry</h2>
-        </div>
-        <span className="font-mono text-[14px] text-slate-500">
-          {shortId(run.id)}
-        </span>
-      </div>
-
-      <div className="telemetry-grid mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        <TelemetryValue label="Provider" value={run.llm_provider} />
-        <TelemetryValue label="Model" value={run.llm_model} />
-        <TelemetryValue
-          label="Prompt"
-          value={
-            run.prompt_name
-              ? `${run.prompt_name} · v${run.prompt_version ?? "Unavailable"}`
-              : "Unavailable"
-          }
-        />
-        <TelemetryValue
-          label="Input tokens"
-          value={formatNullableInteger(run.input_tokens)}
-        />
-        <TelemetryValue
-          label="Output tokens"
-          value={formatNullableInteger(run.output_tokens)}
-        />
-        <TelemetryValue
-          label="Total tokens"
-          value={formatNullableInteger(run.total_tokens)}
-        />
-        <TelemetryValue
-          label="Retrieval latency"
-          value={formatDuration(run.retrieval_latency_ms)}
-        />
-        <TelemetryValue
-          label="LLM latency"
-          value={formatDuration(run.llm_latency_ms)}
-        />
-        <TelemetryValue
-          label="Retrieved chunks"
-          value={formatNullableInteger(run.retrieved_chunk_count)}
-        />
-      </div>
-
-      <details className="technical-details">
-        <summary>Retrieval balance & reliability signals</summary>
-        <div className="run-reliability grid gap-6">
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-slate-500">
-              Retrieval balance
-            </h3>
-            <div className="mt-3 space-y-2">
-              {sourceEntries.map(([source, count]) => (
-                <div
-                  key={source}
-                  className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm"
-                >
-                  <span>{friendlyLabel(source)}</span>
-                  <span className="font-mono text-xs text-slate-500">
-                    {count} chunks
-                  </span>
-                </div>
-              ))}
-              {sourceEntries.length === 0 ? (
-                <EmptyState text="Source balance is unavailable." compact />
-              ) : null}
-            </div>
-          </div>
-
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-slate-500">
-              Reliability signals
-            </h3>
-            <div className="mt-3 grid gap-2 sm:grid-cols-2">
-              <SignalPill
-                label="LangSmith trace"
-                value={Boolean(run.langsmith_trace_id)}
-              />
-              <SignalPill label="Extraction cache hit" value={run.cache_hit} />
-              <SignalPill label="Extraction cache miss" value={run.cache_miss} />
-              <SignalPill
-                label="Embedding reused"
-                value={run.embedding_reused}
-              />
-              <SignalPill
-                label="Transcript fallback"
-                value={run.transcript_fallback_used}
-              />
-              <SignalPill
-                label="Error"
-                value={run.error_code ? true : false}
-                trueLabel={run.error_code ?? "Recorded"}
-                falseLabel="None"
-                invert
-              />
-            </div>
-          </div>
-        </div>
-      </details>
-      <details className="technical-details">
-        <summary>Provider & trace identifiers</summary>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <TelemetryValue
-            label="Transcript provider"
-            value={run.transcript_provider ?? "Unavailable"}
-            plain
-          />
-          <TelemetryValue
-            label="LangSmith trace ID"
-            value={run.langsmith_trace_id ?? "Unavailable"}
-            plain
-            mono
-          />
-          <TelemetryValue
-            label="Session ID"
-            value={run.session_id ?? "Unavailable"}
-            plain
-            mono
-          />
-          <TelemetryValue
-            label="Retrieval run ID"
-            value={run.retrieval_run_id ?? "Unavailable"}
-            plain
-            mono
-          />
-        </div>
-      </details>
-    </section>
-  );
+export function RunInspection({ run }: { run: LlmRunSummary | null }) {
+  if (!run) return <section className="observability-panel"><PanelTitle icon="target" title="Run inspector"/><EmptyState text="Select an operation to inspect."/></section>;
+  const sourceEntries = Object.entries(run.source_balance ?? {}).filter(([, value]) => typeof value === "number") as [string, number][];
+  const usage = run.telemetry?.usage ?? {};
+  const timings = [["Context",run.context_latency_ms],["Retrieval",run.retrieval_latency_ms],["Model",run.llm_latency_ms],["End-to-end",run.end_to_end_latency_ms]] as const;
+  return <section className="observability-panel obs-run-inspector" aria-label="Selected run telemetry">
+    <PanelTitle icon="target" title="Run inspector" detail={shortId(run.id)}/>
+    <div className="obs-run-heading"><h3>{run.operation_type ? operationLabel(run.operation_type) : friendlyPrompt(run.prompt_name)}</h3><RunState run={run}/></div>
+    <div className="obs-run-tags"><span>{run.provider_invocation_count == null ? "Calls not recorded" : `${run.provider_invocation_count} ${run.execution_mode === 'runtime' ? (run.provider_invocation_count === 1 ? 'model call' : 'model calls') : 'invocation markers'}`}</span><span>{run.execution_mode ?? "Mode not recorded"}</span></div>
+    <dl className="obs-run-identity"><div><dt>Provider</dt><dd>{run.llm_provider}</dd></div><div><dt>Model</dt><dd>{run.llm_model}</dd></div><div><dt>Prompt</dt><dd>{run.prompt_name ?? "Not recorded"}{run.prompt_version ? ` / v${run.prompt_version}` : ""}</dd></div></dl>
+    <div className="obs-run-timings">{timings.map(([name, value]) => <div key={name}><span>{name}</span><strong>{formatDuration(value ?? null)}</strong></div>)}</div>
+    <div className="obs-run-tokens"><span>Input <strong>{formatInteger(run.input_tokens)}</strong></span><span>Output <strong>{formatInteger(run.output_tokens)}</strong></span><span>Retrieved <strong>{formatInteger(run.retrieved_chunk_count)}</strong></span></div>
+    <div className="obs-section-heading"><h3>Cost breakdown</h3><span>USD estimate</span></div>
+    {run.cost_events?.length ? run.cost_events.map((event, index) => {
+      const estimate = event.estimate_details;
+      const partial = estimate?.status === "partial";
+      const value = event.estimated_cost_usd ?? (partial ? estimate?.priced_subtotal_usd ?? null : null);
+      return <div className="obs-cost-card" key={index}>
+        <div className="obs-cost-heading"><strong>{formatCost(value)}</strong><span className={`obs-badge ${event.estimated_cost_usd != null && estimate?.status === 'estimated' ? 'obs-positive' : 'obs-caution'}`}>{partial ? "Partial estimate" : estimate?.status ? friendlyLabel(estimate.status) : "Unverified estimate"}</span></div>
+        <dl className="obs-cost-components">{Object.entries(estimate?.components ?? {}).map(([name, cost]) => <div key={name}><dt>{({input_cost_usd:"Input",cached_input_cost_usd:"Cached input",output_cost_usd:"Output + thinking"} as Record<string,string>)[name] ?? friendlyLabel(name)}</dt><dd>{formatCost(cost)}</dd></div>)}</dl>
+        <div className="obs-cost-meta"><span>{estimate?.service_tier ?? "Tier not recorded"}</span><span title={estimate?.policy_version}>{estimate?.policy_version ?? "Policy not recorded"}</span></div>
+      </div>;
+    }) : <p className="obs-empty-inline">No stored cost estimate.</p>}
+    <p className="obs-caption">Token estimates / actual provider billing unavailable</p>
+    {run.error_code && <p className="obs-run-error" role="status"><Icon name="evidence" size={14}/>{run.error_code}</p>}
+    <details className="obs-audit-details"><summary>Usage & provenance</summary>
+      <dl className="obs-usage-categories">{[["Cached input",usage.cached_input_tokens],["Thinking",usage.thinking_tokens],["Provider total",usage.provider_total_tokens]].map(([label,value]) => <div key={String(label)}><dt>{String(label)}</dt><dd>{formatInteger(typeof value === 'number' ? value : null)}</dd></div>)}</dl>
+      <pre>{JSON.stringify({usage: run.telemetry?.usage ?? null, estimates:run.cost_events ?? []},null,2)}</pre>
+    </details>
+    <details className="obs-audit-details"><summary>Retrieval & trace</summary>
+      <div className="obs-source-counts">{sourceEntries.map(([source,count]) => <span key={source}>{friendlyLabel(source)} <strong>{count}</strong></span>)}</div>
+      <div className="grid gap-2 sm:grid-cols-2 mt-3"><SignalPill label="Extraction cache" value={run.cache_hit}/><SignalPill label="Embedding reused" value={run.embedding_reused}/></div>
+      <div className="grid gap-3 mt-3"><TelemetryValue label="LangSmith trace" value={run.langsmith_trace_id ?? "Not recorded"} plain mono/><TelemetryValue label="Session" value={run.session_id ?? "Not recorded"} plain mono/><TelemetryValue label="Retrieval run" value={run.retrieval_run_id ?? "Not recorded"} plain mono/></div>
+    </details>
+  </section>;
 }
 
 function TelemetryValue({
@@ -575,7 +379,7 @@ function SignalPill({
   falseLabel?: string;
   invert?: boolean;
 }) {
-  const state = value === null ? "unknown" : value ? "true" : "false";
+  const state = value == null ? "unknown" : value ? "true" : "false";
   const positive = invert ? state === "false" : state === "true";
   const labelValue =
     state === "unknown" ? "Unavailable" : value ? trueLabel : falseLabel;
@@ -703,7 +507,7 @@ function DashboardSkeleton() {
 }
 
 function formatCost(value: NumericValue | null): string {
-  if (value === null) {
+  if (value == null || (typeof value === "string" && !value.trim())) {
     return "Unavailable";
   }
 
@@ -721,8 +525,8 @@ function formatCost(value: NumericValue | null): string {
 }
 
 function formatDuration(value: number | null): string {
-  if (value === null) {
-    return "Unavailable";
+  if (value == null || !Number.isFinite(value) || value < 0) {
+    return "\u2014";
   }
 
   if (value < 1000) {
@@ -732,13 +536,9 @@ function formatDuration(value: number | null): string {
   return `${(value / 1000).toFixed(2)} s`;
 }
 
-function formatInteger(value: number | null): string {
-  if (value === null) return "Unavailable";
+function formatInteger(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "Unavailable";
   return new Intl.NumberFormat("en-US").format(value);
-}
-
-function formatNullableInteger(value: number | null): string {
-  return value === null ? "Unavailable" : formatInteger(value);
 }
 
 function formatDate(value: string): string {
@@ -774,18 +574,32 @@ function errorMessage(error: unknown): string {
 }
 
 
-function OperationCoverage({metrics}: {metrics: CostMetricsResponse}) {
-  const totals = metrics.totals;
-  return <section className="rounded-2xl border border-slate-200 bg-white p-5 text-sm space-y-3">
-    <h2 className="font-semibold">Pricing coverage and timing populations</h2>
-    <p>{totals.priced_inference_events ?? 0} of {totals.inference_events ?? 0} inference events with stored estimates; {totals.unpriced_inference_events ?? 0} unpriced. Status: {totals.cost_status ?? "legacy unknown"}.</p>
-    <p>{totals.deterministic_operations ?? 0} deterministic operations / {totals.legacy_invocation_unknown ?? 0} historical operations with unknown invocation counts. Token totals are sums of reported categories; inspect each operation for usage completeness.</p>
-    <p>{totals.legacy_estimate_events ?? 0} historical estimates lack verified pricing provenance. Verified policy coverage: {totals.verified_pricing_coverage == null ? "Not measured" : `${Math.round(totals.verified_pricing_coverage * 100)}%`}.</p>
-    <p>Estimated paid-tier equivalent only. Actual billed cost unavailable. Missing prices, partial usage and unresolved tiers remain unknown.</p>
-    <div className="grid gap-3 sm:grid-cols-2">{Object.entries(metrics.analytics?.latencies ?? {}).map(([name,value]) => <div key={name} className="rounded-lg border p-3">
-      <strong>{name.replaceAll("_", " ")}</strong><p>{value.samples} samples / mean {formatDuration(value.mean_ms)} / p50 {formatDuration(value.p50_ms)} / p95 {formatDuration(value.p95_ms)}</p>
-    </div>)}</div>
-    <details><summary>Operation mix and daily reported activity</summary><pre className="mt-2 overflow-auto whitespace-pre-wrap break-all text-xs">{JSON.stringify({operations:metrics.analytics?.operations,daily:metrics.analytics?.daily},null,2)}</pre></details>
-    <p className="text-slate-600">{metrics.analytics?.latency_policy}</p>
-  </section>;
+export function OperationCoverage({metrics}: {metrics: CostMetricsResponse}) {
+  const totals=metrics.totals;
+  const coverage=totals.pricing_coverage;
+  const percent=coverage != null && Number.isFinite(coverage) ? Math.round(coverage*100) : null;
+  const latencies=Object.entries(metrics.analytics?.latencies ?? {});
+  const maxMean=Math.max(1,...latencies.map(([,value]) => value.mean_ms ?? 0));
+  return <div className="obs-health-grid">
+    <section className="observability-panel obs-pricing-coverage" aria-label="Pricing coverage">
+      <PanelTitle icon="shield" title="Pricing coverage" detail={friendlyLabel(totals.cost_status ?? "Not recorded")}/>
+      <div className="obs-coverage-overview"><div className="obs-coverage-ring" role="img" aria-label={percent == null ? "Pricing coverage not measured" : `${percent}% of inference events have stored estimates`} style={{background:percent == null ? 'var(--surface-muted)' : `conic-gradient(var(--accent) ${Math.max(0,Math.min(100,percent))}%, var(--surface-muted) 0)`}}><div><strong>{percent == null ? "\u2014" : `${percent}%`}</strong><span>{percent == null ? "\u2014" : "Estimated"}</span></div></div>
+      <div className="obs-coverage-counts"><div><span className="obs-key obs-input">Priced events</span><strong>{formatInteger(totals.priced_inference_events)}</strong></div><div><span className="obs-key obs-warning">Unpriced events</span><strong>{formatInteger(totals.unpriced_inference_events)}</strong></div><div><span>Verified policy</span><strong>{totals.verified_pricing_coverage == null ? "Not measured" : `${Math.round(totals.verified_pricing_coverage*100)}%`}</strong></div></div></div>
+      <div className="obs-coverage-footer"><div><strong>{formatInteger(totals.deterministic_operations)}</strong><span>Deterministic</span></div><div><strong>{formatInteger(totals.legacy_invocation_unknown)}</strong><span>Unknown calls</span></div><div><strong>{formatInteger(totals.legacy_estimate_events)}</strong><span>Unverified estimates</span></div></div>
+      <p className="obs-caption">Estimated paid-tier equivalent / actual billing unavailable</p>
+    </section>
+    <section className="observability-panel obs-latency-panel" aria-label="Latency distributions">
+      <PanelTitle icon="clock" title="Latency by stage" detail="Independent samples"/>
+      {latencies.length ? <div className="obs-table-scroll"><table className="obs-latency-table"><thead><tr><th>Stage</th><th>Mean</th><th>P50</th><th>P95</th><th>Samples</th></tr></thead><tbody>{latencies.map(([name,value]) => <tr key={name} className={value.samples ? '' : 'obs-no-samples'}><th scope="row"><span>{({gemini_inference:'Model inference',semantic_inference:'Semantic analysis',retrieval:'Retrieval',end_to_end:'End-to-end',deterministic_processing:'Deterministic',context_preparation:'Context preparation'} as Record<string,string>)[name] ?? friendlyLabel(name)}</span><div className="obs-latency-track">{value.samples > 0 && value.mean_ms != null && <span style={{width:`${Math.max(0,Math.min(100,value.mean_ms/maxMean*100))}%`}}/>}</div></th><td>{formatDuration(value.mean_ms)}</td><td>{formatDuration(value.p50_ms)}</td><td>{formatDuration(value.p95_ms)}</td><td>{value.samples}</td></tr>)}</tbody></table></div> : <p className="obs-empty-inline">No timing samples recorded.</p>}
+      <p className="obs-caption">Inference excludes deterministic responses / P50 median / P95 tail latency</p>
+      <details className="obs-audit-details"><summary>Measurement policy</summary><p>{metrics.analytics?.latency_policy ?? "Timing policy not recorded."}</p></details>
+    </section>
+  </div>;
+}
+
+function PanelTitle({icon,title,detail}:{icon:string;title:string;detail?:string}) {
+  return <div className="obs-panel-title"><h2><Icon name={icon} size={18}/>{title}</h2>{detail && <span>{detail}</span>}</div>;
+}
+function operationLabel(name:string) {
+  return ({rag_assistant_generation:'RAG assistant',deterministic_metric_answer:'Metric answers',semantic_feature_extraction:'Semantic analysis',diagnostic_generation:'LLM availability checks',legacy_unclassified:'Unclassified'} as Record<string,string>)[name] ?? friendlyLabel(name);
 }
