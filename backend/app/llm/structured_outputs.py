@@ -64,7 +64,14 @@ class RecommendationItem(BaseModel):
     citation_labels: list[str] = Field(default_factory=list)
 
 
+class ExplanationPoint(BaseModel):
+    """A bounded, source-linked interpretation, separate from authoritative decisions."""
+    text: str = Field(min_length=1, max_length=600)
+    citation_labels: list[str] = Field(min_length=1, max_length=4)
+
+
 class MetricAnswer(BaseModel):
+    explanation: list[ExplanationPoint] = Field(default_factory=list, max_length=4)
     objective: str | None = None
     evidence_status: str = "legacy_unverified"
     answer_type: Literal["metric"] = "metric"
@@ -75,6 +82,7 @@ class MetricAnswer(BaseModel):
 
 
 class ComparisonAnswer(BaseModel):
+    explanation: list[ExplanationPoint] = Field(default_factory=list, max_length=4)
     objective: str | None = None
     decision_status: str | None = None
     evidence_status: str = "legacy_unverified"
@@ -103,6 +111,7 @@ class HypotheticalDraft(BaseModel):
 
 
 class RecommendationAnswer(BaseModel):
+    explanation: list[ExplanationPoint] = Field(default_factory=list, max_length=4)
     hypothetical_draft: HypotheticalDraft | None = None
     objective: str | None = None
     evidence_status: str = "legacy_unverified"

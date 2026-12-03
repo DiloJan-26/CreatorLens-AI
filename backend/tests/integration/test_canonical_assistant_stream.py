@@ -51,7 +51,10 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
             if mode=='timeout':raise TimeoutError('Synthetic timeout')
             if mode=='changed':project['content_items'][0]['views']=999999
             payload=expected.model_dump(mode='json')
-            if mode=='generated':payload['key_reasons']=['The cited spoken passage introduces the topic.']
+            if mode=='generated':
+                payload['key_reasons']=['The cited spoken passage introduces the topic.']
+                source=next(e for e in expected.evidence if e.source_type in {'opening','hook','transcript'})
+                payload['explanation']=[dict(text='The inspected passage says "'+source.excerpt+'".',citation_labels=[source.citation_label])]
             return SimpleNamespace(content='bad json' if mode=='malformed' else json.dumps(payload),usage_metadata={'input_tokens':100,'output_tokens':25,'total_tokens':125})
     def llm(**kwargs):
         if mode=='deterministic':raise AssertionError('Deterministic answers must bypass Gemini.')
@@ -66,6 +69,9 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
     if mode=='changed':assert structured[0]['answer']['evidence_status']=='evidence_changed'
     else:assert structured[0]['answer']['winner']==expected.winner
     assert structured[0]['answer']['objective']==expected.objective
+    if mode=='generated':
+        assert structured[0]['answer']['explanation']
+        assert '## Explanation' in counts['messages'][1]['content']
     assert len(counts['messages'])==2 and counts['messages'][1]['role']=='assistant'
     assert sum(name=='done' for name,data in events)==1 and sum(name=='citations' for name,data in events)==1
     assert bool(counts['citations'])==(mode!='changed')

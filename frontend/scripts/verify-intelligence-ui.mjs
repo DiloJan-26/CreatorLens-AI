@@ -210,3 +210,24 @@ assert(evaluationCase.includes('&lt;script&gt;')&&!evaluationCase.includes('<scr
 assert(render(EvaluationCase,{result:evaluation.details[evaluation.runs[0].id].results[1]}).includes('Independent human annotation is pending.'));
 assert(render(EvaluationRunView,{run:{...evaluation.runs[0],status:'FAILED',error_code:'EVALUATION_TIMEOUT'}}).includes('execution time limit'));
 console.log('Evaluation UI contracts passed: unified history, publication empty state, source provenance, separate pass/fail/skip, indicator denominators, honest reference coverage, safe case evidence and execution failure.');
+
+// Generated explanations lead the answer; evidence and audit details are opt-in.
+const {StructuredAnswerCard}=load(path.join(sourceRoot,'components/StructuredAnswerCard.tsx'));
+const structuredPayload={answer:{answer_type:'comparison',objective:'creative_quality',winner:'insufficient_evidence',confidence:0,
+ evidence_status:'source_observations',key_reasons:['The inspected passage includes a greeting.'],
+ explanation:[{text:'The inspected passage introduces the neuroscience series.',citation_labels:['opening-a']}],
+ evidence:[{evidence_id:'source-a',citation_label:'opening-a',slot:'content_1',platform:'youtube',source_type:'opening',start_time:.089,end_time:4.85,
+ claim:'Authoritative stored evidence for this project/content snapshot.',excerpt:'<script>untrusted transcript</script> Welcome to neuroscience.'}],
+ recommendations:[],limitations:['Opening coverage is partial.']},prompt:{name:'comparison_answer',version:'2.1.0'},fallback_used:false,warnings:[]};
+const chatCard=render(StructuredAnswerCard,{payload:structuredPayload});
+assert(chatCard.includes('AI explanation')&&chatCard.includes('The inspected passage introduces the neuroscience series.'));
+assert(chatCard.includes('Supporting evidence (1)')&&!/<details[^>]*\bopen\b/.test(chatCard));
+assert(chatCard.indexOf('AI explanation')<chatCard.indexOf('Supporting evidence'));
+assert(!chatCard.includes('Not enough evidence to name a winner')&&!chatCard.includes('probability of correctness'));
+assert(!chatCard.includes('<script>')&&chatCard.includes('&lt;script&gt;'));
+assert(chatCard.includes('0.09')&&chatCard.includes('4.85'));
+const oldPayload=structuredClone(structuredPayload);delete oldPayload.answer.explanation;
+assert(render(StructuredAnswerCard,{payload:oldPayload}).includes('What the evidence shows'));
+const metricPayload={...structuredPayload,answer:{answer_type:'metric',summary:'Recorded public views.',metrics:[{slot:'content_1',name:'views',availability:'confirmed',value:0},{slot:'content_2',name:'views',availability:'unavailable',value:null}],evidence:[],limitations:[]}};
+const metricCard=render(StructuredAnswerCard,{payload:metricPayload});assert(metricCard.includes('>0<')&&metricCard.includes('Unavailable'));
+console.log('Chat answer contracts passed: explanation first, collapsed sources and caveats, escaped excerpts, actual timestamp ranges, honest observations, legacy compatibility and missing-versus-zero metrics.');

@@ -1,298 +1,80 @@
-import type {
-  ComparisonStructuredAnswer,
-  MetricStructuredAnswer,
-  RecommendationStructuredAnswer,
-  StructuredAnswerPayload,
-  StructuredEvidenceItem,
-  StructuredRecommendationItem,
-} from "@/types/project";
-import { ResultBanner } from "./ResultBanner";
+﻿import type { StructuredAnswerPayload, StructuredEvidenceItem, StructuredRecommendationItem } from "@/types/project";
 import { PlatformIcon } from "./PlatformIcon";
 import { Icon } from "./ui";
 
-type StructuredAnswerCardProps = {
-  payload: StructuredAnswerPayload;
-};
-
-export function StructuredAnswerCard({ payload }: StructuredAnswerCardProps) {
+export function StructuredAnswerCard({ payload }: { payload: StructuredAnswerPayload }) {
   const { answer } = payload;
+  const explanation = answer.explanation ?? [];
+  const evidence = answer.evidence.filter((item, index, all) =>
+    index === all.findIndex(other => (item.evidence_id ? other.evidence_id === item.evidence_id :
+      other.slot === item.slot && other.source_type === item.source_type && other.excerpt === item.excerpt)));
+  const observations = answer.answer_type === "comparison" && answer.evidence_status === "source_observations";
+  const facts = <>
+    {answer.answer_type === "comparison" ? <>
+      <h3 className="chat-answer-title">{observations ? "What the evidence shows" : decisionTitle(answer.winner, answer.decision_status)}</h3>
+      {!observations && <p className="muted text-xs">{objectiveLabel(answer.objective)}</p>}
+      {answer.key_reasons.length > 0 && <ul className="chat-answer-reasons">{answer.key_reasons.slice(0, 4).map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
+      {answer.key_reasons.length > 4 && <details className="chat-answer-disclosure"><summary>More findings</summary><ul className="chat-answer-reasons">{answer.key_reasons.slice(4).map((reason, i) => <li key={i}>{reason}</li>)}</ul></details>}
+    </> : answer.answer_type === "metric" ? <>
+      <p className="chat-answer-summary">{answer.summary}</p>
+      {answer.metrics.length > 0 && <dl className="chat-answer-metrics">{answer.metrics.map((metric, i) => <div key={i}>
+        <dt>{slotLabel(metric.slot)} · {metric.name.replaceAll("_", " ")}</dt>
+        <dd>{metric.availability === "confirmed" && metric.value != null ? typeof metric.value === "number" ? metric.value.toLocaleString(undefined, { maximumFractionDigits: 4 }) : metric.value : "Unavailable"}</dd>
+      </div>)}</dl>}
+    </> : <p className="chat-answer-summary">{answer.summary}</p>}
+  </>;
 
-  return (
-    <div
-      className="structured-answer grid gap-3"
-      data-answer-type={answer.answer_type}
-    >
-      {payload.fallback_used || payload.warnings.length > 0 ? (
-        <StatusNotice payload={payload} />
-      ) : null}
+  return <div className="structured-answer chat-answer" data-answer-type={answer.answer_type}>
+    {explanation.length > 0 ? <>
+      <section className="chat-answer-explanation" aria-label="AI explanation">
+        <p className="chat-answer-caption">Source-linked interpretation</p>
+        {explanation.map((point, i) => <p key={i}>{point.text}<span className="chat-answer-references" aria-label="Supporting source numbers"> {point.citation_labels.map(label => evidence.findIndex(item => item.citation_label === label) + 1).filter(n => n > 0).map(n => `[${n}]`).join(" ")}</span></p>)}
+      </section>
+      <details className="chat-answer-disclosure"><summary>{observations ? "Source findings" : "Verified facts"}</summary>{facts}</details>
+    </> : <section className="structured-answer-body">{facts}</section>}
 
-      {answer.answer_type === "metric" ? (
-        <MetricAnswerCard answer={answer} />
-      ) : answer.answer_type === "comparison" ? (
-        <ComparisonAnswerCard answer={answer} />
-      ) : (
-        <RecommendationAnswerCard answer={answer} />
-      )}
+    {answer.answer_type !== "metric" && <Recommendations recommendations={answer.recommendations} />}
+    {answer.answer_type === "recommendation" && answer.hypothetical_draft && <section className="chat-draft"><h4>Suggested draft</h4><p>{answer.hypothetical_draft.text}</p><span className="muted text-xs">Hypothetical wording to test.</span></section>}
 
-      {answer.evidence.length > 0 ? (
-        <EvidenceSummary evidence={answer.evidence} />
-      ) : (
-        <p className="notice text-sm">
-          No supporting evidence was returned for this answer.
-        </p>
-      )}
-      {answer.answer_type === "recommendation" && answer.hypothetical_draft && <section className="notice text-sm"><strong>Hypothetical draft for an existing supported experiment</strong><p className="mt-2">{answer.hypothetical_draft.text}</p><p className="muted mt-2">Not a measured improvement or performance prediction.</p></section>}
-      <Limitations limitations={answer.limitations} />
-      {answer.answer_type !== "metric" && (
-        <Recommendations recommendations={answer.recommendations} />
-      )}
-    </div>
-  );
+    {evidence.length > 0 ? <EvidenceSummary evidence={evidence} /> : <p className="muted text-xs">No supporting sources were returned.</p>}
+    {answer.limitations.length > 0 && <details className="chat-answer-disclosure"><summary>Evidence limits ({answer.limitations.length})</summary><ul className="chat-answer-reasons">{Array.from(new Set(answer.limitations)).map((limitation, i) => <li key={i}>{limitation}</li>)}</ul></details>}
+    {(payload.fallback_used || payload.warnings.length > 0) && <details className="chat-answer-disclosure chat-answer-checks"><summary>{explanation.length ? "Some generated claims were omitted" : "Using verified findings"}</summary><ul className="chat-answer-reasons">{(payload.warnings.length ? payload.warnings : ["A source-limited answer was returned."]).map((warning, i) => <li key={i}>{warning}</li>)}</ul></details>}
+  </div>;
 }
 
-function MetricAnswerCard({ answer }: { answer: MetricStructuredAnswer }) {
-  return (
-    <section className="structured-answer-body">
-      <CardHeading eyebrow="Confirmed metrics" title="Metric answer" />
-      <p className="mt-3 whitespace-pre-line text-sm leading-6 text-slate-800">
-        {answer.summary}
-      </p>
-
-      {answer.metrics.length > 0 ? (
-        <dl className="mt-4 grid gap-2 sm:grid-cols-2">
-          {answer.metrics.map((metric, index) => (
-            <div
-              key={`${metric.slot}-${metric.name}-${index}`}
-              className="rounded-md border border-sky-200 bg-white px-3 py-3"
-            >
-              <dt className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                {slotLabel(metric.slot)} · {metric.name}
-              </dt>
-              <dd className="mt-1 text-base font-semibold text-slate-950">
-                {metric.availability === "confirmed" && metric.value != null
-                  ? String(metric.value)
-                  : "Unavailable"}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
-    </section>
-  );
-}
-
-function ComparisonAnswerCard({
-  answer,
-}: {
-  answer: ComparisonStructuredAnswer;
-}) {
-  return (
-    <section className="structured-answer-body">
-      <ResultBanner
-        title={answer.decision_status === "incomparable" ? "The selected objective is not comparable" : winnerLabel(answer.winner)}
-        winner={answer.winner === "content_1" || answer.winner === "content_2"}
-        description="Based on the available metrics and cited evidence."
-        detail={<><span className="signal-label">Objective</span><strong>{(answer.objective || "Unspecified").replaceAll("_", " ")}</strong><span className="muted">{(answer.decision_status || answer.evidence_status || "Evidence limited").replaceAll("_", " ")}</span></>}
-      />
-      <p className="confidence-note">This is an evidence-based decision status, not a probability of correctness.</p>
-
-      {answer.key_reasons.length > 0 ? (
-        <CardList title="Why this result?" items={answer.key_reasons} />
-      ) : null}
-    </section>
-  );
-}
-
-function RecommendationAnswerCard({
-  answer,
-}: {
-  answer: RecommendationStructuredAnswer;
-}) {
-  return (
-    <section className="structured-answer-body">
-      <CardHeading
-        eyebrow="Evidence-backed plan"
-        title="Recommended improvements"
-      />
-      <p className="mt-3 text-sm leading-6 text-slate-800">{answer.summary}</p>
-    </section>
-  );
-}
-
-function CardHeading({ eyebrow, title }: { eyebrow: string; title: string }) {
-  return (
-    <div>
-      <p className="text-xs font-semibold uppercase tracking-[0.12em] text-teal-700">
-        {eyebrow}
-      </p>
-      <h3 className="mt-1 text-base font-semibold text-slate-950">{title}</h3>
-    </div>
-  );
-}
-
-function Recommendations({
-  recommendations,
-}: {
-  recommendations: StructuredRecommendationItem[];
-}) {
-  if (recommendations.length === 0) {
-    return null;
-  }
-
-  return (
-    <div className="mt-4">
-      <h4 className="text-sm font-semibold text-slate-950">Recommendations</h4>
-      <ol className="mt-2 grid gap-2">
-        {recommendations.map((item, index) => (
-          <li
-            key={`${item.recommendation}-${index}`}
-            className="rounded-md border border-white/80 bg-white/80 px-3 py-3"
-          >
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <p className="text-sm font-semibold text-slate-950">
-                {index + 1}. {item.recommendation}
-              </p>
-              <PriorityBadge priority={item.priority} />
-            </div>
-            <p className="mt-1 text-sm leading-6 text-slate-600">
-              {item.rationale}
-            </p>
-            {item.target_slot && <p className="mt-2 text-sm font-medium">{slotLabel(item.target_slot)}</p>}
-            {item.experiment && <p className="mt-2 text-sm"><strong>Experiment: </strong>{item.experiment}</p>}
-            {item.limitation && <p className="mt-2 text-sm text-slate-600">{item.limitation}</p>}
-            {item.citation_labels.length > 0 && (
-              <p className="muted text-xs mt-2">
-                Sources: {item.citation_labels.join(" / ")}
-              </p>
-            )}
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
-}
-
-function PriorityBadge({ priority }: { priority: "high" | "medium" | "low" }) {
-  const styles = {
-    high: "border-rose-200 bg-rose-50 text-rose-700",
-    medium: "border-amber-200 bg-amber-50 text-amber-700",
-    low: "border-slate-200 bg-slate-50 text-slate-600",
-  }[priority];
-
-  return (
-    <span
-      className={`rounded-full border px-2 py-0.5 text-xs font-semibold capitalize ${styles}`}
-    >
-      {priority}
-    </span>
-  );
-}
-
-function CardList({ title, items }: { title: string; items: string[] }) {
-  return (
-    <div className="mt-4">
-      <h4 className="text-sm font-semibold text-slate-950">{title}</h4>
-      <ol className="reason-list mt-2 text-sm leading-6 text-slate-700">
-        {items.map((item, index) => (
-          <li key={`${item}-${index}`}>{item}</li>
-        ))}
-      </ol>
-    </div>
-  );
-}
-
-function Limitations({ limitations }: { limitations: string[] }) {
-  if (limitations.length === 0) {
-    return null;
-  }
-
-  return (
-    <div className="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-3">
-      <h4 className="text-sm font-semibold text-amber-900">Limitations</h4>
-      <ul className="mt-2 ml-4 list-disc space-y-1 text-sm leading-6 text-amber-900">
-        {limitations.map((limitation, index) => (
-          <li key={`${limitation}-${index}`}>{limitation}</li>
-        ))}
-      </ul>
-    </div>
-  );
+function Recommendations({ recommendations }: { recommendations: StructuredRecommendationItem[] }) {
+  if (!recommendations.length) return null;
+  return <section className="chat-answer-actions"><h4>What to test</h4><ol>{recommendations.map((item, i) => <li key={item.recommendation_id ?? i}>
+    <div className="chat-action-heading"><span>{item.target_slot ? slotLabel(item.target_slot) : "Suggested experiment"}</span><span className={`priority priority-${item.priority}`}>{item.priority} priority</span></div>
+    <p className="font-semibold">{item.recommendation}</p>
+    <p>{item.rationale}</p>
+    {item.experiment && item.experiment.trim() !== item.recommendation.trim() && <p>{item.experiment}</p>}
+    {item.limitation && <p className="muted text-xs">{item.limitation}</p>}
+  </li>)}</ol></section>;
 }
 
 function EvidenceSummary({ evidence }: { evidence: StructuredEvidenceItem[] }) {
-  return (
-    <details open className="evidence-summary">
-      <summary className="text-xs font-semibold uppercase tracking-[0.12em] text-teal-700">
-        <Icon name="shield" size={16} /> Supporting evidence ({evidence.length})
-      </summary>
-      <ul className="mt-3 grid gap-2">
-        {evidence.map((item, index) => (
-          <li key={`${item.citation_label}-${index}`}>
-            <div className="evidence-item-heading">
-              <Icon
-                name={
-                  item.source_type === "transcript" ||
-                  item.source_type === "hook"
-                    ? "transcript"
-                    : "evidence"
-                }
-                size={18}
-              />
-              <div>
-                <p className="text-sm font-semibold text-slate-900">
-                  {item.citation_label}
-                </p>
-                {item.platform && (
-                  <span className="platform-label muted mt-1">
-                    <PlatformIcon platform={item.platform} size={14} />
-                    {item.platform} / {item.source_type || "Evidence"}
-                  </span>
-                )}
-              </div>
-            </div>
-            <p className="mt-1 text-sm leading-6 text-slate-600">
-              {item.claim}
-            </p>
-            {item.excerpt && (
-              <blockquote className="text-xs muted">
-
-                <p className="whitespace-pre-wrap">{item.excerpt}</p>
-              </blockquote>
-            )}
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
+  return <details className="evidence-summary chat-answer-disclosure">
+    <summary><Icon name="shield" size={16} /> Supporting evidence ({evidence.length})<span className="chat-disclosure-chevron"><Icon name="chevron" size={14}/></span></summary>
+    <ol className="chat-source-list">{evidence.map((item, i) => <li key={item.evidence_id ?? `${item.citation_label}-${i}`}>
+      <details className="chat-source">
+        <summary><span className="chat-source-number">{i + 1}</span>{item.platform && <PlatformIcon platform={item.platform} size={14} />}<span>{item.slot ? slotLabel(item.slot) : "Source"} · {sourceLabel(item.source_type)}{item.start_time != null && item.end_time != null ? ` · ${item.start_time.toFixed(2)}–${item.end_time.toFixed(2)}s` : ""}</span></summary>
+        <p className="muted text-xs chat-source-id">{item.citation_label}</p>
+        {item.claim !== "Authoritative stored evidence for this project/content snapshot." && <p>{item.claim}</p>}
+        {item.excerpt && <blockquote className="chat-source-excerpt">{item.excerpt}</blockquote>}
+      </details>
+    </li>)}</ol>
+  </details>;
 }
 
-function StatusNotice({ payload }: { payload: StructuredAnswerPayload }) {
-  const messages = payload.warnings.length
-    ? payload.warnings
-    : ["A safe evidence-limited answer was returned."];
-
-  return (
-    <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-3 text-sm text-amber-900">
-      <p className="font-semibold">
-        {payload.fallback_used ? "Evidence-limited response" : "Answer notice"}
-      </p>
-      <ul className="mt-1 ml-4 list-disc">
-        {messages.map((message, index) => (
-          <li key={`${message}-${index}`}>{message}</li>
-        ))}
-      </ul>
-    </div>
-  );
+function sourceLabel(type?: string | null) {
+  return ({ metadata: "Public metrics", opening: "Opening passage", hook: "Opening passage", transcript: "Transcript", description: "Description" } as Record<string, string>)[type ?? ""] ?? "Evidence";
 }
-
-function slotLabel(slot: "content_1" | "content_2"): string {
-  return slot === "content_1" ? "Content 1" : "Content 2";
+function slotLabel(slot: "content_1" | "content_2") { return slot === "content_1" ? "Content 1" : "Content 2"; }
+function objectiveLabel(objective?: string | null) {
+  return ({ reach: "Reach", engagement: "Like rate", comment_rate: "Comment rate", audience_efficiency: "Audience efficiency", creative_quality: "Hook & Message Insights", balanced: "Independent performance signals" } as Record<string, string>)[objective ?? ""] ?? "Available evidence";
 }
-
-function winnerLabel(winner: ComparisonStructuredAnswer["winner"]): string {
-  return {
-    content_1: "Content 1 has the stronger supported result",
-    content_2: "Content 2 has the stronger supported result",
-    tie: "The available evidence supports a tie",
-    insufficient_evidence: "Not enough evidence to name a winner",
-  }[winner];
+function decisionTitle(winner: string, status?: string | null) {
+  if (status === "incomparable") return "These measurements aren’t directly comparable";
+  return ({ content_1: "Content 1 leads this metric", content_2: "Content 2 leads this metric", tie: "The results are closely matched", insufficient_evidence: "Available findings" } as Record<string, string>)[winner];
 }

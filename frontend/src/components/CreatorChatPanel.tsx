@@ -501,8 +501,8 @@ function ChatMessageBubble({
 
 function CitationList({ citations }: { citations: ChatCitation[] }) {
   return (
-    <section className="retrieved-citations">
-      <h3 className="text-sm font-semibold">Sources ({citations.length})</h3>
+    <details className="retrieved-citations chat-answer-disclosure">
+      <summary>Sources ({citations.length})</summary>
       <ol className="mt-2 grid gap-2">
         {citations.map((citation, index) => (
           <li
@@ -526,7 +526,7 @@ function CitationList({ citations }: { citations: ChatCitation[] }) {
           </li>
         ))}
       </ol>
-    </section>
+    </details>
   );
 }
 

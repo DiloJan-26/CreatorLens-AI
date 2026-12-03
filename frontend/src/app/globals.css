@@ -3445,3 +3445,37 @@ details > summary::marker {
 @media(max-width:640px){.evaluation-audit{grid-template-columns:1fr 1fr}.evaluation-indicators,.evaluation-contract,.evaluation-suite-grid{grid-template-columns:1fr}.evaluation-empty{padding:18px;gap:12px}.evaluation-confusion{grid-template-columns:1fr}.evaluation-case{padding:14px}}
 
 .evaluation-case-row{display:flex;align-items:center;gap:12px;text-align:left;width:100%;padding:12px 14px;border:1px solid var(--line);border-radius:9px;background:var(--panel-top)}.evaluation-case-row>div{min-width:0;flex:1}.evaluation-case-row strong{display:block;font-size:13px;font-weight:600;overflow-wrap:anywhere}.evaluation-case-row>div>span{display:block;margin-top:4px;overflow-wrap:anywhere}.evaluation-case-row>svg{flex-shrink:0}.evaluation-case-row .evaluation-badge{flex-shrink:0}
+
+/* Answer-first chat: optional sources stay available without overwhelming the explanation. */
+.chat-answer {display:grid;gap:14px;margin-top:12px;font-size:14px;line-height:1.7}
+.chat-answer-explanation>p:not(.chat-answer-caption){margin:0 0 12px;white-space:pre-line;overflow-wrap:anywhere}
+.chat-answer-caption {font-size:11px;font-weight:600;color:var(--muted);margin-bottom:8px}
+.chat-answer-references {font-size:11px;color:var(--accent);white-space:nowrap}
+.chat-answer-title {font-size:16px;font-weight:650;margin-bottom:8px}
+.chat-answer-summary {white-space:pre-line;overflow-wrap:anywhere}
+.chat-answer-reasons {list-style:disc;padding-left:20px;margin-top:8px;display:grid;gap:7px;font-size:13px;overflow-wrap:anywhere}
+.chat-answer-disclosure {border-top:1px solid var(--line);padding-top:10px}
+.chat-answer-disclosure>summary {cursor:pointer;color:var(--accent);font-size:12px;font-weight:550;padding:3px 0}
+.chat-answer-disclosure>summary:focus-visible,.chat-source>summary:focus-visible {outline:2px solid var(--accent);outline-offset:3px;border-radius:3px}
+.application-content .chat-answer .evidence-summary {border:0;border-top:1px solid var(--line);border-radius:0;padding:10px 0 0;background:transparent;margin:0}
+.chat-source-list {list-style:none;padding:0;display:grid;gap:8px;margin-top:10px}
+.application-content .chat-answer .chat-source-list>li {padding:0;border:1px solid var(--line);border-radius:9px;background:var(--panel-reading)}
+.chat-source {padding:10px 12px;min-width:0}
+.chat-source>summary {cursor:pointer;font-size:12px;font-weight:550;color:var(--ink);overflow-wrap:anywhere}
+.chat-source>summary>svg,.chat-source-number {display:inline-block;vertical-align:middle;margin-right:7px}
+.chat-source-number {background:var(--wash);color:var(--accent);border-radius:5px;min-width:22px;text-align:center;font-size:11px}
+.chat-source-id {overflow-wrap:anywhere;margin-top:10px}
+.chat-source-excerpt {white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow-y:auto;font-size:12px;border-left:2px solid var(--accent);padding-left:12px;margin-top:10px}
+.chat-answer-metrics {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px}
+.chat-answer-metrics>div {border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--panel-reading)}
+.chat-answer-metrics dt {color:var(--muted);font-size:12px}.chat-answer-metrics dd {font-weight:650;font-size:16px}
+.chat-answer-actions h4,.chat-draft h4 {font-size:13px;font-weight:650;margin-bottom:8px}
+.chat-answer-actions ol {display:grid;gap:10px;list-style:none;padding:0}
+.chat-answer-actions li,.chat-draft {padding:13px;border:1px solid var(--line);border-radius:9px;background:var(--wash)}
+.chat-answer-actions li>p {margin-top:7px}.chat-action-heading {display:flex;gap:12px;align-items:center;justify-content:space-between;font-size:12px;color:var(--accent)}
+.chat-answer-actions .priority {font-size:10px;white-space:nowrap}.chat-answer-checks>summary {color:#946200}
+@media(max-width:640px){.chat-answer{font-size:14px}.chat-answer-metrics{grid-template-columns:1fr}.chat-source{padding:9px}.chat-action-heading{gap:8px}}
+.chat-answer .evidence-summary>summary {display:flex;align-items:center;gap:7px;list-style:none}
+.chat-disclosure-chevron {margin-left:auto;display:inline-flex}.evidence-summary[open]>summary .chat-disclosure-chevron {transform:rotate(90deg)}
+.chat-answer .evidence-summary>summary {min-height:28px}
+.chat-answer .evidence-summary>summary::after {content:none}

@@ -25,6 +25,35 @@ def _has_numeric_claim(text):
     return bool(re.search(r'\d',re.sub(r'\bContent\s+[12]\b','Content',text,flags=re.I)))
 
 
+def _explanation_supported(point, context, citations, evidence):
+    """Bound interpretations to owned cited wording; this is not semantic entailment."""
+    labels={e.citation_label:e for e in evidence}
+    sources=[labels.get(label) for label in point.citation_labels]
+    if not sources or any(source is None for source in sources):return False
+    text=point.text.strip()
+    if _unsupported(text,evidence):return False
+    slots={'content_'+n for n in re.findall(r'\bcontent\s+([12])\b',text,re.I)}
+    if slots and not slots.issubset({s.slot for s in sources}):return False
+    quoted=re.findall(r'["\u201c]([^"\u201d]+)["\u201d]',text)
+    if any(not any(quote in (s.excerpt or '') for s in sources) for quote in quoted):return False
+    if any(s.source_type=='metadata' and supported_metric_claim(text,context,citations,source=s) for s in sources):return True
+    if _has_numeric_claim(text) or DIRECTION.search(text) or METRIC_ASSERTION.search(text) or re.search(r'\b(best|worst|winning|losing)\b',text,re.I):return False
+    outside_quotes=re.sub(r'["\u201c][^"\u201d]+["\u201d]','',text)
+    if re.search(r"\b(absent|missing|never|lacks?|not (?:detected|mentioned|named|present)|does not|doesn't)\b",outside_quotes,re.I):
+        # Lexical overlap cannot establish a negative finding or complete-window absence.
+        return False
+    # Do not turn partial passages into statements about the whole opening.
+    if re.search(r'\b(start|starts|begin|begins|opens|opening|first)\b',text,re.I) and not re.search(r'\b(inspected|available|cited|passage|excerpt)\b',text,re.I):
+        return False
+    textual=[s for s in sources if s.source_type in {'opening','hook','transcript','description'}]
+    if not textual:return sentiment_uncertainty(text)
+    ignored={'content','video','opening','description','transcript','evidence','source','cited','available','inspected','passage',
+             'excerpt','that','this','their','with','from','have','does','which','where','while','before','after','about','into','only'}
+    words=lambda value:{w for w in re.findall(r'[^\W\d_]+',value.casefold()) if len(w)>3 and w not in ignored}
+    # A lexical anchor limits unrelated prose, but does not certify the interpretation.
+    return bool(words(text)) and all(words(text)&words(s.excerpt or '') for s in textual)
+
+
 def validate_generated_answer(answer,context,question,intent,citations):
     allowed={c['evidence_id']:c for c in context.get('citations',[])}
     citations=[c for c in citations if c.evidence_id in allowed and c.model_dump(mode='json')==allowed[c.evidence_id]]
@@ -47,8 +76,11 @@ def validate_generated_answer(answer,context,question,intent,citations):
         if _has_numeric_claim(item.claim) and not supported_metric_claim(item.claim,context,citations,source=source) and item.claim not in source.text:return fail('Generated numeric claim is not a verified source observation.')
         if (DIRECTION.search(item.claim) or METRIC_ASSERTION.search(item.claim)) and not supported_metric_claim(item.claim,context,citations,source=source):return fail('Generated directional claim must match an eligible canonical metric decision.')
     if isinstance(answer,ComparisonAnswer):
-        if answer.winner!=base.winner:return fail('Generated winner conflicts with the canonical decision.')
-        texts=answer.key_reasons
+        if answer.winner!=base.winner:
+            # Keep the authoritative outcome while independently checking source-linked explanations.
+            warnings.append('Generated winner conflicts with the canonical decision. The canonical decision was retained.')
+            texts=[]
+        else:texts=answer.key_reasons
     elif isinstance(answer,MetricAnswer):
         expected={(m.slot,m.name):(m.value,m.availability,m.citation_label) for m in base.metrics}
         if any(expected.get((m.slot,m.name))!=(m.value,m.availability,m.citation_label) for m in answer.metrics):
@@ -61,6 +93,10 @@ def validate_generated_answer(answer,context,question,intent,citations):
         if expected is None or any(getattr(r,k)!=getattr(expected,k) for k in ('target_content_id','target_slot','priority','objective','recommendation','rationale','source_evidence_ids')):
             return fail('Generated recommendation identity, target, priority or action is not authoritative.')
     if any(_unsupported(t, answer.evidence) for t in texts):return fail('Unsupported outcome or causal statement was withheld.')
+    for point in answer.explanation:
+        if _explanation_supported(point,context,citations,answer.evidence):
+            base.explanation.append(point)
+        else:warnings.append('An unsupported or insufficiently sourced explanation was withheld.')
     safe=[]
     for text in texts:
         if supported_metric_claim(text,context,citations):
