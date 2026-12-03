@@ -70,9 +70,11 @@ assert.equal(render(IngestionProgressPanel,{status,isPolling:false}),"");
 const active=render(IngestionProgressPanel,{status:{...status,status:"INDEXING",progress_percent:80},isPolling:true});
 assert(active.includes('aria-valuenow="80"') && !active.includes("<details"));
 const chatSource=fs.readFileSync(path.join(sourceRoot,"components/CreatorChatPanel.tsx"),"utf8");
-assert(/message: question,\s*objective,/.test(chatSource),'Selected objective must be sent to the existing stream API');
+assert(!chatSource.includes('getComparisonObjective')&&!chatSource.includes('Chat objective')&&!/\bobjective\s*[,=:]/.test(chatSource),'Chat must route by the question without inheriting a comparison selection');
+assert(!chatSource.includes('New conversation')&&!chatSource.includes('Current session'));
+assert(chatSource.includes('{allowance}')&&chatSource.includes('onResponseComplete?.()'));
 assert(chatSource.includes('!message.structuredAnswer'),'Structured answers must not duplicate retrieved source lists');
-console.log("Creator UI contracts passed: canonical outcomes, null/zero, Reach default, three objective buttons, objective controls without dropdowns, completed-progress removal and chat objective transport.");
+console.log("Creator UI contracts passed: canonical outcomes, null/zero, comparison objective controls, completed-progress removal and question-led chat with inline allowance.");
 
 const {CreatorInsightSummaryPanel}=load(path.join(sourceRoot,"components/CreatorInsightSummaryPanel.tsx"));
 const observedSummary={...summary,intelligence:{policy_version:"observed-intelligence-1.0.0",contents:[{content_id:"a",slot:"content_1",title:"Synthetic A",values:{views:0,like_rate:null},observations:[],evidence:[],limitations:["No transcript"]},{content_id:"b",slot:"content_2",title:"Synthetic B",values:{views:10000,like_rate:1},observations:[],evidence:[],limitations:[]}],decisions:{reach:{dimension:"reach",status:"eligible",outcome:"content_2",winner_slot:"content_2",values:{content_1:0,content_2:10000},units:"views",explanation:"Observed views"},like_rate:{dimension:"like_rate",status:"insufficient_evidence",outcome:"insufficient_evidence",values:{content_1:null,content_2:1},units:"percent",missing_inputs:["Views must be positive"]}},recommendations:[]}};

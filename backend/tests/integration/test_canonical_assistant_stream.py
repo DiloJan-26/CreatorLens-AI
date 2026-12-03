@@ -91,12 +91,18 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
 @pytest.mark.parametrize('question,selected,expected',[
     ('How many likes does Content 1 have?','engagement','engagement'),
     ('Which has more views?','engagement','reach'),
+    ('Which has more views?',None,'reach'),
+    ('Which has higher engagement?',None,'engagement'),
+    ('Compare their opening hooks.',None,'creative_quality'),
+    ('Explain the available evidence.',None,'balanced'),
 ])
 def test_context_preview_preserves_request_objective_without_inference(monkeypatch,question,selected,expected):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app.api.chat import router
     configure(monkeypatch)
+    monkeypatch.setattr(context_builder,'retrieve_project_chunks',lambda **kwargs:RetrieveResponse(project_id=PROJECT,query=question,total_results=0,results=[]))
+    monkeypatch.setattr(storage_compat_service,'get_rag_chunks',lambda project_id:[])
     app=FastAPI();app.include_router(router)
     with TestClient(app) as client:
         response=client.post(f'/api/projects/{PROJECT}/chat/context-preview',json={'message':question,'objective':selected})

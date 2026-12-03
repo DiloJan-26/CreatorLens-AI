@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { useAccount } from "./AccountProvider";
 import { getProjectUsage, completeAnalysis } from "@/lib/api";
 
-export function AnalysisAllowancePanel({projectId,ready=false,showResponseCount=true}:{projectId:string;ready?:boolean;showResponseCount?:boolean}){
+export function AnalysisAllowancePanel({projectId,ready=false,showResponseCount=true,inline=false,refreshKey=0}:{projectId:string;ready?:boolean;showResponseCount?:boolean;inline?:boolean;refreshKey?:number}){
   const {refresh}=useAccount();
   const [usage,setUsage]=useState<Awaited<ReturnType<typeof getProjectUsage>>|null>(null);
   const [error,setError]=useState<string|null>(null);
@@ -26,8 +26,10 @@ export function AnalysisAllowancePanel({projectId,ready=false,showResponseCount=
     }
     void load();
     return()=>{active=false;};
-  },[projectId,ready,refresh]);
-  if(error)return <p role="alert" className="notice">{error}</p>;
+  },[projectId,ready,refresh,refreshKey]);
+  if(error)return <p role="alert" className={inline?"assistant-allowance assistant-allowance-error":"notice"}>{error}</p>;
   if(!showResponseCount || usage?.analysis_state!=="completed")return null;
-  return <section className="analysis-save-row" aria-label="Assistant allowance"><span>{usage.assistant_remaining} AI responses available</span></section>;
+  const label=`${usage.assistant_remaining} AI ${usage.assistant_remaining===1?"response":"responses"} available`;
+  if(inline)return <span className="assistant-allowance" role="status" aria-label="Assistant allowance">{label}</span>;
+  return <section className="analysis-save-row" aria-label="Assistant allowance"><span>{label}</span></section>;
 }

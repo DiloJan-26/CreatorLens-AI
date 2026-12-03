@@ -2484,8 +2484,204 @@ details > summary::marker {
 .transcript-panel .platform-label {
   margin-bottom: 8px;
 }
+.assistant-page.page-container {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 65px);
+  min-height: 0;
+  gap: 16px;
+  padding: 20px 28px 18px;
+}
 .assistant-page .page-heading {
-  margin-bottom: 20px;
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+.assistant-page .chat-layout {
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+.assistant-page .chat-panel {
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.assistant-page .chat-top {
+  flex-shrink: 0;
+  min-height: 52px;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.assistant-allowance {
+  color: #08796e;
+  background: #e5f5f0;
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 12px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.assistant-allowance-error {
+  color: #a02a27;
+  background: #fce8e6;
+  max-width: 70%;
+}
+.assistant-page .chat-context {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.chat-context-videos {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.assistant-page .chat-context .chat-context-card {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--slot-one);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 14px;
+  min-width: 0;
+}
+.assistant-page .chat-context-card[data-content-slot="content_2"] {
+  border-left-color: var(--slot-two);
+}
+.assistant-page .chat-context-card h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 10px;
+  line-height: 1.5;
+}
+.chat-context-creator {
+  font-size: 12px;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+.chat-evidence-link {
+  align-self: flex-start;
+}
+.assistant-page .chat-welcome {
+  padding: 12px 0;
+}
+.assistant-page .chat-composer {
+  flex-shrink: 0;
+  padding: 12px 16px 8px;
+}
+.assistant-page .chat-composer .composer-field textarea {
+  resize: none;
+  max-height: 100px;
+}
+.assistant-page .chat-evidence-status {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+@media (max-width: 1279px) {
+  .assistant-page .chat-layout {
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 12px;
+  }
+  .assistant-page .chat-context {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px 12px;
+    overflow: visible;
+  }
+  .assistant-page .chat-context h2 {
+    font-size: 13px;
+  }
+  .chat-context-videos {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .assistant-page .chat-context .chat-context-card {
+    padding: 10px 12px;
+  }
+  .assistant-page .chat-context-card h3 {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    margin-top: 6px;
+    font-size: 12px;
+  }
+  .chat-context-creator {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-top: 4px;
+  }
+  .chat-evidence-link {
+    grid-row: 1;
+    grid-column: 2;
+    padding: 5px 10px;
+    min-height: 30px;
+    font-size: 12px;
+  }
+  .assistant-page .chat-welcome {
+    padding: 0;
+  }
+  .assistant-page .chat-welcome .eyebrow {
+    display: none;
+  }
+  .assistant-page .chat-welcome h2 {
+    font-size: 20px;
+  }
+  .assistant-page .chat-welcome > p {
+    margin-block: 6px 12px;
+    font-size: 13px;
+  }
+}
+@media (max-width: 767px) {
+  .assistant-page.page-container {
+    padding: 12px;
+    gap: 10px;
+  }
+  .assistant-page .page-heading {
+    align-items: center;
+    flex-direction: row;
+    justify-content: space-between;
+  }
+  .assistant-page .page-heading h1 {
+    font-size: 22px;
+  }
+  .assistant-page .chat-top {
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+  .assistant-page .chat-welcome {
+    padding: 0;
+  }
+  .assistant-page .chat-welcome .eyebrow {
+    display: none;
+  }
+  .assistant-page .chat-welcome h2 {
+    font-size: 19px;
+  }
+  .assistant-page .chat-welcome > p {
+    margin-block: 6px 12px;
+    font-size: 12px;
+  }
+  .assistant-page .chat-starters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .assistant-page .chat-starters button {
+    padding: 9px;
+    font-size: 12px;
+    min-height: 42px;
+  }
+  .assistant-page .chat-composer {
+    padding: 8px 10px;
+  }
+  .assistant-allowance {
+    font-size: 11px;
+  }
 }
 .assistant-page .page-heading .eyebrow {
   display: none;
