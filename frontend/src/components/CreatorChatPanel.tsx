@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useState, useRef } from "react";
+import { FormEvent, useEffect, useState, useRef, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import Image from "next/image";
@@ -8,7 +8,6 @@ import { Icon } from "./ui";
 import { PlatformIcon } from "./PlatformIcon";
 
 import { StructuredAnswerCard } from "@/components/StructuredAnswerCard";
-import { getComparisonObjective, setComparisonObjective } from "@/lib/app-session";
 import { getChatHistory, streamChatResponse } from "@/lib/api";
 import {
   clearChatSessionId,
@@ -18,7 +17,6 @@ import {
   setChatSessionId,
 } from "@/lib/app-session";
 import type {
-  ComparisonObjective,
   ChatCitation,
   ChatMessage,
   StoredChatMessage,
@@ -30,13 +28,16 @@ const SUGGESTED_QUESTIONS = ["Which video has more views?", "Which has higher en
 type CreatorChatPanelProps = {
   projectId: string | null;
   indexReady: boolean;
+  allowance?: ReactNode;
+  onResponseComplete?: () => void;
 };
 
 export function CreatorChatPanel({
   projectId,
   indexReady,
+  allowance,
+  onResponseComplete,
 }: CreatorChatPanelProps) {
-  const [objective, setObjective] = useState<ComparisonObjective>("reach");
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -54,13 +55,6 @@ export function CreatorChatPanel({
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [messages, isStreaming]);
   const canChat = Boolean(projectId && indexReady && !isRestoringSession);
-  useEffect(() => {
-    function changed(event: Event) {
-      if ((event as CustomEvent).detail.projectId === projectId && projectId) setObjective(getComparisonObjective(projectId));
-    }
-    window.addEventListener("creatorlens_objective_changed", changed);
-    return () => window.removeEventListener("creatorlens_objective_changed", changed);
-  }, [projectId]);
 
   useEffect(() => {
     let isActive = true;
@@ -77,7 +71,6 @@ export function CreatorChatPanel({
         return;
       }
 
-      setObjective(getComparisonObjective(projectId));
       const restoredDraft = getChatDraft(projectId);
       const restoredSessionId = getChatSessionId(projectId);
 
@@ -180,7 +173,6 @@ export function CreatorChatPanel({
         projectId,
         {
           message: question,
-          objective,
           session_id: sessionId,
         },
         {
@@ -229,24 +221,18 @@ export function CreatorChatPanel({
       setError(getErrorMessage(caughtError));
     } finally {
       setIsStreaming(false);
+      onResponseComplete?.();
     }
   }
 
   return (
     <section className="chat-panel" aria-label="Evidence-grounded conversation">
-      <div className="chat-top flex-wrap">
-          <div className="objective-tabs" role="group" aria-label="Chat objective">{([['reach','Reach'],['engagement','Like rate'],['creative_quality','Hook & Message Insights']] as const).map(([id,label])=><button type="button" key={id} aria-pressed={objective===id} disabled={isStreaming} onClick={()=>{setObjective(id);if(projectId)setComparisonObjective(projectId,id);}}>{label}</button>)}</div>
+      <div className="chat-top">
         <span className="platform-label">
           <Icon name="shield" size={16} />
           AI Assistant
         </span>
-        <span className="muted text-xs">
-          {isStreaming
-            ? "Responding..."
-            : sessionId
-              ? "Current session"
-              : "New conversation"}
-        </span>
+        {allowance}
       </div>
       <div
         className="chat-messages"
@@ -269,8 +255,7 @@ export function CreatorChatPanel({
             <p className="eyebrow">Start with the evidence</p>
             <h2 className="text-2xl">What would you like to understand?</h2>
             <p className="muted text-sm mt-3 mb-6">
-              Explore this comparison&apos;s performance, opening hooks and
-              creative choices.
+              Ask about performance, hooks or improvements.
             </p>
             <div className="chat-starters">
               {SUGGESTED_QUESTIONS.slice(0, 4).map((q) => (
@@ -516,8 +501,8 @@ function ChatMessageBubble({
 
 function CitationList({ citations }: { citations: ChatCitation[] }) {
   return (
-    <section className="retrieved-citations">
-      <h3 className="text-sm font-semibold">Sources ({citations.length})</h3>
+    <details className="retrieved-citations chat-answer-disclosure">
+      <summary>Sources ({citations.length})</summary>
       <ol className="mt-2 grid gap-2">
         {citations.map((citation, index) => (
           <li
@@ -541,7 +526,7 @@ function CitationList({ citations }: { citations: ChatCitation[] }) {
           </li>
         ))}
       </ol>
-    </section>
+    </details>
   );
 }
 

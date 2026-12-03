@@ -114,6 +114,10 @@ def render_structured_answer(answer: StructuredAnswer) -> str:
             lines.extend(["", "## Recommendations"])
             lines.extend(_recommendation_lines(answer.recommendations))
 
+    if answer.explanation:
+        explanation=['## Explanation']
+        explanation.extend('- '+point.text+' ['+'; '.join(point.citation_labels)+']' for point in answer.explanation)
+        lines=explanation+['']+lines
     if isinstance(answer, RecommendationAnswer) and answer.hypothetical_draft:
         lines.extend(["", "## Hypothetical draft (not a measured improvement)", answer.hypothetical_draft.text])
     if answer.limitations:

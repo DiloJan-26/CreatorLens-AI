@@ -70,9 +70,11 @@ assert.equal(render(IngestionProgressPanel,{status,isPolling:false}),"");
 const active=render(IngestionProgressPanel,{status:{...status,status:"INDEXING",progress_percent:80},isPolling:true});
 assert(active.includes('aria-valuenow="80"') && !active.includes("<details"));
 const chatSource=fs.readFileSync(path.join(sourceRoot,"components/CreatorChatPanel.tsx"),"utf8");
-assert(/message: question,\s*objective,/.test(chatSource),'Selected objective must be sent to the existing stream API');
+assert(!chatSource.includes('getComparisonObjective')&&!chatSource.includes('Chat objective')&&!/\bobjective\s*[,=:]/.test(chatSource),'Chat must route by the question without inheriting a comparison selection');
+assert(!chatSource.includes('New conversation')&&!chatSource.includes('Current session'));
+assert(chatSource.includes('{allowance}')&&chatSource.includes('onResponseComplete?.()'));
 assert(chatSource.includes('!message.structuredAnswer'),'Structured answers must not duplicate retrieved source lists');
-console.log("Creator UI contracts passed: canonical outcomes, null/zero, Reach default, three objective buttons, objective controls without dropdowns, completed-progress removal and chat objective transport.");
+console.log("Creator UI contracts passed: canonical outcomes, null/zero, comparison objective controls, completed-progress removal and question-led chat with inline allowance.");
 
 const {CreatorInsightSummaryPanel}=load(path.join(sourceRoot,"components/CreatorInsightSummaryPanel.tsx"));
 const observedSummary={...summary,intelligence:{policy_version:"observed-intelligence-1.0.0",contents:[{content_id:"a",slot:"content_1",title:"Synthetic A",values:{views:0,like_rate:null},observations:[],evidence:[],limitations:["No transcript"]},{content_id:"b",slot:"content_2",title:"Synthetic B",values:{views:10000,like_rate:1},observations:[],evidence:[],limitations:[]}],decisions:{reach:{dimension:"reach",status:"eligible",outcome:"content_2",winner_slot:"content_2",values:{content_1:0,content_2:10000},units:"views",explanation:"Observed views"},like_rate:{dimension:"like_rate",status:"insufficient_evidence",outcome:"insufficient_evidence",values:{content_1:null,content_2:1},units:"percent",missing_inputs:["Views must be positive"]}},recommendations:[]}};
@@ -208,3 +210,50 @@ assert(evaluationCase.includes('&lt;script&gt;')&&!evaluationCase.includes('<scr
 assert(render(EvaluationCase,{result:evaluation.details[evaluation.runs[0].id].results[1]}).includes('Independent human annotation is pending.'));
 assert(render(EvaluationRunView,{run:{...evaluation.runs[0],status:'FAILED',error_code:'EVALUATION_TIMEOUT'}}).includes('execution time limit'));
 console.log('Evaluation UI contracts passed: unified history, publication empty state, source provenance, separate pass/fail/skip, indicator denominators, honest reference coverage, safe case evidence and execution failure.');
+
+// Generated explanations lead the answer; evidence and audit details are opt-in.
+const {StructuredAnswerCard}=load(path.join(sourceRoot,'components/StructuredAnswerCard.tsx'));
+const structuredPayload={answer:{answer_type:'comparison',objective:'creative_quality',winner:'insufficient_evidence',confidence:0,
+ evidence_status:'source_observations',key_reasons:['The inspected passage includes a greeting.'],
+ explanation:[{text:'The inspected passage introduces the neuroscience series.',citation_labels:['opening-a']}],
+ evidence:[{evidence_id:'source-a',citation_label:'opening-a',slot:'content_1',platform:'youtube',source_type:'opening',start_time:.089,end_time:4.85,
+ claim:'Authoritative stored evidence for this project/content snapshot.',excerpt:'<script>untrusted transcript</script> Welcome to neuroscience.'}],
+ recommendations:[],limitations:['Opening coverage is partial.']},prompt:{name:'comparison_answer',version:'2.1.0'},fallback_used:false,warnings:[]};
+const chatCard=render(StructuredAnswerCard,{payload:structuredPayload});
+assert(chatCard.includes('AI explanation')&&chatCard.includes('The inspected passage introduces the neuroscience series.'));
+assert(chatCard.includes('Supporting evidence (1)')&&!/<details[^>]*\bopen\b/.test(chatCard));
+assert(chatCard.indexOf('AI explanation')<chatCard.indexOf('Supporting evidence'));
+assert(!chatCard.includes('Not enough evidence to name a winner')&&!chatCard.includes('probability of correctness'));
+assert(!chatCard.includes('<script>')&&chatCard.includes('&lt;script&gt;'));
+assert(chatCard.includes('0.09')&&chatCard.includes('4.85'));
+const oldPayload=structuredClone(structuredPayload);delete oldPayload.answer.explanation;
+assert(render(StructuredAnswerCard,{payload:oldPayload}).includes('What the evidence shows'));
+const metricPayload={...structuredPayload,answer:{answer_type:'metric',summary:'Recorded public views.',metrics:[{slot:'content_1',name:'views',availability:'confirmed',value:0},{slot:'content_2',name:'views',availability:'unavailable',value:null}],evidence:[],limitations:[]}};
+const metricCard=render(StructuredAnswerCard,{payload:metricPayload});assert(metricCard.includes('>0<')&&metricCard.includes('Unavailable'));
+console.log('Chat answer contracts passed: explanation first, collapsed sources and caveats, escaped excerpts, actual timestamp ranges, honest observations, legacy compatibility and missing-versus-zero metrics.');
+
+// Observability uses stored counters and timings without inventing cost or live health.
+const {observabilityFixture}=await import('./observability-fixture.mjs');
+const telemetry=observabilityFixture();
+const {OperationCoverage,RunInspection,UsagePanel,SummaryCards}=load(path.join(sourceRoot,'components/CostDashboard.tsx'));
+const latencyCoverage=render(OperationCoverage,{metrics:telemetry});
+assert(latencyCoverage.includes('Pricing coverage')&&latencyCoverage.includes('Latency by stage'));
+assert(latencyCoverage.includes('9.32 s')&&latencyCoverage.includes('Semantic analysis'));
+assert(latencyCoverage.includes('100%')&&latencyCoverage.includes('Samples'));
+assert(!latencyCoverage.includes('4 samples / mean')&&!latencyCoverage.includes('Operation mix and daily reported activity'));
+const usageChart=render(UsagePanel,{metrics:telemetry});assert(usageChart.includes('6,803')&&usageChart.includes('946')&&usageChart.includes('Operation mix')&&usageChart.includes('Recent activity'));
+assert(!usageChart.includes('<pre'));
+const inspected=render(RunInspection,{run:telemetry.runs[0]});
+assert(inspected.includes('Cost breakdown')&&inspected.includes('Output + thinking')&&inspected.includes('synthetic-pricing-1'));
+assert(!inspected.includes('Inference estimate:')&&!inspected.includes('actual provider invocations'));
+assert(!/<details[^>]*\bopen\b/.test(inspected));
+const incomplete=structuredClone(telemetry);incomplete.totals.estimated_cost_usd=null;incomplete.totals.priced_subtotal_usd='0';incomplete.totals.cost_status='unavailable';incomplete.totals.pricing_coverage=null;incomplete.totals.verified_pricing_coverage=null;
+const unknownSummary=render(SummaryCards,{metrics:incomplete,averages:{retrieval:null,llm:null}});
+assert(unknownSummary.includes('Unavailable')&&!unknownSummary.includes('$0.00'));
+assert(render(OperationCoverage,{metrics:incomplete}).includes('Not measured'));
+const partial=structuredClone(incomplete);partial.totals.cost_status='partial';partial.totals.priced_subtotal_usd='.0044059';
+assert(render(SummaryCards,{metrics:partial,averages:{retrieval:450,llm:9320}}).includes('Partial inference estimate'));
+const zeroRun=render(RunInspection,{run:telemetry.runs[1]});assert(zeroRun.includes('$0.00')&&zeroRun.includes('0 model calls'));
+const hostile=structuredClone(telemetry.runs[0]);hostile.llm_model='<script>untrusted</script>';
+assert(!render(RunInspection,{run:hostile}).includes('<script>'));
+console.log('Observability UI contracts passed: stored coverage, independent timing samples, token/activity charts, preserved pricing provenance, unknown/partial/zero costs, closed audit details and escaped metadata.');

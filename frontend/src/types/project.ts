@@ -249,6 +249,9 @@ export type ChatTrace = {
 export type StructuredAnswerType = "metric" | "comparison" | "recommendation";
 
 export type StructuredEvidenceItem = {
+  evidence_id?: string | null;
+  start_time?: number | null;
+  end_time?: number | null;
   citation_label: string;
   claim: string;
   slot?: ContentSlot | null;
@@ -278,6 +281,7 @@ export type StructuredRecommendationItem = {
 };
 
 export type MetricStructuredAnswer = {
+  explanation?: StructuredExplanationPoint[];
   objective?: ComparisonObjective | null;
   evidence_status?: string;
   answer_type: "metric";
@@ -288,6 +292,7 @@ export type MetricStructuredAnswer = {
 };
 
 export type ComparisonStructuredAnswer = {
+  explanation?: StructuredExplanationPoint[];
   decision_status?: string | null;
   objective?: ComparisonObjective | null;
   evidence_status?: string;
@@ -301,6 +306,7 @@ export type ComparisonStructuredAnswer = {
 };
 
 export type RecommendationStructuredAnswer = {
+  explanation?: StructuredExplanationPoint[];
   hypothetical_draft?: { target_content_id: string; recommendation_id: string; text: string; status: "hypothesis" } | null;
   objective?: ComparisonObjective | null;
   evidence_status?: string;
@@ -309,6 +315,11 @@ export type RecommendationStructuredAnswer = {
   recommendations: StructuredRecommendationItem[];
   evidence: StructuredEvidenceItem[];
   limitations: string[];
+};
+
+export type StructuredExplanationPoint = {
+  text: string;
+  citation_labels: string[];
 };
 
 export type StructuredAnswer =

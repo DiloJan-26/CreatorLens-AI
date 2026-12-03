@@ -178,7 +178,11 @@ def compact_prompt_context(context, question):
     if context['status']!='ready':return json.dumps(context)
     summary=context['summary'];decision=summary['goal_comparison'];target,_=parse_target_reference_slots(question)
     if summary.get('intelligence'):
-        return json.dumps(dict(policy=context['policy_version'],objective=context['selected_objective'],intelligence=summary['intelligence']),ensure_ascii=False)
+        from app.rag.query_router import classify_question
+        contract=canonical_answer(context,question,classify_question(question)).model_dump(mode='json',
+            exclude={'evidence','key_reasons','summary','limitations','explanation','canonical_decision'})
+        return json.dumps(dict(policy=context['policy_version'],objective=context['selected_objective'],
+            answer_contract=contract,canonical_decision=decision,intelligence=summary['intelligence']),ensure_ascii=False)
     contents={}
     for slot in ('content_1','content_2'):
         content=summary.get(slot)
