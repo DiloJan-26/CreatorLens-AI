@@ -51,7 +51,7 @@ try {
  await page.getByRole('button',{name:'Next',exact:true}).click();assert.equal(await page.locator('.evaluation-case-row').count(),4);
  await page.getByRole('searchbox').fill('SKIPPED');assert.equal(await page.locator('.evaluation-case-row').count(),1);
  await page.getByRole('button').filter({hasText:'RAG core'}).click();await page.getByText('Lexical faithfulness (proxy)',{exact:true}).waitFor();
- await page.getByRole('button').filter({hasText:'Intelligence full'}).click();await page.getByText('Different backend source',{exact:true}).waitFor();
+ await page.getByRole('button').filter({has:page.getByRole('heading',{name:'Intelligence',exact:true})}).click();await page.getByText('Different backend source',{exact:true}).waitFor();
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.screenshot({path:path.join(temp,'evaluations-desktop.png'),fullPage:true});
  await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));

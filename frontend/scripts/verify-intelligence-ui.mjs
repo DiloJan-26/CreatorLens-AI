@@ -50,7 +50,7 @@ const render = (component, props) => renderToStaticMarkup(React.createElement(co
 const panel = render(GoalComparisonPanel, { summary });
 assert(panel.includes("Unavailable"));
 assert(panel.includes("0"));
-assert(panel.includes("Hook &amp; Message Insights") && panel.includes("Like rate") && panel.includes("Reach"));
+assert(!panel.includes("Hook &amp; Message Insights") && panel.includes("Like rate") && panel.includes("Reach"));
 assert(!panel.includes("<select") && !panel.includes("<details") && !panel.includes(">Balanced<"));
 assert(panel.includes('aria-pressed="true"'));
 assert(render(ExecutiveInsightSnapshot, { summary }).includes("Content 2 leads under reach"));

@@ -98,7 +98,6 @@ export function CostDashboard() {
           title="LLM Observability"
           titleAction={<LlmAvailabilityCheck key={projectId ?? "global"} projectId={projectId}/>}
           icon="chart"
-          description="Trace generation cost, latency and evidence usage."
           action={
             <div className="engineering-header-actions">
             <button
@@ -115,12 +114,11 @@ export function CostDashboard() {
           <p className="muted text-sm">
             {projectId
               ? `Project ${shortId(projectId)}`
-              : "Global summary"}{" "}
-            / Recorded telemetry
+              : "All projects"}
           </p>
           {isLoading ? (
             <span role="status" className="muted text-sm">
-              Loading observations...
+              Loading telemetry...
             </span>
           ) : error ? (
             <span className="muted text-sm">Refresh incomplete</span>
@@ -128,13 +126,6 @@ export function CostDashboard() {
             <CoverageBadge run={metrics?.runs[0] ?? null} />
           )}
         </div>
-        {!projectId&&<p className="muted text-sm">Global totals only. Open an analysis to inspect its individual runs.</p>}
-        <details className="notice text-sm observations-note">
-          <summary>About these observations</summary>
-          <p>
-            Totals and latency samples reflect the entire API scope, independently of recent-history pagination. Inference excludes deterministic responses and historical unknown invocation counts. Actual billed cost is unavailable. Refreshing does not trigger inference.
-          </p>
-        </details>
         {error ? <ErrorBanner message={error} onRetry={loadMetrics} /> : null}
 
         {isLoading && !metrics ? (
@@ -142,8 +133,8 @@ export function CostDashboard() {
         ) : metrics ? (
           <>
             {error && (
-              <p className="notice">
-                Showing previously loaded observations. They may be out of date.
+              <p role="status" className="notice">
+                Cached telemetry
               </p>
             )}
             <SummaryCards metrics={metrics} averages={averages} />
@@ -186,9 +177,9 @@ export function SummaryCards({
       label: metrics.totals.cost_status === "partial" ? "Partial inference estimate" : "Inference estimate",
       value: formatCost(metrics.totals.estimated_cost_usd ?? (metrics.totals.cost_status === "partial" ? metrics.totals.priced_subtotal_usd ?? null : null)),
       note:
-        metrics.totals.cost_status === "partial" ? "Partial subtotal / incomplete pricing" : metrics.totals.estimated_cost_usd === null
-          ? "Estimate unavailable / inspect coverage"
-          : "Paid-tier equivalent / not actual billing",
+        metrics.totals.cost_status === "partial" ? "Pricing incomplete" : metrics.totals.estimated_cost_usd === null
+          ? "Pricing unavailable"
+          : "Paid-tier equivalent",
     },
     {
       label: "Mean model latency",
@@ -226,7 +217,7 @@ export function UsagePanel({ metrics }: { metrics: CostMetricsResponse; averages
   const days = [...(metrics.analytics?.daily ?? [])].sort((a, b) => a.date.localeCompare(b.date)).slice(-7);
   const dailyMax = Math.max(1, ...days.flatMap(day => [day.operations, day.model_invocations]));
   return <section className="observability-panel" aria-label="Token usage and activity">
-    <PanelTitle icon="tokens" title="Token usage" detail="Reported categories" />
+    <PanelTitle icon="tokens" title="Token usage" />
     <div className="obs-token-values"><div><span className="obs-key obs-input">Input</span><strong>{formatInteger(input)}</strong></div><div><span className="obs-key obs-output">Output</span><strong>{formatInteger(output)}</strong></div></div>
     {total != null && total > 0 ? <div className="obs-token-track" role="img" aria-label={`${input} input tokens and ${output} output tokens`}><span className="obs-token-input" style={{width:`${input! / total * 100}%`}}/><span className="obs-token-output" style={{width:`${output! / total * 100}%`}}/></div> : <p className="obs-empty-inline">{total === 0 ? "No tokens recorded" : "Token split not reported"}</p>}
     <div className="obs-section-heading"><h3>Operation mix</h3><span>{operations.length ? `${formatInteger(operationTotal)} recorded` : "Not recorded"}</span></div>
@@ -289,7 +280,7 @@ function RunHistory({
           );
         })}
         {runs.length === 0 ? (
-          <EmptyState text="No LLM runs are available for this scope." />
+          <EmptyState text="No runs available." />
         ) : null}
       </div>
     </section>
@@ -319,7 +310,6 @@ export function RunInspection({ run }: { run: LlmRunSummary | null }) {
         <div className="obs-cost-meta"><span>{estimate?.service_tier ?? "Tier not recorded"}</span><span title={estimate?.policy_version}>{estimate?.policy_version ?? "Policy not recorded"}</span></div>
       </div>;
     }) : <p className="obs-empty-inline">No stored cost estimate.</p>}
-    <p className="obs-caption">Token estimates / actual provider billing unavailable</p>
     {run.error_code && <p className="obs-run-error" role="status"><Icon name="evidence" size={14}/>{run.error_code}</p>}
     <details className="obs-audit-details"><summary>Usage & provenance</summary>
       <dl className="obs-usage-categories">{[["Cached input",usage.cached_input_tokens],["Thinking",usage.thinking_tokens],["Provider total",usage.provider_total_tokens]].map(([label,value]) => <div key={String(label)}><dt>{String(label)}</dt><dd>{formatInteger(typeof value === 'number' ? value : null)}</dd></div>)}</dl>
@@ -586,13 +576,10 @@ export function OperationCoverage({metrics}: {metrics: CostMetricsResponse}) {
       <div className="obs-coverage-overview"><div className="obs-coverage-ring" role="img" aria-label={percent == null ? "Pricing coverage not measured" : `${percent}% of inference events have stored estimates`} style={{background:percent == null ? 'var(--surface-muted)' : `conic-gradient(var(--accent) ${Math.max(0,Math.min(100,percent))}%, var(--surface-muted) 0)`}}><div><strong>{percent == null ? "\u2014" : `${percent}%`}</strong><span>{percent == null ? "\u2014" : "Estimated"}</span></div></div>
       <div className="obs-coverage-counts"><div><span className="obs-key obs-input">Priced events</span><strong>{formatInteger(totals.priced_inference_events)}</strong></div><div><span className="obs-key obs-warning">Unpriced events</span><strong>{formatInteger(totals.unpriced_inference_events)}</strong></div><div><span>Verified policy</span><strong>{totals.verified_pricing_coverage == null ? "Not measured" : `${Math.round(totals.verified_pricing_coverage*100)}%`}</strong></div></div></div>
       <div className="obs-coverage-footer"><div><strong>{formatInteger(totals.deterministic_operations)}</strong><span>Deterministic</span></div><div><strong>{formatInteger(totals.legacy_invocation_unknown)}</strong><span>Unknown calls</span></div><div><strong>{formatInteger(totals.legacy_estimate_events)}</strong><span>Unverified estimates</span></div></div>
-      <p className="obs-caption">Estimated paid-tier equivalent / actual billing unavailable</p>
     </section>
     <section className="observability-panel obs-latency-panel" aria-label="Latency distributions">
-      <PanelTitle icon="clock" title="Latency by stage" detail="Independent samples"/>
+      <PanelTitle icon="clock" title="Latency by stage"/>
       {latencies.length ? <div className="obs-table-scroll"><table className="obs-latency-table"><thead><tr><th>Stage</th><th>Mean</th><th>P50</th><th>P95</th><th>Samples</th></tr></thead><tbody>{latencies.map(([name,value]) => <tr key={name} className={value.samples ? '' : 'obs-no-samples'}><th scope="row"><span>{({gemini_inference:'Model inference',semantic_inference:'Semantic analysis',retrieval:'Retrieval',end_to_end:'End-to-end',deterministic_processing:'Deterministic',context_preparation:'Context preparation'} as Record<string,string>)[name] ?? friendlyLabel(name)}</span><div className="obs-latency-track">{value.samples > 0 && value.mean_ms != null && <span style={{width:`${Math.max(0,Math.min(100,value.mean_ms/maxMean*100))}%`}}/>}</div></th><td>{formatDuration(value.mean_ms)}</td><td>{formatDuration(value.p50_ms)}</td><td>{formatDuration(value.p95_ms)}</td><td>{value.samples}</td></tr>)}</tbody></table></div> : <p className="obs-empty-inline">No timing samples recorded.</p>}
-      <p className="obs-caption">Inference excludes deterministic responses / P50 median / P95 tail latency</p>
-      <details className="obs-audit-details"><summary>Measurement policy</summary><p>{metrics.analytics?.latency_policy ?? "Timing policy not recorded."}</p></details>
     </section>
   </div>;
 }
