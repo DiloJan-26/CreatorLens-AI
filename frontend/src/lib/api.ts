@@ -76,8 +76,10 @@ export async function getEvaluationRun(
 export async function getCostMetrics(
   projectId?: string | null,
   limit = 50,
+  operationType?: import("@/types/cost").OperationType | null,
 ): Promise<CostMetricsResponse> {
   const params = new URLSearchParams({ limit: String(limit) });
+  if (operationType) params.set("operation_type", operationType);
 
   if (projectId) {
     params.set("project_id", projectId);

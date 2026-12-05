@@ -177,11 +177,13 @@ def _message_text(message: object) -> str:
     return ""
 
 
-async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, timeout=None):
+async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, timeout=None, expected_text=None):
     """Instrument the existing explicit diagnostic, without any fabricated project."""
     from time import perf_counter
     from datetime import datetime, UTC
+    import asyncio
     from app.llm.token_usage import TokenUsage,parse_token_usage
+    from app.llm.operation_telemetry import outcome_metadata
     from app.services.llm_observability_service import start_llm_run,complete_llm_run,fail_llm_run,record_cost_event,annotate_operation
     run=start_llm_run(project_id=project_id,llm_provider='gemini',llm_model=model,prompt_name='diagnostic_generation',prompt_version='1.0.0',
         operation_type='diagnostic_generation',execution_mode='runtime',provider_invocation_count=0)
@@ -198,17 +200,23 @@ async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, tim
                     if timeout is None:
                         response=await llm.ainvoke(prompt)
                     else:
-                        import asyncio
                         response=await asyncio.wait_for(llm.ainvoke(prompt),timeout=timeout)
             finally:
                 latency=round((perf_counter()-invocation_started)*1000)
         usage=parse_token_usage(response)
         if not _message_text(response).strip():raise ValueError('Empty diagnostic response.')
-        complete_llm_run(run,usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=span.trace_id)
+        valid = expected_text is None or _message_text(response).strip().rstrip(".! ").upper() == expected_text.upper()
+        metadata = outcome_metadata("diagnostic_passed" if valid and expected_text is not None else "diagnostic_response" if valid else "diagnostic_failed",failure_category=None if valid else "unexpected_response")
+        if valid:
+            complete_llm_run(run,usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=span.trace_id,telemetry=metadata)
+        else:
+            fail_llm_run(run,error_code="DIAGNOSTIC_UNEXPECTED_RESPONSE",usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=span.trace_id,telemetry=metadata)
         return response
-    except BaseException:
+    except BaseException as error:
+        from app.services.llm_diagnostic_service import provider_failure
+        category = "cancelled" if isinstance(error, asyncio.CancelledError) else provider_failure(error)[0]
         latency=latency if latency is not None else round((perf_counter()-started)*1000)
-        fail_llm_run(run,error_code='DIAGNOSTIC_GENERATION_FAILED',usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=getattr(span,'trace_id',None))
+        fail_llm_run(run,error_code='DIAGNOSTIC_GENERATION_FAILED',usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=getattr(span,'trace_id',None),telemetry=outcome_metadata("diagnostic_failed",failure_category=category))
         raise
     finally:
         record_cost_event(llm_run_id=run,project_id=project_id,llm_provider='gemini',llm_model=model,usage=usage,provider_invocation_count=1,inference_at=inference_at)

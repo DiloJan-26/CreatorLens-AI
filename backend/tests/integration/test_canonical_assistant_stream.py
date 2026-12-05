@@ -15,7 +15,7 @@ def decode(event):
     return lines[0].removeprefix('event: ').strip(),json.loads(lines[1].removeprefix('data: '))
 
 
-@pytest.mark.parametrize('mode',['deterministic','generated','malformed','timeout','changed'])
+@pytest.mark.parametrize('mode',['deterministic','generated','malformed','timeout','changed','input_rejected','admission_rejected'])
 def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mode):
     project=configure(monkeypatch,semantic('content_1',{'verbal_hook_clarity':'partial'}),semantic('content_2'))
     monkeypatch.setattr(context_builder,'retrieve_project_chunks',lambda **kwargs:RetrieveResponse(project_id=PROJECT,query='Explain the opening',total_results=0,results=[]))
@@ -23,13 +23,21 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
     question='Who wins under Reach?' if mode=='deterministic' else 'Why is this hook clearer?'
     expected_context=intelligence_context.build_intelligence_context(PROJECT,question,'reach')
     expected=intelligence_context.canonical_answer(expected_context,question,'performance_reasoning' if mode=='deterministic' else 'hook_analysis')
-    counts={'admissions':0,'invoke':0,'provider':[],'complete':[],'failed':[],'cost':[],'messages':[],'citations':[]}
+    counts={'admissions':0,'invoke':0,'provider':[],'complete':[],'failed':[],'cost':[],'messages':[],'citations':[],'annotations':[],'settlements':[]}
     from app.services import provider_admission
     def admit(*args,**kwargs):
         counts['admissions']+=1
+        if mode=='admission_rejected':
+            from fastapi import HTTPException
+            raise HTTPException(429,'Synthetic limit')
         return "mocked-stream-admission"  # Explicit synthetic admission; no provider/database call.
     monkeypatch.setattr(provider_admission,'admit_current',admit)
-    monkeypatch.setattr(provider_admission,'finish',lambda *args,**kwargs:None)
+    monkeypatch.setattr(provider_admission,'finish',lambda *args,**kwargs:counts['settlements'].append(kwargs))
+    if mode=='input_rejected':
+        def reject_input(*args):
+            from fastapi import HTTPException
+            raise HTTPException(413,'Synthetic input bound')
+        monkeypatch.setattr(provider_admission,'check_input',reject_input)
     monkeypatch.setattr(chat_service,'create_or_get_session',lambda **kwargs:ChatSession(session_id='session',project_id=PROJECT,created_at='now',updated_at='now'))
     def add(**kwargs):
         counts['messages'].append(kwargs)
@@ -38,6 +46,7 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
     monkeypatch.setattr(chat_service,'get_recent_messages',lambda **kwargs:[])
     monkeypatch.setattr(chat_service,'get_project_runtime_signals',lambda project_id:SimpleNamespace(cache_hit=None,cache_miss=None,transcript_provider=None,transcript_fallback_used=None,embedding_reused=None))
     monkeypatch.setattr(chat_service,'start_llm_run',lambda **kwargs:counts['provider'].append(kwargs) or 'run')
+    monkeypatch.setattr(chat_service,'annotate_operation',lambda *args,**kwargs:counts['annotations'].append(kwargs))
     monkeypatch.setattr(chat_service,'complete_llm_run',lambda *args,**kwargs:counts['complete'].append(kwargs))
     def fail(run_id,*,error_code,usage=None,retrieval_latency_ms=None,llm_latency_ms=None,langsmith_trace_id=None,provider_invocation_count=None):
         counts['failed'].append(dict(error_code=error_code,usage=usage,provider_invocation_count=provider_invocation_count,retrieval_latency_ms=retrieval_latency_ms,llm_latency_ms=llm_latency_ms,langsmith_trace_id=langsmith_trace_id))
@@ -63,6 +72,16 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
     monkeypatch.setattr(chat_service,'get_llm',llm)
     async def collect():return [decode(event) async for event in chat_service.stream_chat_answer(PROJECT,ChatStreamRequest(message=question,objective='reach'))]
     events=asyncio.run(collect())
+    final=counts['annotations'][-1]
+    if mode in {'input_rejected','admission_rejected'}:
+        assert counts['invoke']==0 and counts['cost'][0]['provider_invocation_count']==0
+        assert final['telemetry']['outcome']=='rejected' and final['telemetry']['failure_category']=='admission'
+        assert counts['failed'][0]['llm_latency_ms'] is None
+        assert any(name=='error' for name,data in events)
+        assert not any(name=='structured_answer' for name,data in events)
+        if mode=='input_rejected':assert counts['settlements'][0]['known_not_invoked'] is True
+        else:assert not counts['settlements']
+        return
     assert not any(name=='error' for name,data in events)
     structured=[data for name,data in events if name=='structured_answer']
     assert len(structured)==1
@@ -77,18 +96,25 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
     assert bool(counts['citations'])==(mode!='changed')
     assert 'Confidence:' not in counts['messages'][1]['content']
     if mode=='deterministic':
+        assert final['telemetry']['outcome']=='deterministic_answer'
         assert counts['admissions']==0
         assert counts['invoke']==0 and counts['provider'][0]['llm_provider']=='internal'
         assert counts['cost'][0]['usage'].total_tokens==0
     else:
         assert counts['admissions']==1
-        assert 'provider_operation_id' in counts['provider'][0]['telemetry']
+        assert any('provider_operation_id' in row.get('telemetry',{}) for row in counts['annotations'])
         assert counts['invoke']==1 and counts['provider'][0]['llm_provider']=='gemini'
         if mode=='timeout':
+            assert final['telemetry']['outcome']=='provider_fallback' and final['telemetry']['failure_category']=='timeout'
+            assert 'validation' not in final['telemetry']
             assert counts['failed'][0]['error_code']=='ASSISTANT_PROVIDER_FAILURE'
             assert counts['failed'][0]['provider_invocation_count']==1
             assert counts['cost'][0]['usage'].total_tokens is None
-        else:assert counts['cost'][0]['usage'].total_tokens==125
+        else:
+            assert counts['cost'][0]['usage'].total_tokens==125
+            assert final['telemetry']['validation']['used_fallback']==structured[0]['fallback_used']
+            assert final['telemetry']['validation']['warning_count']==len(structured[0]['warnings'])
+            if mode=='malformed':assert final['telemetry']['outcome']=='validation_fallback'
     assert len(counts['cost'])==1
     assert counts['cost'][0]['provider_invocation_count']==(0 if mode=='deterministic' else 1)
     if mode in {'malformed','timeout'}:assert structured[0]['fallback_used'] and structured[0]['warnings']

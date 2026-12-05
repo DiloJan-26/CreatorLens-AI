@@ -68,9 +68,10 @@ class CostRepository:
         ).all()
         return [self.to_record(event) for event in events]
 
-    def summary(self, *, project_id: str | None = None) -> dict[str, Any]:
+    def summary(self, *, project_id: str | None = None, operation_type: str | None = None) -> dict[str, Any]:
         # Aggregate the entire scope, independently of paginated history.
-        runtime=or_(LlmRun.execution_mode.is_(None),LlmRun.execution_mode=='runtime')
+        from app.llm.operation_telemetry import operation_predicate
+        runtime=or_(LlmRun.execution_mode.is_(None),LlmRun.execution_mode=='runtime') & operation_predicate(operation_type)
         events=select(func.count(CostEvent.id),func.sum(CostEvent.input_tokens),func.sum(CostEvent.output_tokens),
             func.sum(CostEvent.total_tokens),func.sum(exact_cost_expression())).join(LlmRun,CostEvent.llm_run_id==LlmRun.id).where(runtime)
         if project_id is not None: events=events.where(CostEvent.project_id==project_id)

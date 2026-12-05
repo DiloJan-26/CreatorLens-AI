@@ -80,6 +80,9 @@ def start_llm_run(**kwargs: Any) -> str | None:
     if not is_database_configured():
         return None
     try:
+        from app.core.config import get_settings
+        revision = getattr(get_settings(), "deployment_version", None)
+        kwargs["telemetry"] = {**({"deployment_revision": revision} if revision else {}), **(kwargs.get("telemetry") or {})}
         with database_session() as session:
             return LlmRunRepository(session).start(**kwargs).id
     except Exception:
@@ -177,6 +180,7 @@ def get_cost_metrics(
     project_id: str | None = None,
     limit: int = 50,
     include_runs: bool = True,
+    operation_type: str | None = None,
 ) -> CostMetricsResponse:
     if not is_database_configured():
         return CostMetricsResponse(
@@ -185,11 +189,11 @@ def get_cost_metrics(
             runs=[],
         )
     with database_session() as session:
-        totals = CostRepository(session).summary(project_id=project_id)
+        totals = CostRepository(session).summary(project_id=project_id, operation_type=operation_type)
         from app.llm.operation_analytics import operation_analytics
-        analytics=operation_analytics(session,project_id)
+        analytics=operation_analytics(session,project_id,operation_type=operation_type)
         # Global Engineering summaries expose no per-user/project/session/trace IDs.
-        runs = LlmRunRepository(session).list_recent(project_id=project_id, limit=limit) if include_runs else []
+        runs = LlmRunRepository(session).list_recent(project_id=project_id, limit=limit, operation_type=operation_type) if include_runs else []
         # One scoped query for the displayed run cost breakdowns; no inference.
         from sqlalchemy import select
         from app.db.models.llm_observability import CostEvent
@@ -198,7 +202,7 @@ def get_cost_metrics(
         for event in events: by_run.setdefault(event.llm_run_id,[]).append(CostRepository.to_record(event))
         for run in runs: run['cost_events']=by_run.get(run['id'],[])
     return CostMetricsResponse(
-        project_id=project_id,
+        project_id=project_id, operation_type=operation_type,
         totals=CostTotals(**totals), analytics=analytics,
         runs=[LlmRunSummary(**run) for run in runs],
     )

@@ -235,7 +235,12 @@ console.log('Chat answer contracts passed: explanation first, collapsed sources 
 // Observability uses stored counters and timings without inventing cost or live health.
 const {observabilityFixture}=await import('./observability-fixture.mjs');
 const telemetry=observabilityFixture();
-const {OperationCoverage,RunInspection,UsagePanel,SummaryCards}=load(path.join(sourceRoot,'components/CostDashboard.tsx'));
+const {OperationCoverage,RunInspection,UsagePanel,SummaryCards,ReliabilityPanels}=load(path.join(sourceRoot,'components/CostDashboard.tsx'));
+const health=render(ReliabilityPanels,{metrics:telemetry});
+assert(health.includes('Response outcomes')&&health.includes('Validated response')&&health.includes('Operation reliability'));
+assert(health.includes('2 classified / 2 operations')&&health.includes('0.0% failed'));
+const historicalHealth=render(ReliabilityPanels,{metrics:{...telemetry,analytics:{}}});
+assert(historicalHealth.includes('Outcomes not recorded.')&&!historicalHealth.includes('0.0% failed'));
 const latencyCoverage=render(OperationCoverage,{metrics:telemetry});
 assert(latencyCoverage.includes('Pricing coverage')&&latencyCoverage.includes('Latency by stage'));
 assert(latencyCoverage.includes('9.32 s')&&latencyCoverage.includes('Semantic analysis'));

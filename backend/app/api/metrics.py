@@ -14,6 +14,7 @@ from app.services.metric_source_service import (
     save_verified_metrics_with_summary,
 )
 from app.schemas.cost import CostMetricsResponse
+from app.llm.operation_telemetry import OperationType
 from app.services.llm_observability_service import get_cost_metrics
 
 
@@ -40,8 +41,9 @@ cost_router = APIRouter(
 def get_cost_metrics_endpoint(
     project_id: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    operation_type: OperationType | None = Query(default=None),
 ) -> CostMetricsResponse:
-    return get_cost_metrics(project_id=project_id, limit=limit, include_runs=project_id is not None)
+    return get_cost_metrics(project_id=project_id, limit=limit, include_runs=project_id is not None, operation_type=operation_type)
 
 
 @router.get(

@@ -66,6 +66,7 @@ class LlmRunSummary(BaseModel):
 
 class CostMetricsResponse(BaseModel):
     project_id: str | None = None
+    operation_type: str | None = None
     totals: CostTotals
     analytics: dict = Field(default_factory=dict)
     runs: list[LlmRunSummary] = Field(default_factory=list)

@@ -14,6 +14,7 @@ import type {
   CostMetricsResponse,
   LlmRunSummary,
   NumericValue,
+  OperationType,
 } from "@/types/cost";
 
 export function CostDashboard() {
@@ -24,6 +25,7 @@ export function CostDashboard() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [operationType, setOperationType] = useState<OperationType | null>(null);
 
   const loadMetrics = useCallback(async () => {
     const version = ++requestVersion.current;
@@ -31,7 +33,7 @@ export function CostDashboard() {
     setError(null);
 
     try {
-      const response = await getCostMetrics(projectId);
+      const response = await getCostMetrics(projectId, 50, operationType);
       if (version !== requestVersion.current) return;
       setMetrics(response);
       setSelectedRunId((current) =>
@@ -44,7 +46,7 @@ export function CostDashboard() {
     } finally {
       if (version === requestVersion.current) setIsLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, operationType]);
 
   useEffect(() => {
     const invalidateRequests = () => {
@@ -123,8 +125,14 @@ export function CostDashboard() {
           ) : error ? (
             <span className="muted text-sm">Refresh incomplete</span>
           ) : (
-            <CoverageBadge run={metrics?.runs[0] ?? null} />
+            <CoverageBadge run={metrics?.runs[0] ?? null} aggregate={!projectId}/>
           )}
+        </div>
+        <div className="obs-operation-filter" role="group" aria-label="Operation filter">
+          {([[null,"All operations"],["rag_assistant_generation","RAG Assistant"],["deterministic_metric_answer","Metric answers"],["diagnostic_generation","LLM checks"],["semantic_feature_extraction","Semantic analysis"]] as const).map(([value,label])=><button type="button" key={value??"all"} aria-pressed={operationType===value} onClick={()=>{
+            if(value===operationType)return;
+            requestVersion.current++;setMetrics(null);setSelectedRunId(null);setIsLoading(true);setOperationType(value);
+          }}>{label}</button>)}
         </div>
         {error ? <ErrorBanner message={error} onRetry={loadMetrics} /> : null}
 
@@ -138,6 +146,7 @@ export function CostDashboard() {
               </p>
             )}
             <SummaryCards metrics={metrics} averages={averages} />
+            <ReliabilityPanels metrics={metrics}/>
             <OperationCoverage metrics={metrics} />
             <div className="engineering-grid">
               <UsagePanel metrics={metrics} averages={averages} />
@@ -296,6 +305,7 @@ export function RunInspection({ run }: { run: LlmRunSummary | null }) {
     <PanelTitle icon="target" title="Run inspector" detail={shortId(run.id)}/>
     <div className="obs-run-heading"><h3>{run.operation_type ? operationLabel(run.operation_type) : friendlyPrompt(run.prompt_name)}</h3><RunState run={run}/></div>
     <div className="obs-run-tags"><span>{run.provider_invocation_count == null ? "Calls not recorded" : `${run.provider_invocation_count} ${run.execution_mode === 'runtime' ? (run.provider_invocation_count === 1 ? 'model call' : 'model calls') : 'invocation markers'}`}</span><span>{run.execution_mode ?? "Mode not recorded"}</span></div>
+    <div className="obs-outcome-row"><span className={`obs-badge ${["validated_answer","deterministic_answer","diagnostic_passed"].includes(run.telemetry?.outcome??"")?"obs-positive":"obs-caution"}`}>{outcomeLabel(run.telemetry?.outcome??"unknown")}</span>{run.telemetry?.failure_category&&<span>{friendlyLabel(run.telemetry.failure_category)}</span>}{run.telemetry?.validation&&<span>{run.telemetry.validation.warning_count} validation warnings</span>}</div>
     <dl className="obs-run-identity"><div><dt>Provider</dt><dd>{run.llm_provider}</dd></div><div><dt>Model</dt><dd>{run.llm_model}</dd></div><div><dt>Prompt</dt><dd>{run.prompt_name ?? "Not recorded"}{run.prompt_version ? ` / v${run.prompt_version}` : ""}</dd></div></dl>
     <div className="obs-run-timings">{timings.map(([name, value]) => <div key={name}><span>{name}</span><strong>{formatDuration(value ?? null)}</strong></div>)}</div>
     <div className="obs-run-tokens"><span>Input <strong>{formatInteger(run.input_tokens)}</strong></span><span>Output <strong>{formatInteger(run.output_tokens)}</strong></span><span>Retrieved <strong>{formatInteger(run.retrieved_chunk_count)}</strong></span></div>
@@ -312,6 +322,7 @@ export function RunInspection({ run }: { run: LlmRunSummary | null }) {
     }) : <p className="obs-empty-inline">No stored cost estimate.</p>}
     {run.error_code && <p className="obs-run-error" role="status"><Icon name="evidence" size={14}/>{run.error_code}</p>}
     <details className="obs-audit-details"><summary>Usage & provenance</summary>
+      <dl className="obs-usage-categories"><div><dt>Deployment</dt><dd>{run.telemetry?.deployment_revision??"Not recorded"}</dd></div></dl>
       <dl className="obs-usage-categories">{[["Cached input",usage.cached_input_tokens],["Thinking",usage.thinking_tokens],["Provider total",usage.provider_total_tokens]].map(([label,value]) => <div key={String(label)}><dt>{String(label)}</dt><dd>{formatInteger(typeof value === 'number' ? value : null)}</dd></div>)}</dl>
       <pre>{JSON.stringify({usage: run.telemetry?.usage ?? null, estimates:run.cost_events ?? []},null,2)}</pre>
     </details>
@@ -392,10 +403,9 @@ function SignalPill({
   );
 }
 
-function CoverageBadge({ run }: { run: LlmRunSummary | null }) {
+function CoverageBadge({ run, aggregate = false }: { run: LlmRunSummary | null; aggregate?: boolean }) {
   const covered = Boolean(
     run &&
-    run.status === "COMPLETED" &&
     run.prompt_version &&
     run.langsmith_trace_id,
   );
@@ -413,10 +423,10 @@ function CoverageBadge({ run }: { run: LlmRunSummary | null }) {
           covered ? "bg-emerald-500" : "bg-amber-500"
         }`}
       />
-      {run
+      {aggregate ? "Aggregate view" : run
         ? covered
-          ? "Observability active"
-          : "Coverage incomplete"
+          ? "Latest run traced"
+          : "Latest run untraced"
         : "No runs available"}
     </span>
   );
@@ -589,4 +599,26 @@ function PanelTitle({icon,title,detail}:{icon:string;title:string;detail?:string
 }
 function operationLabel(name:string) {
   return ({rag_assistant_generation:'RAG assistant',deterministic_metric_answer:'Metric answers',semantic_feature_extraction:'Semantic analysis',diagnostic_generation:'LLM availability checks',legacy_unclassified:'Unclassified'} as Record<string,string>)[name] ?? friendlyLabel(name);
+}
+
+function outcomeLabel(name:string) {
+  return ({validated_answer:"Validated response",validation_fallback:"Validation fallback",validation_warning:"Validation warnings",provider_fallback:"Provider fallback",deterministic_answer:"Deterministic answer",diagnostic_passed:"Check passed",diagnostic_failed:"Check failed",diagnostic_response:"Diagnostic response",rejected:"Admission rejected",failed:"Processing failed",cancelled:"Cancelled",unknown:"Outcome not recorded"} as Record<string,string>)[name]??"Outcome not recorded";
+}
+
+export function ReliabilityPanels({metrics}:{metrics:CostMetricsResponse}) {
+  const health=metrics.analytics?.reliability;
+  const outcomes=Object.entries(health?.outcomes??{}).filter(([,value])=>value>0);
+  const errors=Object.entries(health?.failure_categories??{}).filter(([,value])=>value>0);
+  return <div className="obs-health-grid obs-reliability">
+    <section className="observability-panel" aria-label="Response outcomes">
+      <PanelTitle icon="shield" title="Response outcomes" detail={health?`${health.classified_operations} classified / ${health.recorded_operations} operations`:"Not recorded"}/>
+      {health?<><div className="obs-health-stats"><div><span>Output checks</span><strong>{formatInteger(health.validation_assessed)}</strong></div><div><span>Validation fallbacks</span><strong>{health.validation_assessed?formatInteger(health.validation_fallbacks):"\u2014"}</strong></div><div><span>With warnings</span><strong>{health.validation_assessed?formatInteger(health.validation_warning_operations):"\u2014"}</strong></div></div>
+        <div className="obs-outcome-list">{outcomes.map(([name,count])=><div key={name}><span>{outcomeLabel(name)}</span><strong>{formatInteger(count)}</strong></div>)}</div></>:<p className="obs-empty-inline">Outcomes not recorded.</p>}
+    </section>
+    <section className="observability-panel" aria-label="Operation reliability">
+      <PanelTitle icon="target" title="Operation reliability" detail={health?.failure_rate==null?"Not measured":`${(health.failure_rate*100).toFixed(1)}% failed`}/>
+      {health?<><div className="obs-health-stats"><div><span>Failed / recorded</span><strong>{health.failed_operations} / {health.recorded_operations}</strong></div><div><span>Completed</span><strong>{formatInteger(health.completed_operations)}</strong></div><div><span>Running</span><strong>{formatInteger(health.running_operations)}</strong></div></div>
+        <div className="obs-outcome-list">{errors.map(([name,count])=><div key={name}><span>{friendlyLabel(name)}</span><strong>{formatInteger(count)}</strong></div>)}</div></>:<p className="obs-empty-inline">Reliability not recorded.</p>}
+    </section>
+  </div>;
 }

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     youtube_enrichment_daily_units: int = Field(default=100, alias="YOUTUBE_ENRICHMENT_DAILY_UNITS", ge=1, le=10000)
     service_role: Literal["web", "worker"] = Field(default="web", alias="SERVICE_ROLE")
     environment: str = Field(default="local", alias="ENVIRONMENT")
+    deployment_version: str | None = Field(default=None, alias="DEPLOYMENT_VERSION", pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
     engineering_access_key: SecretStr | None = Field(default=None, alias="ENGINEERING_ACCESS_KEY", repr=False)
     engineering_unlock_seconds: int = Field(default=1800, alias="ENGINEERING_UNLOCK_SECONDS", ge=60, le=3600)
 

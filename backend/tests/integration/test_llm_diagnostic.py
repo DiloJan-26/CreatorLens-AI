@@ -71,6 +71,7 @@ def test_success_separate_diagnostic_tracked_once_no_assistant_usage(diagnostic)
     runs=session.scalars(select(LlmRun)).all()
     assert len(runs)==1 and runs[0].project_id==project and runs[0].operation_type=="diagnostic_generation"
     assert runs[0].provider_invocation_count==1
+    assert runs[0].status=="COMPLETED" and runs[0].telemetry['outcome']=='diagnostic_passed'
     from app.db.models.llm_observability import CostEvent
     cost=session.scalar(select(CostEvent));assert cost and cost.project_id==project and cost.estimated_cost_usd is not None
     assert session.scalar(select(func.count()).select_from(ProviderOperation).where(ProviderOperation.kind=="assistant"))==0
@@ -110,6 +111,8 @@ def test_provider_failure_safe_classification_and_accounting(diagnostic,monkeypa
     assert value["status"]=="failed" and value["reason"]==reason and value["provider_invocation_count"]==1
     assert "SECRET" not in str(value) and len(calls)==1
     run=session.scalar(select(LlmRun));assert run.provider_invocation_count==1
+    assert run.status=='FAILED' and run.telemetry['outcome']=='diagnostic_failed'
+    assert run.telemetry['failure_category']==('unexpected_response' if mode=='unexpected' else 'timeout' if mode=='timeout' else 'provider_limit' if mode=='quota' else 'provider_access' if mode=='access' else 'provider_error')
     op=session.scalar(select(ProviderOperation))
     assert op.state==("completed" if mode=="unexpected" else "needs_reconciliation")
     if mode!="unexpected":assert check(client,project).json()["status"]=="blocked" and len(calls)==1
