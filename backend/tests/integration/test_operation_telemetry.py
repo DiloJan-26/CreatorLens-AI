@@ -46,6 +46,14 @@ def test_operation_telemetry_api_scope_pagination_history_and_no_inference(db_se
     assert data['totals']['estimated_cost_usd'] is None
     assert data['analytics']['latencies']['gemini_inference']['samples']==2
     assert data['totals']['actual_billed_cost_usd'] is None
+    with TestClient(app) as client:
+        selected=client.get('/api/metrics/cost',params={'project_id':project,'operation_type':'deterministic_metric_answer','limit':1}).json()
+        assert selected['totals']['total_operations']==1 and selected['totals']['model_invocations']==0
+        assert selected['analytics']['latencies']['gemini_inference']['samples']==0
+        assert selected['runs'][0]['operation_type']=='deterministic_metric_answer'
+        assert selected['operation_type']=='deterministic_metric_answer'
+        assert client.get('/api/metrics/cost',params={'operation_type':'unsupported'}).status_code==422
+        assert client.get('/api/metrics/cost').json()['runs']==[]
 
 
 def test_operation_telemetry_additive_upgrade_downgrade_preserves_legacy_rows(db_session):

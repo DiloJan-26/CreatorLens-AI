@@ -155,8 +155,11 @@ class LlmRunRepository:
         *,
         project_id: str | None = None,
         limit: int = 50,
+        operation_type: str | None = None,
     ) -> list[dict[str, Any]]:
-        statement = select(LlmRun)
+        from app.llm.operation_telemetry import operation_predicate
+        from sqlalchemy import or_
+        statement = select(LlmRun).where(operation_predicate(operation_type), or_(LlmRun.execution_mode.is_(None), LlmRun.execution_mode == 'runtime'))
         if project_id is not None:
             statement = statement.where(LlmRun.project_id == project_id)
         runs = self.session.scalars(
@@ -186,7 +189,10 @@ class LlmRunRepository:
         for name,value in details.items():
             if name not in {'operation_type','execution_mode','provider_invocation_count','end_to_end_latency_ms','context_latency_ms','deterministic_latency_ms','telemetry'}:
                 raise TypeError('Unsupported operation telemetry field.')
-            setattr(run,name,value)
+            if name == 'telemetry' and value is not None:
+                run.telemetry = {**(run.telemetry or {}), **value}
+            else:
+                setattr(run,name,value)
         if usage is not None:
             run.telemetry={**(run.telemetry or {}),'usage':usage.safe_dict()}
             if usage.model_id: run.llm_model=usage.model_id

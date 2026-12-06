@@ -16,6 +16,7 @@ from app.core.config import get_settings
 from app.llm.prompt_registry import get_prompt
 from app.services.llm_observability_service import annotate_operation, intelligence_policy_metadata
 from app.llm.token_usage import TokenUsage, parse_token_usage
+from app.llm.operation_telemetry import outcome_metadata
 from app.llm.tracing import build_trace_metadata, trace_span
 from app.llm.structured_output_service import (
     parse_structured_output,
@@ -100,6 +101,10 @@ async def stream_chat_answer(
     cost_recorded = False
     context_ms = None
     direct_started = None
+    operation_outcome = "failed"
+    failure_category = None
+    answer_validation = None
+    provider_response_received = False
     assistant_answer = ""
     session_id = request.session_id
     citations: list[Citation] = []
@@ -181,6 +186,7 @@ async def stream_chat_answer(
         )
 
         if direct_answer is not None:
+            operation_outcome = "deterministic_answer"
             direct_started = direct_check_started
             prompt_name = "deterministic_metric_answer"
             prompt_version = "2.0.0"
@@ -332,8 +338,6 @@ async def stream_chat_answer(
             )
         runtime_signals = get_project_runtime_signals(project_id)
         from app.services.provider_admission import admit_current,active_operation
-        admitted_operation = admit_current(project_id,"assistant")
-        provider_handle = active_operation.set(admitted_operation)
         llm_run_id = start_llm_run(
             project_id=project_id,
             session_id=session_id,
@@ -341,12 +345,15 @@ async def stream_chat_answer(
             llm_provider=settings.llm_provider,
             llm_model=settings.llm_model,
             operation_type="rag_assistant_generation", execution_mode="runtime", provider_invocation_count=0,
-            telemetry={**intelligence_policy_metadata(rag_context.intelligence),"provider_operation_id":admitted_operation},
+            telemetry=intelligence_policy_metadata(rag_context.intelligence),
             prompt_name=prompt.name,
             prompt_version=prompt.version,
             retrieved_chunk_count=rag_context.retrieved_chunk_count,
             source_balance=rag_context.source_balance,
         )
+        admitted_operation = admit_current(project_id,"assistant")
+        provider_handle = active_operation.set(admitted_operation)
+        annotate_operation(llm_run_id,telemetry={"provider_operation_id":admitted_operation})
         llm = get_llm(streaming=False, max_retries=0, timeout=setting_value(settings,'llm_timeout_seconds'), max_output_tokens=setting_value(settings,'assistant_max_output_tokens'))
         provider_failure = False
         messages = [
@@ -402,7 +409,9 @@ async def stream_chat_answer(
             ),
         )
 
-        llm_started_at = perf_counter()
+        from app.services.provider_admission import check_input
+        check_input(messages)
+        llm_started_at = None
         with trace_span(
             "creatorlens.llm",
             run_type="llm",
@@ -424,21 +433,22 @@ async def stream_chat_answer(
             ),
         ) as llm_trace:
             try:
-                inference_at = datetime.now(UTC)
-                provider_invocations += 1
-                llm_started_at = perf_counter()
-                from app.services.provider_admission import check_input
-                check_input(messages)
                 from langsmith import tracing_context
                 with tracing_context(enabled=False):
+                    inference_at = datetime.now(UTC)
+                    llm_started_at = perf_counter()
+                    provider_invocations += 1
                     response = await asyncio.wait_for(llm.ainvoke(messages), timeout=setting_value(settings,'llm_timeout_seconds')+setting_value(settings,'inference_deadline_grace_seconds'))
-            except Exception:
+                    provider_response_received = True
+            except Exception as provider_error:
+                from app.services.llm_diagnostic_service import provider_failure as classify_failure
+                failure_category = classify_failure(provider_error)[0]
                 if rag_context.intelligence is None:
                     raise
                 provider_failure = True
                 response = SimpleNamespace(content="")
             finally:
-                llm_latency_ms = max(
+                llm_latency_ms = None if llm_started_at is None else max(
                     0,
                     round((perf_counter() - llm_started_at) * 1000),
                 )
@@ -468,6 +478,8 @@ async def stream_chat_answer(
         )
         if provider_failure:
             parsed.warnings.append("Provider request failed; current canonical facts were returned without a generated explanation.")
+        answer_validation = None if provider_failure else parsed
+        operation_outcome = "provider_fallback" if provider_failure else "validation_fallback" if parsed.used_fallback else "validation_warning" if parsed.warnings else "validated_answer"
         structured_answer = parsed.answer
         assistant_answer = render_structured_answer(structured_answer)
 
@@ -610,6 +622,7 @@ async def stream_chat_answer(
         )
         yield sse_event("error", {"message": "Qdrant is not configured."})
     except LLMConfigurationError as exc:
+        failure_category = "configuration"
         fail_llm_run(
             llm_run_id,
             error_code="LLM_NOT_CONFIGURED",
@@ -619,6 +632,8 @@ async def stream_chat_answer(
         )
         yield sse_event("error", {"message": str(exc)})
     except HTTPException as exc:
+        operation_outcome = "rejected"
+        failure_category = "admission"
         fail_llm_run(llm_run_id,error_code="USAGE_ADMISSION_DENIED",usage=usage,provider_invocation_count=provider_invocations,llm_latency_ms=llm_latency_ms)
         yield sse_event("error",{"message":str(exc.detail),"status":exc.status_code,"retry_after":(exc.headers or {}).get("Retry-After")})
     except Exception:
@@ -636,6 +651,8 @@ async def stream_chat_answer(
         )
         yield sse_event("error", {"message": "Could not stream chat answer."})
     except asyncio.CancelledError:
+        operation_outcome = "cancelled"
+        failure_category = "cancelled"
         fail_llm_run(llm_run_id,error_code='CHAT_CANCELLED',usage=usage,
             provider_invocation_count=provider_invocations,llm_latency_ms=llm_latency_ms)
         raise
@@ -643,11 +660,12 @@ async def stream_chat_answer(
         if "provider_handle" in locals():
             from app.services.provider_admission import active_operation,finish
             try:
-                finish(admitted_operation,known_response=provider_invocations > 0 and not locals().get("provider_failure", True))
+                finish(admitted_operation,known_response=provider_response_received,known_not_invoked=provider_invocations == 0)
             finally:
                 active_operation.reset(provider_handle)
         if llm_run_id is not None:
             annotate_operation(llm_run_id,usage=usage,provider_invocation_count=provider_invocations,
+                telemetry={**outcome_metadata(operation_outcome,failure_category=failure_category or ("application_error" if operation_outcome=="failed" else None),validation=answer_validation),"provider_response_received":provider_response_received},
                 context_latency_ms=context_ms,end_to_end_latency_ms=round((perf_counter()-request_started)*1000),
                 deterministic_latency_ms=round((perf_counter()-direct_started)*1000) if direct_started is not None else None)
             if not cost_recorded:

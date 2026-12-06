@@ -1,4 +1,13 @@
 export type NumericValue = number | string;
+export type OperationType = "rag_assistant_generation" | "diagnostic_generation" | "deterministic_metric_answer" | "semantic_feature_extraction" | "legacy_unclassified";
+export type OperationReliability = {
+  recorded_operations: number; completed_operations: number; failed_operations: number;
+  running_operations: number; failure_rate: number | null;
+  failure_categories: Record<string, number>; outcomes: Record<string, number>;
+  classified_operations: number; unknown_outcomes: number;
+  validation_assessed: number; validation_fallbacks: number;
+  validation_warning_operations: number; validation_warning_count: number;
+};
 
 export type CostTotals = {
   event_count: number;
@@ -52,7 +61,9 @@ export type LlmRunSummary = {
   end_to_end_latency_ms?: number | null;
   context_latency_ms?: number | null;
   deterministic_latency_ms?: number | null;
-  telemetry?: {usage?: Record<string, unknown>; content_id?: string; snapshot_id?: string} | null;
+  telemetry?: {usage?: Record<string, unknown>; content_id?: string; snapshot_id?: string;
+    outcome?: string; failure_category?: string; deployment_revision?: string;
+    validation?: {used_fallback: boolean; warning_count: number}} | null;
   cost_events?: {estimated_cost_usd: NumericValue | null; estimate_details?: {
     status: string; reason?: string; model?: string; policy_version?: string; service_tier?: string;
     components?: Record<string, string>; priced_subtotal_usd?: NumericValue | null;
@@ -61,8 +72,10 @@ export type LlmRunSummary = {
 
 export type CostMetricsResponse = {
   project_id: string | null;
+  operation_type?: OperationType | null;
   totals: CostTotals;
   analytics?: {
+    reliability?: OperationReliability;
     latencies?: Record<string, {samples: number; mean_ms: number | null; p50_ms: number | null; p95_ms: number | null}>;
     operations?: Record<string, number>;
     daily?: {date: string; operations: number; model_invocations: number}[];

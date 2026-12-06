@@ -32,7 +32,7 @@ try {
  await context.route('**/*',route=>route.request().url().startsWith(origin)?route.continue():route.abort());
  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));await page.clock.install();await page.goto(origin);
  const button=page.getByRole('button',{name:'Check LLM availability',exact:true});await button.waitFor();
- await page.getByText('Coverage incomplete',{exact:true}).waitFor();
+ await page.getByText('Latest run untraced',{exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>window.fixture.calls.length),0);
  assert(await page.locator('.llm-check-untested').count());
  assert(await page.locator('.page-title-row').getByRole('button',{name:'Check LLM availability'}).count());
@@ -43,7 +43,7 @@ try {
  await page.evaluate(()=>document.querySelector('.llm-check-button').click());assert.equal(await page.evaluate(()=>window.fixture.calls.length),1);
  await page.evaluate(()=>window.fixture.resolve({status:'reachable',provider:'gemini',model:'fixture',checked_at:new Date().toISOString(),provider_invocation_count:1,retry_after_seconds:0,message:'The last check received a valid Gemini response.'}));
  await page.locator('.llm-check-reachable').waitFor();assert(await button.isDisabled());
- assert((await button.getAttribute('title')).includes('fixture'));assert(await page.getByText('Coverage incomplete',{exact:true}).count());
+ assert((await button.getAttribute('title')).includes('fixture'));assert(await page.getByText('Latest run untraced',{exact:true}).count());
  await page.screenshot({path:path.join(temp,'llm-check-desktop.png'),fullPage:true});
  await page.clock.fastForward(60001);assert.equal(await page.evaluate(()=>window.fixture.calls.length),1);await button.click();
  await page.evaluate(()=>window.fixture.resolve({status:'blocked',provider:'gemini',model:'fixture',checked_at:new Date().toISOString(),provider_invocation_count:0,retry_after_seconds:0,message:'External provider execution is suspended.'}));

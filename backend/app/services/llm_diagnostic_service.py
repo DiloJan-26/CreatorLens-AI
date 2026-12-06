@@ -52,7 +52,7 @@ async def check_availability(project_id):
             timeout=min(setting_value(settings,"llm_timeout_seconds"),15)
             llm=get_llm(streaming=False,temperature=0,max_output_tokens=min(setting_value(settings,"diagnostic_max_output_tokens"),80),max_retries=0,timeout=timeout)
             result["provider_invocation_count"]=1
-            response=await _tracked_diagnostic_invoke(llm,PROMPT,settings.llm_model,project_id=project_id,timeout=timeout)
+            response=await _tracked_diagnostic_invoke(llm,PROMPT,settings.llm_model,project_id=project_id,timeout=timeout,expected_text="OK")
             known_response=bool(_message_text(response).strip())
             # Arbitrary non-empty answers do not prove the fixed check succeeded.
             if _message_text(response).strip().rstrip(".! ").upper()!="OK":
