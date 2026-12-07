@@ -10,6 +10,7 @@ from app.models.chat import (
     RagContext,
 )
 from app.rag.chat_service import stream_chat_answer
+from app.rag.conversation_resolution import HISTORY_LIMIT
 from app.rag.context_builder import (
     RagContextProjectNotFoundError,
     RagContextValidationError,
@@ -130,7 +131,7 @@ def preview_chat_context_endpoint(
             get_recent_messages(
                 project_id=project_id,
                 session_id=payload.session_id,
-                limit=10,
+                limit=HISTORY_LIMIT,
             )
             if payload.session_id
             else None
@@ -140,6 +141,7 @@ def preview_chat_context_endpoint(
             message=payload.message,
             recent_messages=recent_messages,
             objective=payload.objective,
+            session_id=payload.session_id,
         )
     except RagContextProjectNotFoundError:
         raise HTTPException(

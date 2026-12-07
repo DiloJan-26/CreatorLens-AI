@@ -96,14 +96,18 @@ def build_rag_context(
     message: str,
     recent_messages: list[ChatMessage] | None = None,
     objective=None,
+    *,
+    session_id: str | None = None,
 ) -> RagContext:
     from app.rag.intelligence_context import build_intelligence_context, compact_prompt_context, snapshot_fingerprint
     from app.rag.intelligence_context import recommendation_items
-    from app.rag.query_router import plan_operation, resolve_request
+    from app.rag.conversation_resolution import resolve_conversational_request, scoped_history
+    from app.rag.query_router import plan_operation
     from app.services.storage_compat_service import get_rag_chunks
     query=message.strip()
     if not query:raise RagContextValidationError("Message must not be empty.")
-    request = resolve_request(query)
+    history = scoped_history(recent_messages or [], project_id, session_id)
+    request = resolve_conversational_request(query, history)
     analytical = request.analytical
     try:intelligence=build_intelligence_context(project_id,request.authority_query,objective)
     except ValueError as exc:
@@ -212,11 +216,17 @@ def build_grounded_prompt_inputs(
     project_id: str,
     message: str,
     recent_messages: list[ChatMessage] | None = None,
+    *,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
+    from app.rag.conversation_resolution import scoped_history
+
+    history = scoped_history(recent_messages or [], project_id, session_id)
     rag_context = build_rag_context(
         project_id=project_id,
         message=message,
-        recent_messages=recent_messages,
+        recent_messages=history,
+        session_id=session_id,
     )
 
     return {
@@ -224,7 +234,7 @@ def build_grounded_prompt_inputs(
         "structured_context": rag_context.structured_context,
         "retrieved_context": rag_context.retrieved_context,
         "citations": [citation.model_dump() for citation in rag_context.citations],
-        "history_text": _history_text(recent_messages or []),
+        "history_text": _history_text(history),
     }
 
 

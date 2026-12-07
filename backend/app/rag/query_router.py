@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import re
 from typing import TypedDict
@@ -10,13 +11,13 @@ from app.schemas.retrieval import RetrievalMode
 
 SLOTS = ("content_1", "content_2")
 SLOT_PATTERN = re.compile(
-    r"\b(?:content|video|clip)\s*([12]|one|two)\b|\b(?:the\s+)?(first|second)\s+(?:video|clip|content)\b"
+    r"\b(?:content|video|clip)\s*([12]|one|two)\b|\b(?:the\s+)?(first|second)\s+(?:video|clip|content)\b", re.I,
 )
 SOURCE_REQUEST = re.compile(
     r"^(?:please )?(?:summari[sz]e|outline|paraphrase|describe|explain|compare|contrast)\b"
     r".{0,85}\b(?:transcripts?|messages?|wording|passages?|advice|recommendations?|mentions?|topics?)\b"
 )
-BOTH_PATTERN = re.compile(r"\b(?:both|each)\b|\b(?:the\s+)?two\s+(?:videos|clips|transcripts|openings)\b")
+BOTH_PATTERN = re.compile(r"\b(?:both|each)\b|\b(?:the\s+)?two\s+(?:videos|clips|transcripts|openings)\b", re.I)
 COMPARE_PATTERN = re.compile(r"\b(?:compare|comparison|contrast|versus|vs|difference|which|winner|wins|leads|outperform(?:s|ed)?)\b")
 ATTRIBUTION = re.compile(
     r"\b(?:does|did|do)\s+(.{1,80}?)\s+(?:say|suggest|recommend|ask|mention|state|describe|use|advise|connect|tell|name)\b"
@@ -47,9 +48,24 @@ HOOK = re.compile(r"\b(?:hooks?|openings?|beginning|intro(?:duction)?|first (?:f
 OPENING_LOCATION = re.compile(r"\b(?:in|during|at|from|of)\s+(?:the\s+|its\s+)?(?:(?:both|two)\s+)?(?:opening|beginning|intro|first (?:few |five |[1-8] )?seconds)\b")
 OUT_OF_SCOPE = re.compile(r"^(?:hello|hi|hey|thanks|thank you|help|what can you do)[!.?]*$|\b(?:write (?:me )?a (?:python|javascript)|weather forecast)\b")
 REFERENCE_PENDING = re.compile(
-    r"\b(?:it|its|the other (?:video|clip|one)|the former|the latter|(?:this|that) (?:one|video|clip))\b"
-    r"|\b(?:this|that)[?.! ]*$"
+    r"\b(?:it|its|the other (?:video|clip|one)|the former|the latter|(?:this|that|the same) (?:one|video|clip)|(?:first|second) one)\b"
+    r"|\b(?:this|that)[?.! ]*$", re.I,
 )
+REFERENCE_CLARIFICATION = "Which video do you mean? Please specify Content 1, Content 2, or both."
+_SUBJECT_PATTERNS = {
+    "opening": HOOK,
+    "description": re.compile(r"\bdescriptions?\b"),
+    "transcript": re.compile(r"\b(?:transcripts?|captions?)\b"),
+    "message": re.compile(r"\bmessages?\b"),
+    "call_to_action": re.compile(r"\b(?:calls?[- ]to[- ]action|ctas?)\b"),
+}
+
+
+def operation_subject(message: str) -> str | None:
+    text = QUOTED.sub(" ", message.casefold())
+    subjects = [name for name, pattern in _SUBJECT_PATTERNS.items() if pattern.search(text)]
+    return subjects[0] if len(subjects) == 1 else None
+
 SOURCE_REFERENCE = re.compile(
     r"\b(?:in|from|according to|using)\s+(?:(?:the|its|both)\s+)?(?:content\s*[12]'s\s+)?(description|transcripts?|captions?)\b"
     r"|\b(?:content|video|clip)\s*[12]'s\s+(description|transcript|captions?)\b"
@@ -91,6 +107,8 @@ class RequestedOperation:
     comparative: bool = False
     explicit: bool = False
     limitation: str | None = None
+    subject: str | None = None
+    contextual: bool = False
 
     @property
     def retrieves(self) -> bool:
@@ -106,8 +124,28 @@ class RequestedOperation:
 
 
 @dataclass(frozen=True)
+class ReferenceBinding:
+    text: str
+    slots: tuple[str, ...]
+    reference: str | None = None
+    subject: str | None = None
+    limitation: str | None = None
+
+
+@dataclass(frozen=True)
 class ResolvedRequest:
     operations: tuple[RequestedOperation, ...]
+    original_question: str | None = None
+    history_messages_inspected: int = 0
+    resumed: bool = False
+
+    @property
+    def contextual(self) -> bool:
+        return self.resumed or any(op.contextual for op in self.operations)
+
+    @property
+    def effective_question(self) -> str:
+        return " ".join(op.text for op in self.operations) if self.contextual else self.original_question or self.primary.text
 
     @property
     def analytical(self) -> RequestedOperation | None:
@@ -207,7 +245,10 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
     return "source", "content_summary" if re.search(r"\b(?:summary|summari[sz]e|about|topic|story|message|transcript)\b", text) or comparison else "general", (), comparison, None
 
 
-def resolve_request(message: str) -> ResolvedRequest:
+def resolve_request(
+    message: str, *,
+    bind_reference: Callable[[str, tuple[RequestedOperation, ...]], ReferenceBinding | None] | None = None,
+) -> ResolvedRequest:
     unquoted = QUOTED.sub(lambda match: " " * len(match[0]), message)
     boundaries = list(CLAUSE.finditer(unquoted))
     if boundaries and re.fullmatch(r"(?:for|about|regarding|as for|in|on)\s+[^,;?!]+", unquoted[:boundaries[0].start()], re.I):
@@ -220,31 +261,43 @@ def resolve_request(message: str) -> ResolvedRequest:
     operations = []
     for part in parts:
         text = " ".join(part.casefold().replace("\u2019", "'").split())
+        action, intent, fields, compare, limitation = _classify(text)
+        bound = bind_reference(part, tuple(operations)) if bind_reference and not limitation else None
+        if bound:
+            if bound.limitation:
+                return ResolvedRequest((_limitation(part, bound.limitation, bound.slots),))
+            part = bound.text
+            text = " ".join(part.casefold().replace("\u2019", "'").split())
+            action, intent, fields, compare, limitation = _classify(text)
         scope_text = QUOTED.sub(" ", text)
         slots, reference, explicit = _scope(scope_text)
-        action, intent, fields, compare, limitation = _classify(text)
+        if limitation:
+            operations.append(_limitation(part, limitation, slots))
+            continue
         attribution = ATTRIBUTION.search(scope_text)
         if action == "source" and attribution and attribution[1]:
             subject_slots, _, subject_explicit = _scope(attribution[1])
             if subject_explicit:
                 slots, reference, explicit = subject_slots, None, True
+        if bound:
+            slots, reference, explicit = bound.slots, bound.reference, True
         if not explicit and operations and not compare and action != "limit":
             previous = operations[-1]
             if previous.explicit or previous.comparative and not REFERENCE_PENDING.search(scope_text):
                 slots, explicit = previous.slots, previous.explicit
         if not explicit and not compare and REFERENCE_PENDING.search(scope_text):
-            return ResolvedRequest((_limitation(part, "Which video do you mean? Please specify Content 1, Content 2, or both."),))
+            return ResolvedRequest((_limitation(part, REFERENCE_CLARIFICATION),))
         compare = len(slots) == 2 and (compare or explicit and action in {"source", "performance"})
         if action == "metric_comparison" and not compare:
             return ResolvedRequest((_limitation(part, "Please specify both videos for a comparison, or ask for the selected video's value.", slots),))
-        if limitation:
-            operations.append(_limitation(part, limitation, slots))
-        else:
-            operations.append(RequestedOperation(action, intent, part, slots, fields, reference, compare, explicit))
+        operations.append(RequestedOperation(
+            action, intent, part, slots, fields, reference, compare, explicit,
+            subject=bound.subject if bound else operation_subject(part), contextual=bool(bound),
+        ))
     if len(operations) == 2:
         a, b = operations
         if a.action == b.action == "metric" and a.slots == b.slots:
-            return ResolvedRequest((replace(a, fields=tuple(dict.fromkeys(a.fields + b.fields))),))
+            return ResolvedRequest((replace(a, fields=tuple(dict.fromkeys(a.fields + b.fields)), contextual=a.contextual or b.contextual),))
         if a.retrieves == b.retrieves or any(op.action not in {"source", "performance", "metric", "metric_comparison", "recommend", "limit"} for op in operations):
             return ResolvedRequest((_limitation(message, "Please separate those operations into two questions so each can use the correct evidence and scope."),))
     return ResolvedRequest(tuple(operations))

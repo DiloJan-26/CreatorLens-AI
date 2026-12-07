@@ -19,9 +19,6 @@ def routed_answer(context, plan: ResolvedRequest, citations):
     analytical = plan.analytical
     evidence = evidence_items(citations)
     constraints = [op.limitation for op in plan.operations if op.limitation]
-    if len(plan.operations) == 1 and constraints:
-        return MetricAnswer(summary=constraints[0], objective=objective, evidence_status="not_assessable", limitations=limitations)
-
     metric = next((op for op in plan.operations if op.action == "metric"), None)
     comparison = next((op for op in plan.operations if op.action == "metric_comparison"), None)
     recommendation = next((op for op in plan.operations if op.action in {"recommend", "rewrite"}), None)

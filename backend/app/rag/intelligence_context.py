@@ -79,8 +79,11 @@ def recommendation_items(context, question, citations, *, operation=None):
     allowed_slots = operation.slots if operation else ((target,) if target else ("content_1", "content_2"))
     labels={c.evidence_id:c.citation_label for c in citations}
     items=[]
+    topic_categories = {"opening": {"opening", "takeaway"}, "description": {"description"}, "call_to_action": {"call_to_action"}}
+    categories = topic_categories.get(operation.subject) if operation and operation.contextual else None
     for r in bundle.get('recommendations',[]):
-        if r['target_slot'] not in allowed_slots:continue
+        if r['target_slot'] not in allowed_slots or categories and r.get('category') not in categories:
+            continue
         refs=[e['evidence_id'] for e in r['evidence']]
         if context['summary'].get('intelligence') and not set(refs).issubset(labels):
             continue
@@ -96,6 +99,9 @@ def canonical_answer(context, question, intent, citations=None, *, request=None)
     objective=context['selected_objective']
     if context['status']!='ready':
         return MetricAnswer(summary='Evidence changed while assembling the answer; please retry.',objective=objective,evidence_status='evidence_changed',limitations=context['limitations'])
+    if request and len(request.operations) == 1 and request.primary.limitation:
+        return MetricAnswer(summary=request.primary.limitation, objective=objective,
+                            evidence_status="not_assessable", limitations=context.get("limitations", []))
     summary=context['summary'];decision=summary['goal_comparison']
     citations=citations if citations is not None else [Citation.model_validate(c) for c in context['citations']]
     if summary.get('intelligence'):
@@ -188,7 +194,7 @@ def compact_prompt_context(context, question, *, request=None):
         contract = answer.model_dump(mode="json", exclude={"evidence", "explanation"})
         return json.dumps(dict(
             policy=context["policy_version"], objective=answer.objective,
-            operations=[dict(action=op.action, scope=op.slots, fields=op.fields) for op in request.operations],
+            operations=[dict(action=op.action, scope=op.slots, fields=op.fields, subject=op.subject) for op in request.operations],
             answer_contract=contract,
         ), ensure_ascii=False)
     if summary.get('intelligence'):

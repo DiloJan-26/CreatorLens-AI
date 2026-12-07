@@ -1294,7 +1294,7 @@ def get_chat_messages(
                 created_at
             FROM chat_messages
             WHERE project_id = ? AND session_id = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT ?
             """,
             (project_id, session_id, safe_limit),
