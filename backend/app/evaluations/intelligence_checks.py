@@ -92,13 +92,16 @@ def execute_case(case,fixture):
         if damage=='type':raw['source_type']=record['source_type']='metadata'
         result=dict(accepted=validate_retrieved_source(RetrievedChunk(**raw),None if damage=='orphan' else record,PROJECT,context) is None)
         if i.get('ranking'):
-            from app.rag.hybrid_search import build_hybrid_candidates
+            from app.rag.hybrid_search import build_hybrid_candidates, eligible_candidates
             from app.rag.reranker import rerank_candidates
             from app.schemas.retrieval import RetrievalMode
             from app.evaluations.intelligence_fixtures import ROOT
             reference=json.loads((ROOT/'fixtures/retrieval_references_v2.json').read_text(encoding='utf-8'))
             collection=[dict(record,chunk_id=d['id'],text=d['text'],chunk_index=n) for n,d in enumerate(reference['documents'])]
-            ranked=rerank_candidates(build_hybrid_candidates(reference['query'],collection,[]),mode=RetrievalMode.HOOK_FOCUSED,top_k=2,balance_slots=False)
+            candidates = build_hybrid_candidates(reference['query'], collection, [])
+            grounded = {row['chunk_id']: row['text'] for row in collection}
+            candidates = eligible_candidates(candidates, reference['query'], grounded, vector_only=False)
+            ranked = rerank_candidates(candidates, mode=RetrievalMode.HOOK_FOCUSED, top_k=2)
             ids=[r.candidate.chunk_id for r in ranked];relevant=set(reference['relevant_ids'])
             hits=len(set(ids)&relevant)
             result.update(ranked_ids=ids,precision_at_k=hits/len(ids) if ids else 0,recall_at_k=hits/len(relevant),identity_correctness=sum(r.candidate.content_id=='eval-content_1' for r in ranked)/len(ranked) if ranked else 0)

@@ -23,8 +23,11 @@ from app.rag.index_compatibility import (
 from app.rag.hybrid_search import (
     HybridCandidate, build_hybrid_candidates, eligible_candidates, matching_query_terms,
 )
-from app.rag.query_router import classify_question, get_retrieval_plan
-from app.rag.reranker import (RankedCandidate, rerank_candidates, SEMANTIC_WEIGHT, KEYWORD_WEIGHT, SOURCE_TYPE_WEIGHT, SLOT_BALANCE_WEIGHT)
+from app.rag.query_router import classify_question, get_retrieval_plan, parse_target_reference_slots
+from app.rag.reranker import (
+    COMPARISON_SLOTS, KEYWORD_WEIGHT, RANKING_POLICY_VERSION, SEMANTIC_WEIGHT,
+    SOURCE_TYPE_WEIGHT, RankedCandidate, rerank_candidates,
+)
 from app.core.config import get_settings
 from app.services.hash_service import hash_payload
 from app.schemas.retrieval import (
@@ -169,26 +172,24 @@ def retrieve_project_chunks(
         invalid_vector_hits = raw_match_count - len(semantic_results)
         generated = build_hybrid_candidates(query, evidence_records, semantic_results)
         candidates = eligible_candidates(generated, query, lexical_texts, vector_only=evidence_search)
-        limitations = []
-        if not evidence_search:
-            slots = {candidate.slot for candidate in candidates if candidate.slot}
-            if not candidates:
-                limitations.append("No eligible passages matched the requested evidence and scope.")
-            elif request.slot is None and mode in {
-                RetrievalMode.BALANCED_COMPARE, RetrievalMode.STRATEGY_RECOMMENDATION,
-            } and len(slots) == 1:
-                missing_slot = "Content 2" if "content_1" in slots else "Content 1"
-                limitations.append(f"No eligible passages matched for {missing_slot}.")
+        model = get_settings().embedding_model_name
+        comparative = not evidence_search and _comparative_request(query, request, source_snapshot)
         ranked = rerank_candidates(
-            candidates,
-            mode=mode,
-            top_k=top_k,
-            balance_slots=mode
-            in {
-                RetrievalMode.BALANCED_COMPARE,
-                RetrievalMode.STRATEGY_RECOMMENDATION,
-            },
+            candidates, mode=mode, top_k=top_k, evidence_search=evidence_search,
+            comparative=comparative, embedding_model=model,
         )
+        limitations = []
+        if not evidence_search and not ranked:
+            limitations.append("No passage met relevance selection for the requested scope.")
+        if comparative:
+            selected_slots = {row.candidate.slot for row in ranked}
+            available_slots = {row["slot"] for row in evidence_records}
+            for missing_slot in sorted(COMPARISON_SLOTS - selected_slots):
+                label = f"Content {missing_slot[-1]}"
+                if missing_slot in available_slots:
+                    limitations.append(f"Insufficient retrieved support selected for {label}. Source passages exist in this scope.")
+                else:
+                    limitations.append(f"No eligible source passage was available for {label} in this scope.")
         results = [_retrieved_chunk(item) for item in ranked]
         if evidence_records and (
             _evidence_snapshot(get_rag_chunks(project_id)) != initial_snapshot
@@ -203,8 +204,7 @@ def retrieve_project_chunks(
                     matching_terms=matching_query_terms(query, item.candidate.text),
                     contributions={"semantic": SEMANTIC_WEIGHT * item.candidate.semantic_score,
                         "keyword": KEYWORD_WEIGHT * item.candidate.keyword_overlap_score,
-                        "source": SOURCE_TYPE_WEIGHT * item.source_type_boost,
-                        "balance": SLOT_BALANCE_WEIGHT * item.slot_balance_bonus})
+                        "source": SOURCE_TYPE_WEIGHT * item.source_type_boost})
 
         duration_ms = _complete_run(
             run_id,
@@ -219,17 +219,18 @@ def retrieve_project_chunks(
             len(records) - invalid_sources - len(evidence_records),
             invalid_sources, invalid_vector_hits, len(generated), len(generated) - len(candidates),
             len(candidates), len(results),
+            extra={"ranking_policy_version": RANKING_POLICY_VERSION},
         )
         return RetrieveResponse(
             purpose=request.purpose,
-            diagnostics=RetrievalDiagnostics(embedding_model=get_settings().embedding_model_name,
+            diagnostics=RetrievalDiagnostics(policy_version=RANKING_POLICY_VERSION, embedding_model=model,
                 embedding_version=compatibility.version if compatibility else None,
                 vector_index_status=index_status,
                 vector_matches=len({r["payload"]["chunk_id"] for r in semantic_results}),
                 eligible_candidates=len(candidates),
                 returned_by_slot={slot: sum(c.slot == slot for c in results) for slot in ("content_1", "content_2")},
                 weights={"semantic": SEMANTIC_WEIGHT, "keyword": KEYWORD_WEIGHT,
-                    "source": SOURCE_TYPE_WEIGHT, "balance": SLOT_BALANCE_WEIGHT}) if evidence_search else None,
+                    "source": SOURCE_TYPE_WEIGHT}) if evidence_search else None,
             project_id=project_id,
             query=query,
             retrieval_mode=mode,
@@ -264,6 +265,22 @@ def retrieve_project_chunks(
             mode.value,
         )
         raise
+
+
+def _comparative_request(query: str, request: RetrieveRequest, snapshot: SourceSnapshot) -> bool:
+    if request.slot is not None:
+        return False
+    if request.platform is not None and len({
+        slot for _, slot, platform in snapshot.revisions if platform == request.platform
+    }) < 2:
+        return False
+    both = re.search(r"\b(?:both|each)\b", query, re.IGNORECASE)
+    target, reference = parse_target_reference_slots(query)
+    if target and reference is None and not both:
+        return False
+    return bool(both or re.search(
+        r"\b(?:compare|contrast|versus|vs|than|differences?|similarities)\b", query, re.IGNORECASE,
+    ))
 
 
 def _evidence_snapshot(records: list[dict[str, Any]]) -> str:

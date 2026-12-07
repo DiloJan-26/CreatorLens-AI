@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 from typing import Any
@@ -58,14 +58,17 @@ def lexical_query_terms(query: str) -> set[str]:
 def eligible_candidates(
     candidates: list["HybridCandidate"], query: str, source_texts: dict[str, str], *, vector_only: bool,
 ) -> list["HybridCandidate"]:
-    query_terms = lexical_query_terms(query) if not vector_only else set()
-    return [
-        candidate for candidate in candidates
-        if candidate.semantic_score > 0 or (
-            query_terms and not vector_only
-            and not query_terms.isdisjoint(_meaningful_tokens(source_texts.get(candidate.chunk_id, "")))
-        )
-    ]
+    if vector_only:
+        return [candidate for candidate in candidates if candidate.semantic_score > 0]
+
+    query_terms = lexical_query_terms(query)
+    eligible = []
+    for candidate in candidates:
+        matches = query_terms.intersection(_meaningful_tokens(source_texts.get(candidate.chunk_id, "")))
+        if candidate.semantic_score > 0 or matches:
+            overlap = len(matches) / len(query_terms) if query_terms else 0.0
+            eligible.append(replace(candidate, grounded_keyword_overlap=overlap))
+    return eligible
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,7 @@ class HybridCandidate:
     semantic_score: float
     keyword_overlap_score: float
     evidence_revision: str | None = None
+    grounded_keyword_overlap: float = 0.0
 
 
 def matching_query_terms(query: str, text: str) -> list[str]:

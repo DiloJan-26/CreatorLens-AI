@@ -88,11 +88,9 @@ def hit(row, score=0.8, **changes):
 def test_dopamine_query_no_longer_fills_with_unrelated_football(pipeline):
     rows, _, run, selected, _, state = pipeline
     question = "Compare how both videos explain dopamine"
-    old = rerank_candidates(
-        build_hybrid_candidates(question, rows[:3], []), mode=MODE, top_k=3, balance_slots=True,
-    )
-    assert {r.candidate.chunk_id for r in old} == {"dopamine", "football", "description"}
-    assert next(r for r in old if r.candidate.chunk_id == "football").candidate.keyword_overlap_score == 0
+    generated = build_hybrid_candidates(question, rows[:3], [])
+    assert {candidate.chunk_id for candidate in generated} == {"dopamine", "football", "description"}
+    assert next(c for c in generated if c.chunk_id == "football").keyword_overlap_score == 0
 
     state["ready"] = False
     response = run(question)
@@ -131,7 +129,9 @@ def test_invalid_vector_can_only_leave_independent_lexical_support(pipeline, dam
 def test_weak_positive_vector_is_a_minimum_signal_not_a_relevance_claim(pipeline):
     rows, hits, run, selected, _, _ = pipeline
     hits[:] = [hit(rows[1], score=.001)]
-    assert {row.chunk_id for row in run("Explain dopamine").results} == {"football", "dopamine"}
+    response = run("Explain dopamine")
+    assert [row.chunk_id for row in response.results] == ["dopamine"]
+    # T03 still admits positive signals to the pool. T04 filters the final evidence.
     assert next(row for row in selected if row.chunk_id == "football").semantic_score == .001
 
 
@@ -196,3 +196,24 @@ def test_valid_transcript_cannot_authorize_a_forged_description_or_out_of_window
     fragment = dict(segment, text="drills begin.")
     assert source.lexical_text(dict(source_type="transcript", **fragment)) == fragment["text"]
     assert source.lexical_text(dict(source_type="transcript", **{**fragment, "end_time": 14.0})) is None
+
+
+def test_comparative_insufficiency_distinguishes_available_sources_from_absence(pipeline):
+    rows, hits, run, _, _, _ = pipeline
+    hits[:] = [hit(rows[0], score=.83), hit(rows[2], score=.527)]
+    both = run("Compare how both videos explain dopamine")
+    assert {r.slot for r in both.results} == {"content_1"}
+    assert any("Content 2. Source passages exist" in note for note in both.evidence_limitations)
+    single = run("Compare how both videos explain dopamine", slot="content_1")
+    assert {r.slot for r in single.results} == {"content_1"}
+    assert not any("Content 2" in note for note in single.evidence_limitations)
+    verbal = run("Compare the transcript passages about dopamine in both videos", source_type="hook")
+    assert any("No eligible source passage was available for Content 2" in note for note in verbal.evidence_limitations)
+
+
+def test_evidence_search_retains_the_weak_vector_for_inspection(pipeline):
+    rows, hits, run, _, _, _ = pipeline
+    hits[:] = [hit(rows[0], score=.83), hit(rows[2], score=.2)]
+    response = run("Compare both videos on dopamine", purpose="evidence_search")
+    assert {r.chunk_id for r in response.results} == {"dopamine", "description"}
+    assert "balance" not in response.diagnostics.weights
