@@ -2,6 +2,7 @@
 import re
 from app.llm.structured_outputs import ComparisonAnswer,MetricAnswer,RecommendationAnswer
 from app.models.chat import Citation
+from app.rag.evidence_manifest import citation_identity
 from app.rag.intelligence_context import canonical_answer
 from app.llm.grounded_claims import (SENTIMENT, METRIC_ASSERTION, sentiment_uncertainty, source_quotation, supported_metric_claim)
 
@@ -25,6 +26,11 @@ def _has_numeric_claim(text):
     return bool(re.search(r'\d',re.sub(r'\bContent\s+[12]\b','Content',text,flags=re.I)))
 
 
+def _quotes_are_presented(text, sources):
+    passages = re.findall(r'["\u201c]([^"\u201d]+)["\u201d]', text)
+    return all(any(quote in (source.excerpt or "") for source in sources) for quote in passages)
+
+
 def _explanation_supported(point, context, citations, evidence):
     """Bound interpretations to owned cited wording; this is not semantic entailment."""
     labels={e.citation_label:e for e in evidence}
@@ -34,8 +40,7 @@ def _explanation_supported(point, context, citations, evidence):
     if _unsupported(text,evidence):return False
     slots={'content_'+n for n in re.findall(r'\bcontent\s+([12])\b',text,re.I)}
     if slots and not slots.issubset({s.slot for s in sources}):return False
-    quoted=re.findall(r'["\u201c]([^"\u201d]+)["\u201d]',text)
-    if any(not any(quote in (s.excerpt or '') for s in sources) for quote in quoted):return False
+    if not _quotes_are_presented(text, sources):return False
     if any(s.source_type=='metadata' and supported_metric_claim(text,context,citations,source=s) for s in sources):return True
     if _has_numeric_claim(text) or DIRECTION.search(text) or METRIC_ASSERTION.search(text) or re.search(r'\b(best|worst|winning|losing)\b',text,re.I):return False
     outside_quotes=re.sub(r'["\u201c][^"\u201d]+["\u201d]','',text)
@@ -55,8 +60,8 @@ def _explanation_supported(point, context, citations, evidence):
 
 
 def validate_generated_answer(answer,context,question,intent,citations,*,request=None):
-    allowed={c['evidence_id']:c for c in context.get('citations',[])}
-    citations=[c for c in citations if c.evidence_id in allowed and c.model_dump(mode='json')==allowed[c.evidence_id]]
+    allowed={citation_identity(c):c for c in context.get('citations',[])}
+    citations=[c for c in citations if c.model_dump(mode='json')==allowed.get(citation_identity(c))]
     base=canonical_answer(context,question,intent,citations,request=request)
     if context['status']!='ready':return base,['Evidence changed; generated response withheld.']
     warnings=[]
@@ -71,6 +76,7 @@ def validate_generated_answer(answer,context,question,intent,citations,*,request
         actual=(item.project_id,item.content_id,item.evidence_id,item.evidence_revision,item.slot,item.platform,item.source_type,item.start_time,item.end_time)
         if actual!=expected or item.project_id!=context['project_id'] or not item.excerpt or item.excerpt not in source.text:
             return fail('Evidence ownership, revision, source type, excerpt or timestamp mismatch.')
+        if not _quotes_are_presented(item.claim, [item]):return fail('A generated quote was absent from the presented source.')
         if _unsupported(item.claim, [item]):return fail('Unsupported outcome, causal or instruction-like claim.')
         # Numerical prose must match a canonical metric assertion or an exact sourced observation.
         if _has_numeric_claim(item.claim) and not supported_metric_claim(item.claim,context,citations,source=source) and item.claim not in source.text:return fail('Generated numeric claim is not a verified source observation.')
@@ -106,7 +112,9 @@ def validate_generated_answer(answer,context,question,intent,citations,*,request
         else:warnings.append('An unsupported or insufficiently sourced explanation was withheld.')
     safe=[]
     for text in ([] if mixed else texts):
-        if supported_metric_claim(text,context,citations):
+        if not _quotes_are_presented(text, answer.evidence):
+            warnings.append('A generated quote was absent from the presented sources.')
+        elif supported_metric_claim(text,context,citations):
             safe.append('Evidence-limited interpretation: '+text[:900])
         elif sentiment_uncertainty(text) or source_quotation(text,answer.evidence):
             safe.append('Evidence-limited interpretation: '+text[:900])

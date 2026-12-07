@@ -1,4 +1,7 @@
+from time import perf_counter
 from typing import Any
+
+from app.core.config import get_settings
 
 from app.insights.insight_models import (
     ComparisonInsight,
@@ -99,7 +102,7 @@ def build_rag_context(
     *,
     session_id: str | None = None,
 ) -> RagContext:
-    from app.rag.intelligence_context import build_intelligence_context, compact_prompt_context, snapshot_fingerprint
+    from app.rag.intelligence_context import build_intelligence_context, snapshot_fingerprint
     from app.rag.intelligence_context import recommendation_items
     from app.rag.conversation_resolution import resolve_conversational_request, scoped_history
     from app.rag.query_router import plan_operation
@@ -135,7 +138,6 @@ def build_rag_context(
         citations.extend(
             c for c in available_citations if c.slot == analytical.reference and c.source_type == "opening"
         )
-    retrieved_context = ""
     response = None
     retained = []
     can_rewrite = (
@@ -162,45 +164,98 @@ def build_rag_context(
                 if problem:
                     intelligence['limitations'].append(problem)
                     continue
-                retained.append(chunk)
-                citations.append(Citation(project_id=project_id,content_id=chunk.content_id,slot=chunk.slot,platform=chunk.platform,
+                retained.append(Citation(project_id=project_id,content_id=chunk.content_id,slot=chunk.slot,platform=chunk.platform,
                     source_type=chunk.source_type,citation_label=chunk.citation_label,text=chunk.text,evidence_id=chunk.chunk_id,
                     evidence_revision=chunk.evidence_revision,start_time=chunk.start_time,end_time=chunk.end_time,score=chunk.score))
-            retrieved_context=_retrieved_context_text(retained)
-            if len(retrieved_context)>14000:
-                retrieved_context=retrieved_context[:14000]+"\nSource context truncated; timestamps describe actual segments, not word-level clipping."
         except QdrantConfigurationError:
             intelligence['limitations'].append('Vector retrieval is unavailable; only current canonical evidence is available.')
     if intelligence['status']=='ready':
         latest=get_project_detail_record(project_id)
         if latest is None or snapshot_fingerprint(latest)!=intelligence['snapshot_fingerprint']:
             intelligence.update(status='evidence_changed',summary=None,citations=[],limitations=['Evidence changed during retrieval; retry the question.'])
-            citations=[];retrieved_context=''
-    # Colliding display labels are ambiguous: retain neither source under that label.
-    by_label={}
-    for citation in citations:by_label.setdefault(citation.citation_label,[]).append(citation)
-    citations=[items[0] for items in by_label.values() if len({c.model_dump_json() for c in items})==1]
+            citations, retained = [], []
     from app.services.evidence_window import requested_verbal_window
-    window=requested_verbal_window(analytical.text) if analytical else None
+    window = requested_verbal_window(analytical.text) if analytical else None
     if window is not None:
-        citations=[c for c in citations if c.source_type not in {'opening','hook','transcript'} or c.start_time is not None and c.end_time is not None and 0<=c.start_time<c.end_time<=window]
-        labels = {c.citation_label for c in citations}
-        retained = [chunk for chunk in retained if chunk.citation_label in labels]
-        retrieved_context = _retrieved_context_text(retained)[:14000]
-        intelligence['limitations'].append(f'Only whole timed verbal sources inside 0-{window:g}s are supplied for this question; no word-level clipping is possible. The canonical Creative Quality decision remains the full configured rubric, not a newly scored narrower-window winner.')
-    intelligence["citations"] = [c.model_dump(mode="json") for c in citations]
-    if analytical and intelligence["status"] == "ready":
-        authoritative_opening = not analytical.source_type and analytical.intent in {"hook_analysis", "rewrite_request"} and any(
-            c.slot in analytical.slots and c.source_type in {"opening", "hook", "transcript"} for c in citations
+        def within_window(citation: Citation) -> bool:
+            if citation.source_type not in {"opening", "hook", "transcript"}:
+                return True
+            start, end = citation.start_time, citation.end_time
+            return start is not None and end is not None and 0 <= start < end <= window
+
+        citations = [c for c in citations if within_window(c)]
+        retained = [c for c in retained if within_window(c)]
+        intelligence["limitations"].append(
+            f"Only whole timed verbal sources inside 0-{window:g}s are supplied for this question; no word-level clipping is possible. "
+            "The canonical Creative Quality decision remains the full configured rubric."
         )
-        intelligence["scoped_evidence_insufficient"] = not retained and not authoritative_opening
-    result = RagContext(project_id=project_id,intent=intent,intelligence=intelligence,
-        structured_context=compact_prompt_context(intelligence,query,request=request),retrieved_context=retrieved_context,
-        citations=citations,retrieval_run_id=response.retrieval_run_id if response else None,
+    return _finalize_context(
+        project_id, query, history, request, intelligence, citations, retained, response, can_rewrite,
+    )
+
+
+def _finalize_context(project_id, question, history, request, intelligence, canonical, retrieved, response, can_rewrite):
+    from app.rag.assistant_prompt import PreparedAssistantPrompt, build_prompt_frame
+    from app.rag.evidence_manifest import EvidenceBudgetError, bind_citations, finalize_manifest
+    from app.rag.intelligence_context import compact_prompt_context
+    from app.services.provider_admission import provider_input_size
+
+    started = perf_counter()
+    sources, identity_removed = bind_citations([*canonical, *retrieved])
+    canonical = [c for c in sources if c.score is None]
+    retrieved = [c for c in sources if c.score is not None]
+    analytical = request.analytical
+    intent = request.primary.intent
+    ready = intelligence["status"] == "ready"
+    opening_available = bool(
+        analytical and not analytical.source_type and analytical.intent in {"hook_analysis", "rewrite_request"}
+        and any(c.slot in analytical.slots and c.source_type in {"opening", "hook", "transcript"} for c in canonical)
+    )
+    if ready and analytical:
+        intelligence["scoped_evidence_insufficient"] = not retrieved and not opening_available
+    intelligence["citations"] = [c.model_dump(mode="json") for c in canonical]
+    structured = compact_prompt_context(intelligence, question, request=request)
+    manifest = prepared = None
+    presented = canonical
+    if ready and analytical and can_rewrite and (retrieved or opening_available):
+        frame = build_prompt_frame(question, intent, structured, history, request=request,
+                                   intelligence=intelligence, citations=canonical)
+        limit = get_settings().provider_input_byte_limit
+        manifest = finalize_manifest(
+            project_id=project_id, scope=analytical.slots, snapshot=intelligence["snapshot_fingerprint"],
+            canonical=canonical, retrieved=retrieved, base_bytes=frame.base_bytes, byte_limit=limit,
+            comparative=analytical.comparative, removed_redundant=identity_removed,
+        )
+        presented = list(manifest.entries)
+        balance = manifest.source_balance
+        if any(balance.values()) or opening_available:
+            messages = frame.messages(manifest.catalog)
+            if provider_input_size(messages) > limit:
+                raise EvidenceBudgetError("Required Assistant input exceeds the configured message budget. Shorten the question.")
+            prepared = PreparedAssistantPrompt(frame.prompt, frame.question, messages)
+        else:
+            intelligence["scoped_evidence_insufficient"] = True
+            intelligence["limitations"].append("Ranked passages could not fit the final evidence budget.")
+            structured = compact_prompt_context(intelligence, question, request=request)
+        intelligence["presented_evidence"] = {
+            **manifest.diagnostics,
+            "retrieval_returned": len(response.results) if response else 0,
+            "retrieval_returned_slots": sorted({c.slot for c in response.results if c.slot}) if response else [],
+            "provider_message_bytes": manifest.input_bytes if prepared else None,
+            "finalization_ms": (perf_counter() - started) * 1000,
+        }
+    intelligence["citations"] = [c.model_dump(mode="json") for c in presented]
+    counts = manifest.source_balance if manifest else dict.fromkeys(("content_1", "content_2"), 0)
+    result = RagContext(
+        project_id=project_id, intent=intent, intelligence=intelligence, structured_context=structured,
+        retrieved_context=manifest.retrieved_context if manifest else "", citations=presented,
+        retrieval_run_id=response.retrieval_run_id if response else None,
         retrieval_latency_ms=response.retrieval_latency_ms if response else 0,
-        retrieved_chunk_count=len([c for c in citations if c.score is not None]),
-        source_balance={slot:sum(c.slot==slot and c.score is not None for c in citations) for slot in ("content_1","content_2")})
+        retrieved_chunk_count=sum(counts.values()), source_balance=counts,
+    )
     result._request_plan = request
+    result._evidence_manifest = manifest
+    result._prepared_prompt = prepared
     return result
 
 
@@ -584,22 +639,6 @@ def _platform_metadata_section(platform_label: str, metadata: Any) -> str:
         )
 
     return "\n".join(lines)
-
-
-def _retrieved_context_text(chunks: list[RetrievedChunk]) -> str:
-    blocks = []
-
-    for index, chunk in enumerate(chunks, start=1):
-        blocks.append(
-            "\n".join(
-                [
-                    f"[Source {index}] {chunk.citation_label}",
-                    chunk.text,
-                ]
-            )
-        )
-
-    return "\n\n".join(blocks)
 
 
 def _citation_from_chunk(chunk: RetrievedChunk) -> Citation:

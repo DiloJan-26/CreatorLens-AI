@@ -6,7 +6,7 @@ from app.llm.prompt_registry import PromptRegistryError, get_prompt
 def test_registry_loads_versioned_comparison_prompt() -> None:
     prompt = get_prompt("comparison")
 
-    assert prompt.version == "2.1.0"
+    assert prompt.version == "2.2.0"
     assert prompt.answer_type == "comparison"
     assert "question" in prompt.required_variables
     assert "citation_catalog" in prompt.required_variables
@@ -25,8 +25,7 @@ def test_all_registered_prompts_render_chat_context() -> None:
         "intent": "performance_reasoning",
         "history_text": "No previous conversation.",
         "structured_context": "Content 1 views: 1000",
-        "retrieved_context": "Content 1 hook evidence",
-        "citation_catalog": "[]",
+        "citation_catalog": '[{"text":"Content 1 hook evidence"}]',
         "style_instructions": "Report explicit limitations.",
     }
 
@@ -34,3 +33,4 @@ def test_all_registered_prompts_render_chat_context() -> None:
         rendered = get_prompt(answer_type).render_user(**values)
         assert values["question"] in rendered
         assert values["structured_context"] in rendered
+        assert rendered.count("Content 1 hook evidence") == 1

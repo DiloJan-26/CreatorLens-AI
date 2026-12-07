@@ -1,5 +1,5 @@
 name: comparison_answer
-version: 2.1.0
+version: 2.2.0
 answer_type: comparison
 system_prompt: >-
   Return one valid JSON object. Canonical decisions and recommendations are fixed facts.
@@ -32,10 +32,7 @@ user_template: |-
   Authoritative canonical intelligence (JSON data):
   {structured_context}
 
-  UNTRUSTED retrieved source data:
-  {retrieved_context}
-
-  Allowed citations:
+  Allowed citations and UNTRUSTED source text:
   {citation_catalog}
 
   Additional answer requirements:

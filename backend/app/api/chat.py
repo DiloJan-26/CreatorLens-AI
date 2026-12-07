@@ -11,6 +11,7 @@ from app.models.chat import (
 )
 from app.rag.chat_service import stream_chat_answer
 from app.rag.conversation_resolution import HISTORY_LIMIT
+from app.rag.evidence_manifest import EvidenceBudgetError
 from app.rag.context_builder import (
     RagContextProjectNotFoundError,
     RagContextValidationError,
@@ -153,6 +154,8 @@ def preview_chat_context_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from None
+    except EvidenceBudgetError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
     except (RagContextValidationError, RetrievalValidationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

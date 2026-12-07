@@ -96,6 +96,8 @@ class Citation(BaseModel):
 
 class RagContext(BaseModel):
     _request_plan = PrivateAttr(default=None)
+    _evidence_manifest = PrivateAttr(default=None)
+    _prepared_prompt = PrivateAttr(default=None)
     intelligence: dict | None = None
     project_id: str
     intent: QuestionIntent

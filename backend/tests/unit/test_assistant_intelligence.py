@@ -312,14 +312,21 @@ def test_optional_hypothetical_draft_requires_owned_action_and_sources(monkeypat
     if valid:assert result.answer.hypothetical_draft.status=='hypothesis'
 
 
-def test_generation_catalog_is_bounded_without_altering_saved_sources(monkeypatch):
-    context=pack(monkeypatch)
-    sources=[Citation.model_validate(c) for c in context['citations']]
-    sources=sources*30
-    original=sources[0].text
-    catalog=json.loads(chat_service._citation_catalog(sources))
-    assert len(catalog)<=20 and all(len(c['text'])<=600 for c in catalog)
-    assert sources[0].text==original
+def test_catalog_uses_complete_bound_canonical_sources(monkeypatch):
+    from app.rag.evidence_manifest import bind_citations, finalize_manifest
+
+    context = pack(monkeypatch)
+    sources = [Citation.model_validate(c) for c in context["citations"]]
+    original = sources[0].text
+    bound, duplicates = bind_citations(sources * 30)
+    manifest = finalize_manifest(
+        project_id=PROJECT, scope=("content_1", "content_2"), snapshot="fixture",
+        canonical=bound, retrieved=[], base_bytes=2, byte_limit=65536,
+        comparative=False, removed_redundant=duplicates,
+    )
+    assert json.loads(manifest.catalog) == [source.model_dump(mode="json") for source in sources]
+    assert sources[0].text == original
+    assert duplicates == len(sources) * 29
 
 
 @pytest.mark.parametrize('question',[
