@@ -50,7 +50,13 @@ def _configure_retrieval_mocks(monkeypatch) -> list[dict[str, object]]:
     snapshot = SourceSnapshot({
         (row["content_id"], row["slot"], row["platform"]): row["evidence_revision"]
         for row in _evidence_records()
-    }, "fixture-snapshot")
+    }, "fixture-snapshot", {
+        (row["content_id"], row["slot"], row["platform"]): {
+            **row, "transcript_evidence": {"status": "valid", "raw_segments": [
+                {key: row[key] for key in ("text", "start_time", "end_time")}
+            ]},
+        } for row in _evidence_records()
+    })
     monkeypatch.setattr(retrieval_service, "read_source_snapshot", lambda _: snapshot)
     monkeypatch.setattr(retrieval_service, "get_project_record", lambda _project_id: {"id": "project-1"})
     monkeypatch.setattr(
@@ -75,7 +81,7 @@ def test_comparison_retrieval_returns_both_slots_and_citation_fields(monkeypatch
     response = retrieval_service.retrieve_project_chunks(
         "project-1",
         RetrieveRequest(
-            query="Why did content 1 perform better than content 2?",
+            query="Compare how content 1 and content 2 introduce the result.",
             top_k=2,
         ),
     )
@@ -97,7 +103,7 @@ def test_comparison_retrieval_returns_both_slots_and_citation_fields(monkeypatch
     monkeypatch.setattr(context_builder, "retrieve_project_chunks", lambda **_kwargs: response)
     context = context_builder.build_rag_context(
         "project-1",
-        "Why did content 1 perform better than content 2?",
+        "Compare how content 1 and content 2 introduce the result.",
     )
 
     assert {citation.slot for citation in context.citations} == {"content_1", "content_2"}

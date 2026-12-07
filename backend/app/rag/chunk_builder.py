@@ -100,9 +100,9 @@ def _build_platform_chunks(
             append_chunk(source_type, label, part)
 
     append_text("metadata", "metadata", _metadata_text(project_id, platform, metadata))
-    description = _description_source_text(platform, metadata)
+    description = description_passage(platform, metadata)
     if description:
-        append_text("description", _description_label(platform), _description_text(platform, metadata, description))
+        append_text("description", _description_label(platform), "".join(description))
 
     clean_segments = _clean_transcript_segments(transcript_segments)
     for source_type, segments in (("hook", _hook_segments(clean_segments)), ("transcript", clean_segments)):
@@ -161,23 +161,25 @@ def _metadata_text(
     return "\n".join(lines)
 
 
-def _description_text(
-    platform: RagPlatform,
-    metadata: dict[str, Any],
-    description: str,
-) -> str:
+def description_passage(
+    platform: RagPlatform, metadata: dict[str, Any],
+) -> tuple[str, str, str] | None:
+    """Return the exact indexed layout and identify the original description body."""
+    description = _description_source_text(platform, metadata)
+    if description is None:
+        return None
     description_name = "Caption" if platform == "instagram" else "Description"
-
-    return "\n".join(
-        [
-            f"Content slot: {_slot_label(_optional_text(metadata.get('slot')))}",
-            f"Platform: {_platform_label(platform)}",
-        f"Title: {_display_value(metadata.get('title'))}",
-        f"{description_name}: {description}",
-        f"Transcript language: {_language_label(metadata.get('detected_language') or metadata.get('transcript_language'))}",
-        f"Hashtags: {_display_hashtags(metadata.get('hashtags'))}",
-        ]
+    prefix = (
+        f"Content slot: {_slot_label(_optional_text(metadata.get('slot')))}\n"
+        f"Platform: {_platform_label(platform)}\n"
+        f"Title: {_display_value(metadata.get('title'))}\n"
+        f"{description_name}: "
     )
+    suffix = (
+        f"\nTranscript language: {_language_label(metadata.get('detected_language') or metadata.get('transcript_language'))}"
+        f"\nHashtags: {_display_hashtags(metadata.get('hashtags'))}"
+    )
+    return prefix, description, suffix
 
 
 def _description_source_text(

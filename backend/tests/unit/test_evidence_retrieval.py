@@ -14,14 +14,20 @@ MODEL = "fixture-embedding-model"
 def search(monkeypatch):
     records = [dict(chunk_id=f"chunk-{n}", project_id="project", content_id=f"video-{n}",
         slot=f"content_{n}", platform="youtube", source_type="metadata" if n == 1 else "transcript",
-        chunk_index=0, start_time=None, end_time=None, title=f"Video {n}", creator="Fixture",
+        chunk_index=0, start_time=None if n == 1 else 0.0, end_time=None if n == 1 else 4.0, title=f"Video {n}", creator="Fixture",
         text="Confirmed views: 1000 and likes: 20." if n == 1 else "Dopamine participates in reward learning.",
         evidence_revision=f"revision-{n}", content_hash=f"hash-{n}", citation_label=f"Content {n} source",
         embedding_model_name=MODEL, embedding_model_version="index-v1:fixture") for n in (1, 2)]
     compatibility = IndexCompatibility(MODEL, "index-v1:fixture", 2)
     snapshot = SourceSnapshot({
         (row["content_id"], row["slot"], row["platform"]): row["evidence_revision"] for row in records
-    }, "fixture-snapshot")
+    }, "fixture-snapshot", {
+        (row["content_id"], row["slot"], row["platform"]): {
+            **row, "transcript_evidence": {"status": "partial", "raw_segments": [
+                {key: row[key] for key in ("text", "start_time", "end_time")}
+            ]},
+        } for row in records
+    })
     for row in records:
         row["chunk_hash"] = hash_chunk(row["text"])
         row["embedding_hash"] = compatibility.embedding_hash(row["chunk_hash"], row["evidence_revision"])

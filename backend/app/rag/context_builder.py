@@ -9,6 +9,10 @@ from app.insights.insight_service import get_creator_insight_summary
 from app.models.chat import ChatMessage, Citation, RagContext
 from app.models.metrics import MetricSourceRecord, MetricSummaryResponse
 from app.models.rag import RetrieveRequest, RetrievedChunk
+from app.rag.evidence_validation import (
+    ANALYTICAL_SOURCES, SOURCE_BINDING_FIELDS, VERBAL_SOURCES,
+    description_excerpt, usable_verbal_quality, valid_timing,
+)
 from app.rag.query_router import (
     classify_question,
     get_retrieval_plan,
@@ -115,6 +119,7 @@ def build_rag_context(
         try:
             response=retrieve_project_chunks(project_id=project_id,request=RetrieveRequest(query=query,top_k=plan['top_k'],
                 platform=plan['platform'],slot=plan['slot'],source_type=plan['source_type'],retrieval_mode=plan['mode']))
+            intelligence['limitations'].extend(response.evidence_limitations)
             records={r['chunk_id']:r for r in get_rag_chunks(project_id)}
             retained=[]
             for chunk in response.results:
@@ -1519,18 +1524,24 @@ def _compact_text(value: str, max_length: int) -> str:
     return f"{normalized[: max_length - 3].rstrip()}..."
 
 
-def validate_retrieved_source(chunk,record,project_id,intelligence):
-    """Pure source-binding boundary shared by chat assembly and offline regressions."""
-    identity=(intelligence['summary']['goal_comparison'].get(chunk.slot or '') or {})
-    quality=(intelligence['content_evidence'].get(chunk.slot) or {}).get('quality',{})
-    fields=('content_id','slot','platform','source_type','text','evidence_revision','start_time','end_time','citation_label')
-    if (not record or record.get('project_id')!=project_id or not chunk.content_id or chunk.content_id!=identity.get('content_id')
-        or chunk.platform!=identity.get('platform') or not chunk.evidence_revision or chunk.evidence_revision!=identity.get('transcript_revision')
-        or any(record.get(k)!=getattr(chunk,k) for k in fields) or chunk.source_type not in {'hook','transcript','description'}
-        or quality.get('status') not in {'valid','partial'}):
-        return 'A retrieved source was withheld because ownership, current revision, type or stored text/timing could not be verified.'
-    if chunk.start_time is not None or chunk.end_time is not None:
-        duration=intelligence['content_evidence'][chunk.slot]['duration']
-        if chunk.start_time is None or chunk.end_time is None or not 0<=chunk.start_time<chunk.end_time or duration is not None and chunk.end_time>duration:
-            return 'A retrieved source has invalid timestamp coverage.'
+def validate_retrieved_source(chunk, record, project_id, intelligence):
+    """Recheck final citations against canonical identity and the current SQL passage."""
+    identity = intelligence["summary"]["goal_comparison"].get(chunk.slot or "") or {}
+    source = intelligence["content_evidence"].get(chunk.slot) or {}
+    if (
+        not record or record.get("project_id") != project_id
+        or not chunk.content_id or chunk.content_id != identity.get("content_id")
+        or chunk.platform != identity.get("platform")
+        or not chunk.evidence_revision or chunk.evidence_revision != identity.get("transcript_revision")
+        or record.get("chunk_id") != chunk.chunk_id
+        or any(record.get(key) != getattr(chunk, key) for key in SOURCE_BINDING_FIELDS)
+        or chunk.source_type not in ANALYTICAL_SOURCES
+    ):
+        return "A retrieved source was withheld because ownership, revision or stored text could not be verified."
+    if chunk.source_type in VERBAL_SOURCES and not usable_verbal_quality(source.get("quality", {})):
+        return "A retrieved verbal source was withheld because current transcript evidence is unavailable."
+    if chunk.source_type == "description" and not description_excerpt(chunk.text, source.get("description")):
+        return "A retrieved description was withheld because its wording could not be attributed."
+    if not valid_timing(chunk.source_type, chunk.start_time, chunk.end_time, source.get("duration")):
+        return "A retrieved source has invalid timestamp coverage."
     return None

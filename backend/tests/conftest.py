@@ -108,7 +108,13 @@ def offline_vector_index(monkeypatch, offline_embedding_budget):
     state = SimpleNamespace(
         project_id=project_id, compatibility=compatibility, chunks=chunks,
         sql=sql, embeddings=embeddings, publications=publications, client=client,
-        snapshot=SourceSnapshot({("fixture-content", "content_1", "youtube"): "fixture-revision"}, "sources-1"),
+        snapshot=SourceSnapshot(
+            {("fixture-content", "content_1", "youtube"): "fixture-revision"}, "sources-1",
+            {("fixture-content", "content_1", "youtube"): {
+                "platform": "youtube", "slot": "content_1",
+                "description": "A guide to planning captions", "transcript_available": False,
+            }},
+        ),
     )
 
     def publish(project_id, chunks, expected):

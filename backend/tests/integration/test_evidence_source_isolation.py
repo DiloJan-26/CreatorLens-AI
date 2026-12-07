@@ -55,10 +55,18 @@ def test_explicit_five_second_query_excludes_boundary_chunk(monkeypatch):
     from app.models.rag import RetrieveRequest
     from tests.integration.test_hybrid_retrieval_flow import _configure_retrieval_mocks
     _configure_retrieval_mocks(monkeypatch)
-    response = retrieval_service.retrieve_project_chunks("project-1", RetrieveRequest(query="Compare hooks in the first 5 seconds"))
-    assert response.results
+    # Both passages match "result", so the narrower window alone excludes the second.
+    wide = retrieval_service.retrieve_project_chunks(
+        "project-1", RetrieveRequest(query="Compare mentions of the result in the first 8 seconds"),
+    )
+    assert {row.chunk_id for row in wide.results} == {"chunk-1", "chunk-2"}
+
+    response = retrieval_service.retrieve_project_chunks(
+        "project-1", RetrieveRequest(query="Compare mentions of the result in the first 5 seconds"),
+    )
+    assert [row.chunk_id for row in response.results] == ["chunk-1"]
     assert all(row.end_time <= 5 for row in response.results)
-    assert response.evidence_limitations
+    assert any("crossing the requested verbal window" in note for note in response.evidence_limitations)
 
 
 def test_legacy_sqlite_keeps_slot_provenance_and_quality(monkeypatch):

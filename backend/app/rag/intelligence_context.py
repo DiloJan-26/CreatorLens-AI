@@ -6,6 +6,7 @@ from app.insights.insight_service import get_creator_insight_summary
 from app.insights.comparison_engine import validate_semantic_content
 from app.models.chat import Citation
 from app.llm.structured_outputs import ComparisonAnswer, MetricAnswer, MetricItem, RecommendationAnswer, RecommendationItem, EvidenceItem
+from app.rag.chunk_builder import description_passage
 from app.rag.query_router import resolve_comparison_objective, parse_target_reference_slots
 from app.services.storage_compat_service import get_project_detail_record
 from app.services.hash_service import hash_payload
@@ -58,7 +59,8 @@ def build_intelligence_context(project_id, question, objective=None, *, policy="
                 selected_value,current_summary,citations=project_current_context(current_summary,selected_value,question)
             return dict(policy_version=current_summary.get('intelligence',{}).get('policy_version',CONTEXT_POLICY) if current_summary.get('intelligence') else CONTEXT_POLICY,status='ready',project_id=project_id,selected_objective=selected_value,
                 snapshot_fingerprint=fingerprint,summary=current_summary,
-                content_evidence={i['slot']:dict(quality=i.get('transcript_evidence') or {},duration=i.get('duration_seconds')) for i in project.get('content_items',[]) if i.get('slot') in {'content_1','content_2'}},
+                content_evidence={i['slot']:dict(quality=i.get('transcript_evidence') or {},duration=i.get('duration_seconds'),
+                    description=description_passage(i['platform'], i)) for i in project.get('content_items',[]) if i.get('slot') in {'content_1','content_2'}},
                 citations=[c.model_dump(mode='json') for c in citations],limitations=[])
     return dict(policy_version=CONTEXT_POLICY,status='evidence_changed',project_id=project_id,selected_objective=selected.value,
         snapshot_fingerprint=None,summary=None,citations=[],limitations=['Evidence changed during both snapshot attempts; retry the question. No mixed-revision decision was used.'])

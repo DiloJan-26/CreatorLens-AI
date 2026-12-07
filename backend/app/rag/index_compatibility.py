@@ -1,6 +1,6 @@
 """Identity shared by index publication, cache reuse and both retrieval paths."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -71,6 +71,9 @@ _SOURCE_FIELDS = (
 class SourceSnapshot:
     revisions: dict[tuple[str, str, str], str | None]
     fingerprint: str
+    # Retrieved with the existing snapshot read; operational fields are not part
+    # of compatibility equality.
+    contents: dict[tuple[str, str, str], ChunkRecord] = field(default_factory=dict, compare=False, repr=False)
 
     def owns(self, record: ChunkRecord, project_id: str) -> bool:
         key = (record.get("content_id"), record.get("slot"), record.get("platform"))
@@ -84,6 +87,7 @@ def read_source_snapshot(project_id: str) -> SourceSnapshot:
     items = list_video_records(project_id)
     sources = []
     revisions = {}
+    contents = {}
     for item in items:
         evidence = item.get("transcript_evidence") or {}
         revision = evidence.get("revision")
@@ -95,7 +99,9 @@ def read_source_snapshot(project_id: str) -> SourceSnapshot:
                 metadata=VideoMetadata.model_validate(item),
                 transcript_segments=[TranscriptSegment.model_validate(segment) for segment in segments],
             ))
-            revision = checked.metadata.transcript_evidence["revision"]
+            evidence = checked.metadata.transcript_evidence
+            revision = evidence["revision"]
+        contents[key] = {**item, "transcript_evidence": evidence}
         revisions[key] = revision
         sources.append({
             **{name: item.get(name) for name in _SOURCE_FIELDS},
@@ -109,7 +115,7 @@ def read_source_snapshot(project_id: str) -> SourceSnapshot:
         "sources": sorted(hash_payload(source) for source in sources),
         "metric_sources": sorted(hash_payload(record) for record in metrics),
     })
-    return SourceSnapshot(revisions, digest)
+    return SourceSnapshot(revisions, digest, contents)
 
 
 def point_payload(chunk: RagChunk) -> ChunkRecord:

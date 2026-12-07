@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 import re
 from typing import Any
 
@@ -35,6 +36,36 @@ STOP_WORDS = frozenset(
         "with",
     }
 )
+
+
+# These words can describe the request shape without providing a search topic.
+# The ranker's existing lexical score is preserved for candidates already admitted.
+ROUTING_TERMS = frozenset("""
+    compare comparison describe discuss explain tell show find summarize summarise summary
+    identify give analyze analyse based please using use can could would should speak says said talking talk
+    about between both each other same different difference differences video videos clip clips
+    content contents slot first second one two opening openings hook hooks intro introduction
+    beginning seconds transcript transcripts caption captions description descriptions
+    recommendation recommendations recommend rewrite improve improvement suggestions strengths
+    weakness weaknesses cta footage passage passages evidence sources topic topics
+""".split())
+
+
+def lexical_query_terms(query: str) -> set[str]:
+    return _meaningful_tokens(query) - ROUTING_TERMS
+
+
+def eligible_candidates(
+    candidates: list["HybridCandidate"], query: str, source_texts: dict[str, str], *, vector_only: bool,
+) -> list["HybridCandidate"]:
+    query_terms = lexical_query_terms(query) if not vector_only else set()
+    return [
+        candidate for candidate in candidates
+        if candidate.semantic_score > 0 or (
+            query_terms and not vector_only
+            and not query_terms.isdisjoint(_meaningful_tokens(source_texts.get(candidate.chunk_id, "")))
+        )
+    ]
 
 
 @dataclass(frozen=True)
@@ -78,14 +109,15 @@ def build_hybrid_candidates(
     evidence_records: list[dict[str, Any]],
     semantic_results: list[dict[str, Any]],
 ) -> list[HybridCandidate]:
-    semantic_scores: dict[tuple[object, ...], float] = {}
+    semantic_scores: dict[str, float] = {}
     for result in semantic_results:
         payload = result.get("payload")
         if not isinstance(payload, dict):
             continue
         score = _number(result.get("score"))
-        for identity in _identities(payload):
-            semantic_scores[identity] = max(semantic_scores.get(identity, 0.0), score)
+        chunk_id = _text(payload.get("chunk_id"))
+        if chunk_id is not None:
+            semantic_scores[chunk_id] = max(semantic_scores.get(chunk_id, 0.0), score)
 
     candidates: list[HybridCandidate] = []
     for record in evidence_records:
@@ -100,10 +132,7 @@ def build_hybrid_candidates(
         if not all((chunk_id, platform, source_type, citation_label, text)):
             continue
 
-        semantic_score = max(
-            (semantic_scores.get(identity, 0.0) for identity in _identities(record)),
-            default=0.0,
-        )
+        semantic_score = semantic_scores.get(chunk_id, 0.0)
         candidates.append(
             HybridCandidate(
                 evidence_revision=_text(record.get("evidence_revision")),
@@ -134,24 +163,6 @@ def _meaningful_tokens(value: str) -> set[str]:
     }
 
 
-def _identities(value: dict[str, Any]) -> list[tuple[object, ...]]:
-    identities: list[tuple[object, ...]] = []
-    chunk_id = _text(value.get("chunk_id"))
-    if chunk_id:
-        return [("chunk_id", chunk_id)]  # Never attach stale-vector scores by location alone.
-    identities.append(
-        (
-            "location",
-            _text(value.get("content_id")),
-            _text(value.get("slot")),
-            _text(value.get("platform")),
-            _text(value.get("source_type")),
-            _integer(value.get("chunk_index")),
-        )
-    )
-    return identities
-
-
 def _text(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
@@ -164,7 +175,7 @@ def _integer(value: object) -> int | None:
 
 def _number(value: object) -> float:
     number = _number_or_none(value)
-    if number is None:
+    if number is None or not math.isfinite(number):
         return 0.0
     return max(0.0, min(number, 1.0))
 
