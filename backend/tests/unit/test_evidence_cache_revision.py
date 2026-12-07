@@ -67,18 +67,22 @@ def test_stale_semantic_point_does_not_attach_by_slot_location():
     assert candidates[0].semantic_score == 0
 
 
-def test_failed_upsert_never_deletes_existing_points(monkeypatch):
-    chunk = chunk_builder._make_chunk(project_id="project", content_id="item", slot="content_1", platform="youtube",
-        source_type="transcript", chunk_index=0, text="source", citation_label="Content 1", evidence_revision="a"*64)
-    monkeypatch.setattr(indexing_service, "get_project_record", lambda _: {})
-    monkeypatch.setattr(indexing_service, "get_rag_chunks", lambda **_: [chunk.model_dump()])
-    monkeypatch.setattr(indexing_service, "is_qdrant_configured", lambda: True)
-    monkeypatch.setattr(indexing_service, "_reusable_vectors", lambda _: None)
-    monkeypatch.setattr(indexing_service, "embed_texts", lambda _: [[0.1, 0.2]])
-    monkeypatch.setattr(indexing_service, "ensure_qdrant_collection", lambda _: None)
-    monkeypatch.setattr(indexing_service, "upsert_chunk_vectors", lambda **_: (_ for _ in ()).throw(RuntimeError("synthetic upsert failure")))
-    monkeypatch.setattr(indexing_service, "delete_project_points", lambda *_: (_ for _ in ()).throw(AssertionError("must not delete before upsert")))
-    assert indexing_service.index_project("project", rebuild_chunks=False).status == "failed"
+def test_failed_upsert_never_deletes_existing_points(monkeypatch, offline_vector_index):
+    from app.core.config import get_settings
+
+    state = offline_vector_index
+    assert indexing_service.index_project(state.project_id).status == "indexed"
+    before = deepcopy(state.sql)
+    state.chunks[0].text = "Changed source"
+
+    def fail(*_, **__):
+        raise RuntimeError("synthetic upsert failure")
+
+    monkeypatch.setattr(indexing_service, "upsert_chunk_vectors", fail)
+    assert indexing_service.index_project(state.project_id).status == "failed"
+    assert state.sql == before
+    ids = [row["qdrant_point_id"] for row in before]
+    assert len(state.client.retrieve(get_settings().qdrant_collection, ids=ids)) == len(ids)
 
 
 def test_explicit_refresh_is_bounded_and_invalidates_local_evidence_first(monkeypatch):

@@ -2,10 +2,9 @@ from app.core.config import get_settings
 from app.models.video import TranscriptSegment, VideoExtractionResult, VideoMetadata
 from app.rag import indexing_service
 from app.services import project_service
-from app.services.hash_service import hash_embedding
 
 
-def test_repeated_url_reuses_extraction_and_index(monkeypatch, offline_embedding_budget) -> None:
+def test_repeated_url_reuses_extraction_and_index(monkeypatch, offline_vector_index) -> None:
     extraction_calls = 0
     persisted: dict[str, object] = {}
     result = VideoExtractionResult(
@@ -67,47 +66,11 @@ def test_repeated_url_reuses_extraction_and_index(monkeypatch, offline_embedding
 
     assert extraction_calls == 1
 
-    settings = get_settings()
-    chunk_hash = "a" * 64
-    chunk = {
-        "chunk_id": "chunk-1",
-        "project_id": "project-1",
-        "content_id": "item-1",
-        "slot": "content_1",
-        "platform": "youtube",
-        "source_type": "transcript",
-        "chunk_index": 0,
-        "text": "Evidence",
-        "content_hash": "b" * 64,
-        "chunk_hash": chunk_hash,
-        "embedding_hash": hash_embedding(
-            chunk_hash=chunk_hash,
-            model_name=settings.embedding_model_name,
-            model_version=settings.embedding_model_version,
-        ),
-        "citation_label": "Content 1",
-        "qdrant_point_id": "point-1",
-        "embedding_model_name": settings.embedding_model_name,
-        "embedding_model_version": settings.embedding_model_version,
-    }
-    qdrant_upserts = 0
-    monkeypatch.setattr(indexing_service, "get_project_record", lambda *_: {"id": "project-1"})
-    monkeypatch.setattr(indexing_service, "get_rag_chunks", lambda **_: [chunk])
-    monkeypatch.setattr(indexing_service, "is_qdrant_configured", lambda: True)
-    monkeypatch.setattr(indexing_service, "qdrant_points_exist", lambda *_: True)
-    monkeypatch.setattr(
-        indexing_service,
-        "embed_texts",
-        lambda *_: (_ for _ in ()).throw(AssertionError("embedding was repeated")),
-    )
-
-    def upsert(**_kwargs):
-        nonlocal qdrant_upserts
-        qdrant_upserts += 1
-        return ["point-1"]
-
-    monkeypatch.setattr(indexing_service, "upsert_chunk_vectors", upsert)
-    indexed = indexing_service.index_project("project-1", rebuild_chunks=False)
-
-    assert indexed.status == "indexed"
-    assert qdrant_upserts == 0
+    state = offline_vector_index
+    assert indexing_service.index_project(state.project_id).status == "indexed"
+    initial_embeddings = list(state.embeddings)
+    initial_point_count = state.client.count(get_settings().qdrant_collection).count
+    assert indexing_service.index_project(state.project_id).status == "indexed"
+    assert state.embeddings == initial_embeddings == [chunk.text for chunk in state.chunks]
+    assert state.client.count(get_settings().qdrant_collection).count == initial_point_count == len(state.chunks)
+    assert len(state.publications) == 1

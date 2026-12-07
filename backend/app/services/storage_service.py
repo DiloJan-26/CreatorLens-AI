@@ -973,92 +973,87 @@ def get_transcript_segments(
 
 def replace_rag_chunks(project_id: str, chunks: list[RagChunk]) -> None:
     init_db()
-    timestamp = _utc_timestamp()
-    reusable_point_ids = {
-        (
-            record.get("slot"),
-            record.get("platform"),
-            record.get("source_type"),
-            record.get("chunk_index"),
-            record.get("embedding_hash"),
-        ): record.get("qdrant_point_id")
-        for record in get_rag_chunks(project_id)
-        if record.get("embedding_hash") and record.get("qdrant_point_id")
-    }
-
     with _connect() as connection:
-        connection.execute(
-            """
-            DELETE FROM rag_chunks
-            WHERE project_id = ?
-            """,
-            (project_id,),
+        connection.execute("BEGIN IMMEDIATE")
+        _replace_rag_chunks(connection, project_id, chunks)
+
+
+def publish_rag_index(
+    project_id: str, chunks: list[RagChunk], expected_records: list[dict[str, Any]],
+) -> bool:
+    init_db()
+    with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if not connection.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone():
+            return False
+        if _list_rag_chunks(connection, project_id, None) != expected_records:
+            return False
+        _replace_rag_chunks(connection, project_id, chunks)
+        return True
+
+
+def _replace_rag_chunks(connection: sqlite3.Connection, project_id: str, chunks: list[RagChunk]) -> None:
+    timestamp = _utc_timestamp()
+    connection.execute(
+        """
+        DELETE FROM rag_chunks
+        WHERE project_id = ?
+        """,
+        (project_id,),
+    )
+    connection.executemany(
+        """
+        INSERT INTO rag_chunks (
+            id,
+            project_id,
+            content_id,
+            slot,
+            platform,
+            source_type,
+            chunk_index,
+            start_time,
+            end_time,
+            title,
+            creator,
+            text,
+            content_hash,
+            chunk_hash,
+            embedding_hash,
+            embedding_model_name,
+            embedding_model_version,
+            citation_label,
+            qdrant_point_id,
+            created_at
         )
-        connection.executemany(
-            """
-            INSERT INTO rag_chunks (
-                id,
-                project_id,
-                content_id,
-                slot,
-                platform,
-                source_type,
-                chunk_index,
-                start_time,
-                end_time,
-                title,
-                creator,
-                text,
-                content_hash,
-                chunk_hash,
-                embedding_hash,
-                embedding_model_name,
-                embedding_model_version,
-                citation_label,
-                qdrant_point_id,
-                created_at
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                chunk.chunk_id,
+                chunk.project_id,
+                chunk.content_id,
+                chunk.slot,
+                chunk.platform,
+                chunk.source_type,
+                chunk.chunk_index,
+                chunk.start_time,
+                chunk.end_time,
+                chunk.title,
+                chunk.creator,
+                chunk.text,
+                chunk.content_hash,
+                chunk.chunk_hash,
+                chunk.embedding_hash,
+                chunk.embedding_model_name,
+                chunk.embedding_model_version,
+                chunk.citation_label,
+                chunk.qdrant_point_id,
+                timestamp,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    chunk.chunk_id,
-                    chunk.project_id,
-                    chunk.content_id,
-                    chunk.slot,
-                    chunk.platform,
-                    chunk.source_type,
-                    chunk.chunk_index,
-                    chunk.start_time,
-                    chunk.end_time,
-                    chunk.title,
-                    chunk.creator,
-                    chunk.text,
-                    chunk.content_hash,
-                    chunk.chunk_hash,
-                    chunk.embedding_hash,
-                    chunk.embedding_model_name,
-                    chunk.embedding_model_version,
-                    chunk.citation_label,
-                    (
-                        chunk.qdrant_point_id
-                        or reusable_point_ids.get(
-                            (
-                                chunk.slot,
-                                chunk.platform,
-                                chunk.source_type,
-                                chunk.chunk_index,
-                                chunk.embedding_hash,
-                            )
-                        )
-                    ),
-                    timestamp,
-                )
-                for chunk in chunks
-            ],
-        )
-        connection.executemany("UPDATE rag_chunks SET evidence_revision = ? WHERE id = ?", [(c.evidence_revision, c.chunk_id) for c in chunks])
-        connection.commit()
+            for chunk in chunks
+        ],
+    )
+    connection.executemany("UPDATE rag_chunks SET evidence_revision = ? WHERE id = ?", [(c.evidence_revision, c.chunk_id) for c in chunks])
 
 
 def get_rag_chunks(
@@ -1070,6 +1065,13 @@ def get_rag_chunks(
     if platform is not None and platform not in {"youtube", "instagram", "facebook"}:
         raise ValueError("Platform must be youtube, instagram, or facebook.")
 
+    with _connect() as connection:
+        return _list_rag_chunks(connection, project_id, platform)
+
+
+def _list_rag_chunks(
+    connection: sqlite3.Connection, project_id: str, platform: str | None,
+) -> list[dict[str, Any]]:
     query = """
         SELECT
             id AS chunk_id,
@@ -1115,13 +1117,9 @@ def get_rag_chunks(
                 WHEN 'instagram' THEN 1
                 ELSE 2
             END,
-            chunk_index ASC
+            chunk_index ASC, id ASC
     """
-
-    with _connect() as connection:
-        rows = connection.execute(query, params).fetchall()
-
-    return [dict(row) for row in rows]
+    return [dict(row) for row in connection.execute(query, params)]
 
 
 def update_rag_chunk_qdrant_point_id(

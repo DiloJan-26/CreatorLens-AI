@@ -5,6 +5,7 @@ import uuid
 from typing import Any
 
 from app.core.config import get_settings
+from app.rag.index_compatibility import TRANSCRIPT_MAX_CHARS, TRANSCRIPT_MIN_CHARS
 from app.models.video import VideoExtractionResult, VideoMetadata, TranscriptSegment
 from app.services.embedding_service import EmbeddingInputError, EmbeddingTokenBudget, get_embedding_token_budget
 from app.services.evidence_quality import validate_extraction
@@ -17,9 +18,6 @@ from app.services.storage_compat_service import (
     get_transcript_segments,
 )
 
-
-TRANSCRIPT_MIN_CHARS = 500
-TRANSCRIPT_MAX_CHARS = 900
 
 
 def build_project_chunks(project_id: str) -> list[RagChunk]:

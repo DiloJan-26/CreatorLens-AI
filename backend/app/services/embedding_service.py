@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+from hashlib import file_digest
+from importlib.metadata import version
 import math
 from pathlib import Path
 from threading import Lock
@@ -8,10 +10,12 @@ from fastembed.common.preprocessor_utils import load_tokenizer
 from tokenizers import Tokenizer
 
 from app.core.config import get_settings
+from app.services.hash_service import hash_payload
 
 
 # Limit padding to a small group when a batch contains near-limit passages.
 EMBEDDING_BATCH_SIZE = 8
+EMBEDDING_PREPROCESSING = "strip-plain-embed-special-tokens-v1"
 
 
 class EmbeddingInputError(ValueError):
@@ -41,6 +45,7 @@ class _EmbeddingRuntime:
     model: TextEmbedding
     budget: EmbeddingTokenBudget
     dimension: int
+    artifact_digest: str | None = None
     inference_ready: bool = False
     verified_dimension: int | None = None
 
@@ -86,6 +91,50 @@ def get_embedding_model() -> TextEmbedding:
 
 def get_embedding_token_budget() -> EmbeddingTokenBudget:
     return _get_runtime().budget
+
+
+@dataclass(frozen=True)
+class EmbeddingSpace:
+    model: str
+    dimension: int
+    version: str
+
+
+def get_embedding_space() -> EmbeddingSpace:
+    """Fingerprint the loaded assets once per process without starting ONNX."""
+    runtime = _get_runtime()
+    with _runtime_lock:
+        if runtime.artifact_digest is None:
+            backend = runtime.model.model
+            model_dir = Path(backend._model_dir)
+            description = backend.model_description
+            assets = {
+                "config.json", "tokenizer.json", "tokenizer_config.json",
+                "special_tokens_map.json", description.model_file,
+                *(description.additional_files or ()),
+            }
+            digests = {}
+            for asset in sorted(assets):
+                path = model_dir / asset
+                if asset == "special_tokens_map.json" and not path.is_file():
+                    continue
+                with path.open("rb") as stream:
+                    digests[asset] = file_digest(stream, "sha256").hexdigest()
+            runtime.artifact_digest = hash_payload({
+                "assets": digests,
+                "fastembed": version("fastembed"),
+                "tokenizers": version("tokenizers"),
+            })
+    digest = hash_payload({
+        "model": runtime.name,
+        "assets": runtime.artifact_digest,
+        "operator_version": get_settings().embedding_model_version,
+        "dimension": runtime.dimension,
+        "distance": "Cosine",
+        "max_tokens": runtime.budget.max_tokens,
+        "preprocessing": EMBEDDING_PREPROCESSING,
+    })
+    return EmbeddingSpace(runtime.name, runtime.dimension, digest)
 
 
 def validate_embedding_inputs(texts: list[str]) -> None:

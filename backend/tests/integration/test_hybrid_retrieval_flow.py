@@ -2,6 +2,7 @@ from typing import Any
 
 from app.models.rag import RetrieveRequest
 from app.rag import context_builder, retrieval_service
+from app.rag.index_compatibility import SourceSnapshot
 from app.schemas.retrieval import RetrievalMode
 
 
@@ -46,6 +47,11 @@ def _evidence_records() -> list[dict[str, Any]]:
 
 def _configure_retrieval_mocks(monkeypatch) -> list[dict[str, object]]:
     completed_runs: list[dict[str, object]] = []
+    snapshot = SourceSnapshot({
+        (row["content_id"], row["slot"], row["platform"]): row["evidence_revision"]
+        for row in _evidence_records()
+    }, "fixture-snapshot")
+    monkeypatch.setattr(retrieval_service, "read_source_snapshot", lambda _: snapshot)
     monkeypatch.setattr(retrieval_service, "get_project_record", lambda _project_id: {"id": "project-1"})
     monkeypatch.setattr(
         retrieval_service,

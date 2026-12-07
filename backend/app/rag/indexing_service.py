@@ -1,28 +1,20 @@
 import logging
-import math
 
 from app.core.config import get_settings
 from app.models.rag import IndexProjectResponse, RagChunk
 from app.rag.chunk_builder import build_project_chunks
+from app.rag.index_compatibility import (
+    ChunkRecord, IndexCompatibility, manifest_point_ids, point_payload,
+    read_source_snapshot,
+)
 from app.services.embedding_service import EmbeddingInputError, embed_texts, validate_embedding_inputs
-from app.services.hash_service import hash_embedding
+from app.services.hash_service import hash_chunk
 from app.services.qdrant_service import (
-    QdrantCollectionError,
-    QdrantConfigurationError,
-    delete_project_points,
-    ensure_qdrant_collection,
-    get_point_vectors,
-    is_qdrant_configured,
-    qdrant_points_exist,
-    upsert_chunk_vectors,
+    QdrantCollectionError, QdrantConfigurationError, ensure_qdrant_collection,
+    is_qdrant_configured, read_compatible_vectors, upsert_chunk_vectors, valid_vector,
 )
 from app.services.storage_compat_service import (
-    get_reusable_qdrant_point_ids,
-    get_rag_chunks,
-    get_project_record,
-    replace_rag_chunks,
-    update_rag_chunk_qdrant_point_id,
-    update_project_embedding_observation,
+    get_project_record, get_rag_chunks, publish_rag_index, update_project_embedding_observation,
 )
 
 
@@ -33,140 +25,109 @@ class ProjectIndexingNotFoundError(Exception):
 logger = logging.getLogger(__name__)
 
 
-def index_project(
-    project_id: str,
-    *,
-    rebuild_chunks: bool = True,
-) -> IndexProjectResponse:
-    settings = get_settings()
-
+def index_project(project_id: str) -> IndexProjectResponse:
+    """Build one project's index using persisted evidence and no provider extraction."""
     if get_project_record(project_id) is None:
         raise ProjectIndexingNotFoundError("Project not found.")
-
-    if rebuild_chunks:
-        try:
-            chunks = build_project_chunks(project_id)
-        except EmbeddingInputError as exc:
-            return _failed_response(project_id, [], str(exc))
-        replace_rag_chunks(project_id=project_id, chunks=chunks)
-    else:
-        chunks = [
-            RagChunk(**record)
-            for record in get_rag_chunks(project_id=project_id)
-        ]
-
-    if not chunks:
-        return _failed_response(
-            project_id=project_id,
-            chunks=chunks,
-            message="No extracted content data found to index.",
-        )
-
     if not is_qdrant_configured():
-        return _failed_response(
-            project_id=project_id,
-            chunks=chunks,
-            message="Qdrant is not configured.",
-        )
+        return _failed_response(project_id, [], "Qdrant is not configured.")
 
-    texts = [chunk.text for chunk in chunks]
-    if _has_reusable_embeddings(chunks) and _stored_points_exist(chunks):
-        try:
-            validate_embedding_inputs(texts)
-        except EmbeddingInputError as exc:
-            return _failed_response(project_id, chunks, _rebuild_message(exc))
-        logger.info(
-            "Embedding cache hit project_id=%s total_chunks=%s; "
-            "skipping embedding generation and Qdrant upsert",
-            project_id,
-            len(chunks),
-        )
-        _record_embedding_observation(project_id, reused=True)
-        return _indexed_response(
-            project_id=project_id,
-            chunks=chunks,
-            message="Existing compatible embeddings and Qdrant points reused.",
-        )
-
-    logger.info(
-        "Embedding cache miss project_id=%s total_chunks=%s",
-        project_id,
-        len(chunks),
-    )
-
-    vectors = _reusable_vectors(chunks)
-    reused_embedding_vectors = vectors is not None
+    chunks: list[RagChunk] = []
     try:
-        if vectors is None:
-            vectors = embed_texts(texts)
-        else:
-            validate_embedding_inputs(texts)
-    except EmbeddingInputError as exc:
-        return _failed_response(project_id, chunks, _rebuild_message(exc))
-    except Exception:
-        return _failed_response(project_id, chunks, "Could not load embedding model or embed chunks.")
+        previous = get_rag_chunks(project_id)
+        source_snapshot = read_source_snapshot(project_id)
+        compatibility = IndexCompatibility.current()
+        drafts = build_project_chunks(project_id)
+        if not drafts:
+            return _failed_response(project_id, [], "No extracted content data found to index.")
+        texts = [chunk.text for chunk in drafts]
+        validate_embedding_inputs(texts)
 
-    if reused_embedding_vectors:
-        logger.info(
-            "Embedding vectors reused project_id=%s total_chunks=%s",
-            project_id,
-            len(chunks),
-        )
+        for chunk in drafts:
+            if not source_snapshot.owns(chunk.model_dump(), project_id):
+                return _failed_response(project_id, drafts, "Source evidence changed or could not be verified.")
+            text_hash = hash_chunk(chunk.text)
+            chunks.append(chunk.model_copy(update={
+                "qdrant_point_id": None,
+                "chunk_hash": text_hash,
+                "embedding_hash": compatibility.embedding_hash(text_hash, chunk.evidence_revision),
+                "embedding_model_name": compatibility.model,
+                "embedding_model_version": compatibility.version,
+            }))
 
-    vector_size = _vector_size(vectors)
+        point_ids = manifest_point_ids([point_payload(chunk) for chunk in chunks], source_snapshot)
+        for chunk in chunks:
+            chunk.qdrant_point_id = point_ids[chunk.chunk_id]
+        if len(point_ids) != len(chunks):
+            return _failed_response(project_id, chunks, "Evidence chunks contain duplicate identities.")
+        records = [chunk.model_dump() for chunk in chunks]
 
-    if vector_size is None or len(vectors) != len(chunks):
-        return _failed_response(
-            project_id=project_id,
-            chunks=chunks,
-            message="Embedding service returned no usable vectors.",
-        )
+        ensure_qdrant_collection(compatibility.dimension)
+        # Current-generation points may already exist after a crash before SQL publication.
+        verified = read_compatible_vectors(records, compatibility)
+        reused_all = len(verified) == len(records)
+        if not reused_all:
+            missing = [chunk for chunk in chunks if chunk.qdrant_point_id not in verified]
+            cached = _cached_vectors(project_id, previous, compatibility)
+            to_embed = [chunk for chunk in missing if _cache_key(chunk.model_dump()) not in cached]
+            generated = embed_texts([chunk.text for chunk in to_embed]) if to_embed else []
+            if len(generated) != len(to_embed) or not all(valid_vector(v, compatibility.dimension) for v in generated):
+                return _failed_response(project_id, chunks, "Embedding service returned no usable vectors.")
+            generated_by_id = dict(zip((chunk.chunk_id for chunk in to_embed), generated, strict=True))
+            vectors = [
+                generated_by_id[chunk.chunk_id] if chunk.chunk_id in generated_by_id
+                else cached[_cache_key(chunk.model_dump())]
+                for chunk in missing
+            ]
+            upsert_chunk_vectors(missing, vectors)
+            verified.update(read_compatible_vectors([chunk.model_dump() for chunk in missing], compatibility))
+            if len(verified) != len(records):
+                return _failed_response(project_id, chunks, "Vector write was incomplete or incompatible. Retry indexing.")
+            reused_all = not to_embed
 
-    try:
-        ensure_qdrant_collection(vector_size)
-        qdrant_point_ids = upsert_chunk_vectors(chunks=chunks, vectors=vectors)
-    except (QdrantCollectionError, QdrantConfigurationError) as exc:
-        return _failed_response(
-            project_id=project_id,
-            chunks=chunks,
-            message=str(exc),
-        )
+        if read_source_snapshot(project_id) != source_snapshot:
+            return _failed_response(project_id, chunks, "Source evidence changed during indexing. Retry indexing.")
+        published = previous != records and publish_rag_index(project_id, chunks, previous)
+        if not published:
+            # An identical concurrent rebuild (or a cache hit) can already be current.
+            if {row["chunk_id"]: row for row in get_rag_chunks(project_id)} != {
+                row["chunk_id"]: row for row in records
+            }:
+                return _failed_response(project_id, chunks, "The index changed during publication. Retry indexing.")
+        if read_source_snapshot(project_id) != source_snapshot:
+            return _failed_response(project_id, chunks, "Source evidence changed during publication. Retry indexing.")
+
+    except (EmbeddingInputError, QdrantCollectionError, QdrantConfigurationError) as exc:
+        return _failed_response(project_id, chunks, str(exc))
     except Exception as exc:
-        return _failed_response(
-            project_id=project_id,
-            chunks=chunks,
-            message=f"Qdrant upsert failed: {_safe_error_message(exc)}",
-        )
+        logger.warning("Could not build or verify the index project_id=%s exception_type=%s",
+                       project_id, type(exc).__name__)
+        return _failed_response(project_id, chunks, "Could not build or verify the evidence index. Retry indexing.")
 
-    try:
-        for chunk, qdrant_point_id in zip(chunks, qdrant_point_ids, strict=True):
-            update_rag_chunk_qdrant_point_id(
-                chunk_id=chunk.chunk_id,
-                qdrant_point_id=qdrant_point_id,
-            )
-    except Exception:
-        return _failed_response(project_id=project_id, chunks=chunks,
-            message="Vectors written but SQL point linkage incomplete; retry project indexing. Old points retained.")
-
-    try:
-        delete_project_points(project_id, qdrant_point_ids)
-    except Exception:
-        logger.warning("Stale vector cleanup deferred project_id=%s; current SQL identities remain authoritative", project_id)
-
-    _record_embedding_observation(
-        project_id,
-        reused=reused_embedding_vectors,
-    )
-
+    # Leave unreferenced generations untouched so failed or concurrent builds cannot
+    # delete a valid publication. Retrieval filters to the exact verified manifest.
+    _record_embedding_observation(project_id, reused=reused_all)
     return _indexed_response(
-        project_id=project_id,
-        chunks=chunks,
-        message=(
-            "Compatible embedding vectors reused and project points indexed."
-            if reused_embedding_vectors
-            else "Project chunks indexed in Qdrant."
-        ),
+        project_id=project_id, chunks=chunks,
+        message="Compatible embedding vectors reused." if reused_all else "Project evidence indexed and verified.",
     )
+
+
+def _cache_key(record: ChunkRecord) -> tuple[object, ...]:
+    return tuple(record.get(key) for key in (
+        "content_id", "slot", "platform", "source_type", "evidence_revision", "embedding_hash",
+    ))
+
+
+def _cached_vectors(
+    project_id: str, previous: list[ChunkRecord], compatibility: IndexCompatibility,
+) -> dict[tuple[object, ...], list[float]]:
+    owned = [row for row in previous if row.get("project_id") == project_id and row.get("content_id")]
+    vectors = read_compatible_vectors(owned, compatibility)
+    return {
+        _cache_key(row): vectors[row["qdrant_point_id"]]
+        for row in owned if row.get("qdrant_point_id") in vectors
+    }
 
 
 def _indexed_response(
@@ -190,22 +151,6 @@ def _indexed_response(
     )
 
 
-def _has_reusable_embeddings(chunks: list[RagChunk]) -> bool:
-    settings = get_settings()
-    for chunk in chunks:
-        if not chunk.qdrant_point_id or not chunk.chunk_hash or not chunk.embedding_hash:
-            return False
-        expected = hash_embedding(
-            chunk_hash=chunk.chunk_hash,
-            model_name=settings.embedding_model_name,
-            model_version=settings.embedding_model_version,
-            evidence_revision=chunk.evidence_revision,
-        )
-        if chunk.embedding_hash != expected:
-            return False
-    return bool(chunks)
-
-
 def _record_embedding_observation(project_id: str, *, reused: bool) -> None:
     try:
         update_project_embedding_observation(
@@ -218,51 +163,6 @@ def _record_embedding_observation(project_id: str, *, reused: bool) -> None:
             project_id,
             exc_info=True,
         )
-
-
-def _stored_points_exist(chunks: list[RagChunk]) -> bool:
-    try:
-        return qdrant_points_exist(
-            [str(chunk.qdrant_point_id) for chunk in chunks if chunk.qdrant_point_id]
-        )
-    except Exception as exc:
-        logger.warning(
-            "Could not validate cached Qdrant points; rebuilding index "
-            "exception_type=%s",
-            type(exc).__name__,
-        )
-        return False
-
-
-def _reusable_vectors(chunks: list[RagChunk]) -> list[list[float]] | None:
-    from app.core.access import current_principal
-    if current_principal.get() is not None:
-        return None  # Shared cross-project vector reuse is disabled for private accounts.
-    embedding_hashes = [
-        str(chunk.embedding_hash) for chunk in chunks if chunk.embedding_hash
-    ]
-    if len(embedding_hashes) != len(chunks):
-        return None
-    try:
-        point_ids = get_reusable_qdrant_point_ids(embedding_hashes)
-        if any(digest not in point_ids for digest in embedding_hashes):
-            return None
-        vectors_by_point = get_point_vectors(
-            list(dict.fromkeys(point_ids[digest] for digest in embedding_hashes))
-        )
-        vectors = [
-            vectors_by_point.get(point_ids[digest]) for digest in embedding_hashes
-        ]
-        if any(vector is None for vector in vectors):
-            return None
-        return [vector for vector in vectors if vector is not None]
-    except Exception as exc:
-        logger.warning(
-            "Could not reuse cached embedding vectors; generating them again "
-            "exception_type=%s",
-            type(exc).__name__,
-        )
-        return None
 
 
 def _failed_response(
@@ -349,29 +249,3 @@ def _slot_sort_key(slot: str) -> int:
         return 1
 
     return 2
-
-
-def _vector_size(vectors: list[list[float]]) -> int | None:
-    if not vectors or not vectors[0]:
-        return None
-
-    size = len(vectors[0])
-    if any(len(vector) != size or not all(math.isfinite(value) for value in vector) for vector in vectors):
-        return None
-    return size
-
-
-def _rebuild_message(exc: EmbeddingInputError) -> str:
-    return f"{exc} Rebuild evidence chunks before indexing."
-
-
-def _safe_error_message(exc: Exception) -> str:
-    settings = get_settings()
-    message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
-    clean_message = message or "Unknown Qdrant error."
-
-    for secret_value in (settings.qdrant_api_key, settings.qdrant_url):
-        if secret_value and secret_value in clean_message:
-            clean_message = clean_message.replace(secret_value, "[redacted]")
-
-    return clean_message[:240]

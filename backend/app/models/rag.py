@@ -9,6 +9,7 @@ RagPlatform = Literal["youtube", "instagram", "facebook"]
 RagSlot = Literal["content_1", "content_2"]
 RagSourceType = Literal["metadata", "description", "hook", "transcript"]
 IndexProjectStatus = Literal["indexed", "failed"]
+VectorIndexStatus = Literal["ready", "pending", "reindex_required", "unavailable"]
 
 
 class EmbeddingHealthResponse(BaseModel):
@@ -87,6 +88,7 @@ class IndexProjectResponse(BaseModel):
 
 class RagChunkListResponse(BaseModel):
     project_id: str
+    vector_index_status: VectorIndexStatus = "pending"
     total_chunks: int
     chunks: list[RagChunk] = Field(default_factory=list)
 
@@ -113,7 +115,8 @@ class RetrievalMatchDetails(BaseModel):
 class RetrievalDiagnostics(BaseModel):
     policy_version: str = "evidence-retrieval-1.0.0"
     embedding_model: str
-    embedding_version: str
+    embedding_version: str | None
+    vector_index_status: VectorIndexStatus = "pending"
     strategy: str = "Qdrant vector search + deterministic hybrid reranking"
     vector_matches: int
     eligible_candidates: int

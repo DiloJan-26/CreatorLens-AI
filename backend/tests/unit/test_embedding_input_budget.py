@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.rag import indexing_service, retrieval_service
+from app.rag.index_compatibility import IndexCompatibility
 from app.schemas.retrieval import RetrievalMode
 from app.services import embedding_service as service
 
@@ -56,20 +57,21 @@ def test_retrieval_reports_oversized_query_without_search(monkeypatch, embedding
                         lambda **_: pytest.fail("would search using an invalid embedding"))
     with pytest.raises(retrieval_service.RetrievalValidationError, match="Shorten the question"):
         retrieval_service._semantic_results(project_id="fixture", query="abcdefg", top_k=3,
-            mode=RetrievalMode.TRANSCRIPT_DEEP, platform=None, slot=None, source_type=None)
+            mode=RetrievalMode.TRANSCRIPT_DEEP, platform=None, slot=None, source_type=None,
+            compatibility=IndexCompatibility('fixture', 'index-v1:test', 2), point_ids=['point'])
     assert not calls
 
 
-def test_legacy_vector_hit_fails_controlled_when_its_source_exceeds_limit(monkeypatch, embedding_stub):
+def test_legacy_vector_hit_fails_controlled_when_its_source_exceeds_limit(monkeypatch, offline_vector_index, embedding_stub):
     _, calls = embedding_stub
-    record = dict(chunk_id="chunk", project_id="project", platform="youtube", source_type="metadata",
-                  chunk_index=0, text="abcdefg", content_hash="fixture", citation_label="Metadata")
-    monkeypatch.setattr(indexing_service, "get_project_record", lambda *_: {"id": "project"})
-    monkeypatch.setattr(indexing_service, "get_rag_chunks", lambda **_: [record])
-    for name in ("is_qdrant_configured", "_has_reusable_embeddings", "_stored_points_exist"):
-        monkeypatch.setattr(indexing_service, name, lambda *_: True)
-    monkeypatch.setattr(indexing_service, "upsert_chunk_vectors",
-                        lambda **_: pytest.fail("would write an invalid vector"))
-    result = indexing_service.index_project("project", rebuild_chunks=False)
-    assert result.status == "failed" and "Rebuild evidence chunks" in result.message
-    assert not calls
+    state = offline_vector_index
+    state.chunks[0].text = "abcdefg"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("would start vector work for oversized evidence")
+
+    monkeypatch.setattr(indexing_service, "read_compatible_vectors", unexpected)
+    monkeypatch.setattr(indexing_service, "embed_texts", unexpected)
+    result = indexing_service.index_project(state.project_id)
+    assert result.status == "failed" and "limit is 8" in result.message
+    assert not calls and not state.publications
