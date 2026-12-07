@@ -1,0 +1,164 @@
+"""Verify native schema and failure behavior at Google's serialized HTTP boundary."""
+
+import asyncio
+import json
+
+from google import genai
+from google.genai import errors, types
+import httpx
+from langchain_core.messages import HumanMessage, SystemMessage
+import pytest
+
+from app.core.model_policy import SUPPORTED_GEMINI_MODELS
+from app.llm.native_generation import decode_native_answer, prepare_native_assistant, provider_schema
+from app.llm.structured_output_service import structured_answer_schema
+from app.llm.structured_outputs import StructuredAnswerType
+from app.llm.token_usage import parse_token_usage
+from app.services.llm_service import LLMConfigurationError, _get_gemini_llm
+
+
+MESSAGES = [SystemMessage(content="Canonical values own all counts."), HumanMessage(content="Offline fixture.")]
+FENCED = chr(96) * 3 + 'json\n{"summary":"Wrapped"}\n' + chr(96) * 3
+PAYLOADS = {
+    StructuredAnswerType.METRIC: {
+        "answer_type": "metric", "summary": "Views are unavailable.", "objective": None,
+        "metrics": [{"name": "views", "slot": "content_1", "availability": "unavailable", "value": None}],
+    },
+    StructuredAnswerType.COMPARISON: {
+        "answer_type": "comparison", "winner": "insufficient_evidence", "confidence": 0,
+        "explanation": [{"text": "The inspected passage mentions focus.", "citation_labels": ["current opening"]}],
+        "evidence": [{"claim": "The exact wording mentions focus.", "citation_label": "current opening",
+                      "start_time": None, "end_time": None, "source_type": "opening"}],
+    },
+    StructuredAnswerType.RECOMMENDATION: {
+        "answer_type": "recommendation", "summary": "Try naming the topic first.",
+        "hypothetical_draft": {"target_content_id": "content-fixture", "recommendation_id": "action-fixture",
+                               "source_evidence_ids": ["opening-fixture"], "text": "Start with the topic."},
+    },
+}
+
+
+def wire_reply(text=None, *, finish="STOP", block=None):
+    result = {
+        "modelVersion": "offline-model-version",
+        "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20,
+                          "thoughtsTokenCount": 5, "cachedContentTokenCount": 10, "totalTokenCount": 125},
+    }
+    if block:
+        result["promptFeedback"] = {"blockReason": block}
+    else:
+        result["candidates"] = [{
+            "finishReason": finish, "content": {"role": "model", "parts": [{"text": text or ""}]},
+        }]
+    return result
+
+
+async def exchange(*, model, answer_type, reply, status=200, capture=None, messages=MESSAGES, legacy=False):
+    recorded = [] if capture is None else capture
+
+    def handle(request: httpx.Request):
+        assert request.url.host == "gemini-native.invalid"
+        recorded.append({
+            "path": request.url.path,
+            "body": json.loads(request.content),
+            "request_bytes": len(request.content),
+        })
+        return httpx.Response(status, json=reply)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as transport:
+        client = genai.Client(
+            api_key="offline-fixture-key", vertexai=False,
+            http_options=types.HttpOptions(base_url="https://gemini-native.invalid", httpx_async_client=transport),
+        )
+        async with client.aio:
+            # Use the actual application factory and substitute only the HTTP transport.
+            llm = _get_gemini_llm(model, .2, 1400, "offline-fixture-key", False, 0, 30)
+            llm = llm.model_copy(update={"client": client})
+            assert llm.model.removeprefix("models/") == model
+            if legacy:
+                raw = await llm.ainvoke(messages)
+            else:
+                raw = await prepare_native_assistant(llm, messages, answer_type)()
+    return raw, recorded
+
+
+@pytest.mark.parametrize("model", sorted(SUPPORTED_GEMINI_MODELS))
+@pytest.mark.parametrize("answer_type", list(StructuredAnswerType))
+def test_native_schema_reaches_serialized_transport_for_every_allowed_model(model, answer_type):
+    raw, requests = asyncio.run(exchange(model=model, answer_type=answer_type,
+                                         reply=wire_reply(json.dumps(PAYLOADS[answer_type]))))
+    assert len(requests) == 1
+    record = requests[0]
+    assert record["path"].endswith(f"/models/{model}:generateContent")
+    payload = record["body"]
+    generation = payload["generationConfig"]
+    assert generation["responseMimeType"] == "application/json"
+    assert generation["responseJsonSchema"] == provider_schema(answer_type)
+    assert generation["maxOutputTokens"] == 1400 and generation["temperature"] == .2
+    assert "responseSchema" not in generation and not payload.get("tools") and not payload.get("toolConfig")
+    assert payload["systemInstruction"]["parts"][0]["text"] == MESSAGES[0].content
+    assert payload["contents"][0]["parts"][0]["text"] == MESSAGES[1].content
+    outcome = decode_native_answer(raw, answer_type)
+    assert outcome.status == "accepted"
+    assert outcome.answer == structured_answer_schema(answer_type).model_validate(PAYLOADS[answer_type])
+    assert parse_token_usage(raw).output_tokens == 25
+    assert parse_token_usage(raw).cached_input_tokens == 10
+
+
+def test_schema_projection_preserves_nested_model_contract_and_backend_constraints():
+    schema = provider_schema(StructuredAnswerType.COMPARISON)
+    runtime = structured_answer_schema(StructuredAnswerType.COMPARISON).model_json_schema()
+    assert set(schema["required"]) == set(runtime["required"]) == {"winner", "confidence"}
+    assert schema["properties"]["answer_type"]["enum"] == ["comparison"]
+    assert "canonical_decision" not in schema["properties"]
+    assert schema["$defs"]["EvidenceItem"]["properties"]["start_time"]["anyOf"] == [
+        {"type": "number"}, {"type": "null"},
+    ]
+    assert schema["$defs"]["ExplanationPoint"]["properties"]["citation_labels"]["minItems"] == 1
+    assert "maxLength" not in schema["$defs"]["ExplanationPoint"]["properties"]["text"]
+    assert runtime["$defs"]["ExplanationPoint"]["properties"]["text"]["maxLength"] == 600
+
+
+@pytest.mark.parametrize("body,state", [
+    (wire_reply(""), "empty"),
+    (wire_reply('A result: {"summary":"Valid inside a wrapper"}'), "invalid_json"),
+    (wire_reply('{"summary":"Trailing comma",}'), "invalid_json"),
+    (wire_reply(FENCED), "invalid_json"),
+    (wire_reply('{"summary":'), "invalid_json"),
+    (wire_reply('{"summary":"Complete looking"}', finish="MAX_TOKENS"), "incomplete"),
+    (wire_reply('{"summary":"Complete looking"}', finish="SAFETY"), "blocked"),
+    (wire_reply(block="SAFETY"), "blocked"),
+    (wire_reply('{}'), "invalid_contract"),
+    (wire_reply('[]'), "invalid_contract"),
+    (wire_reply('{"summary":42}'), "invalid_contract"),
+    (wire_reply('{"summary":"Basic", "answer_type":"comparison"}'), "invalid_contract"),
+    (wire_reply('{"summary":"Basic","metrics":[{"name":"views","slot":"content_1","availability":"confirmed"}]}'),
+     "invalid_contract"),
+    (wire_reply(json.dumps({"summary": "Basic", "explanation": [{"text": "x" * 601, "citation_labels": ["e"]}]})),
+     "invalid_contract"),
+])
+def test_native_rejections_keep_raw_usage(body, state):
+    model = "gemini-3.5-flash-lite"
+    raw, requests = asyncio.run(exchange(model=model, answer_type=StructuredAnswerType.METRIC, reply=body))
+    assert len(requests) == 1
+    decoded = decode_native_answer(raw, StructuredAnswerType.METRIC)
+    assert decoded.status == state and decoded.answer is None
+    assert parse_token_usage(raw).total_tokens == 125
+
+
+@pytest.mark.parametrize("status", [400, 429, 503])
+def test_google_sdk_makes_one_request_even_for_retriable_http_errors(status):
+    capture = []
+    with pytest.raises(errors.APIError):
+        asyncio.run(exchange(
+            model="gemini-3.5-flash-lite", answer_type=StructuredAnswerType.METRIC, status=status,
+            reply={"error": {"code": status, "message": "Offline synthetic failure", "status": "INVALID_ARGUMENT"}},
+            capture=capture,
+        ))
+    assert len(capture) == 1
+
+
+def test_local_configuration_failure_precedes_any_sdk_call():
+    from types import SimpleNamespace
+    with pytest.raises(LLMConfigurationError):
+        prepare_native_assistant(SimpleNamespace(client=None), MESSAGES, StructuredAnswerType.METRIC)

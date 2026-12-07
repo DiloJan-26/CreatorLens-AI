@@ -1,4 +1,5 @@
 import json
+from tests.native_gemini_double import fake_native_llm
 from types import SimpleNamespace
 
 from app.models.chat import (
@@ -37,7 +38,8 @@ class _StructuredComparisonLlm:
                     ],
                     "recommendations": [],
                 }
-            )
+            ),
+            usage_metadata={},
         )
 
 
@@ -114,7 +116,7 @@ def test_comparison_chat_emits_validated_structure_and_citations(monkeypatch) ->
     monkeypatch.setattr(
         chat_service,
         "get_llm",
-        lambda **_kwargs: _StructuredComparisonLlm(),
+        lambda **_kwargs: fake_native_llm(_StructuredComparisonLlm().ainvoke),
     )
     monkeypatch.setattr(
         chat_service,

@@ -40,21 +40,50 @@ def parse_structured_output(
     try:
         payload = _extract_json_object(raw_output)
         payload.setdefault("answer_type", normalized_type.value)
-        answer = _schema_for(normalized_type).model_validate(payload)
+        answer = structured_answer_schema(normalized_type).model_validate(payload)
     except (ValueError, TypeError, json.JSONDecodeError, ValidationError):
         warning = (
             "The model response could not be validated, so a safe "
             "insufficient-evidence response was returned."
         )
-        if canonical_context is not None:
-            from app.rag.intelligence_context import canonical_answer
-            return StructuredOutputParseResult(answer=canonical_answer(canonical_context,question,intent,list(citations or []),request=resolved_request),used_fallback=True,warnings=["Generated JSON was invalid; the current canonical answer was retained."])
-        return StructuredOutputParseResult(
-            answer=_fallback_answer(normalized_type, warning),
-            used_fallback=True,
-            warnings=[warning],
+        return fallback_structured_answer(
+            normalized_type, "Generated JSON was invalid; the current canonical answer was retained." if canonical_context is not None else warning,
+            citations=citations, canonical_context=canonical_context, question=question, intent=intent,
+            resolved_request=resolved_request,
         )
+    return validate_structured_answer(
+        answer, citations=citations, canonical_context=canonical_context, question=question,
+        intent=intent, resolved_request=resolved_request,
+    )
 
+
+def fallback_structured_answer(
+    answer_type: StructuredAnswerType,
+    warning: str,
+    *,
+    citations: Sequence[Citation] | None = None,
+    canonical_context: dict | None = None,
+    question: str = "",
+    intent: str = "general",
+    resolved_request=None,
+) -> StructuredOutputParseResult:
+    if canonical_context is not None:
+        from app.rag.intelligence_context import canonical_answer
+        answer = canonical_answer(canonical_context, question, intent, list(citations or []), request=resolved_request)
+    else:
+        answer = _fallback_answer(answer_type, warning)
+    return StructuredOutputParseResult(answer=answer, used_fallback=True, warnings=[warning])
+
+
+def validate_structured_answer(
+    answer: StructuredAnswer,
+    *,
+    citations: Sequence[Citation] | None = None,
+    canonical_context: dict | None = None,
+    question: str = "",
+    intent: str = "general",
+    resolved_request=None,
+) -> StructuredOutputParseResult:
     if canonical_context is not None:
         from app.llm.assistant_grounding import validate_generated_answer
         answer,warnings=validate_generated_answer(answer,canonical_context,question,intent,list(citations or []),request=resolved_request)
@@ -83,7 +112,7 @@ def parse_structured_output(
 def structured_answer_json_schema(
     answer_type: StructuredAnswerType | str,
 ) -> dict[str, Any]:
-    return _schema_for(StructuredAnswerType(answer_type)).model_json_schema()
+    return structured_answer_schema(StructuredAnswerType(answer_type)).model_json_schema()
 
 
 def render_structured_answer(answer: StructuredAnswer) -> str:
@@ -162,7 +191,7 @@ def _extract_json_object(raw_output: str) -> dict[str, Any]:
     return parsed
 
 
-def _schema_for(answer_type: StructuredAnswerType) -> type[BaseModel]:
+def structured_answer_schema(answer_type: StructuredAnswerType) -> type[BaseModel]:
     return {
         StructuredAnswerType.METRIC: MetricAnswer,
         StructuredAnswerType.COMPARISON: ComparisonAnswer,

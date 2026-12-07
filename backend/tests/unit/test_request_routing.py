@@ -4,6 +4,7 @@
 from copy import deepcopy
 import asyncio
 import json
+from tests.native_gemini_double import fake_native_llm
 from types import SimpleNamespace
 
 import pytest
@@ -199,7 +200,7 @@ def test_sse_invocation_and_prompt_scope(monkeypatch, current, question, expecte
         ]
         return SimpleNamespace(content=json.dumps(payload), usage_metadata={})
 
-    monkeypatch.setattr(chat_service, "get_llm", lambda **_: SimpleNamespace(ainvoke=invoke))
+    monkeypatch.setattr(chat_service, "get_llm", lambda **_: fake_native_llm(invoke))
     async def collect():
         return [decode(event) async for event in chat_service.stream_chat_answer("p", ChatStreamRequest(message=question))]
 

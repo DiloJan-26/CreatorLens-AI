@@ -1,11 +1,8 @@
 from dataclasses import dataclass
-from functools import lru_cache
-import json
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.llm.prompt_registry import PromptDefinition, get_prompt
-from app.llm.structured_output_service import structured_answer_json_schema
 from app.llm.structured_outputs import StructuredAnswerType
 from app.models.chat import ChatMessage, Citation
 from app.rag.query_router import parse_target_reference_slots
@@ -37,11 +34,6 @@ class PreparedAssistantPrompt:
     messages: list[SystemMessage | HumanMessage]
 
 
-@lru_cache(maxsize=3)
-def _rendered_schema(answer_type: StructuredAnswerType) -> str:
-    return json.dumps(structured_answer_json_schema(answer_type), ensure_ascii=False)
-
-
 def build_prompt_frame(
     question: str, intent: str, structured_context: str, recent_messages: list[ChatMessage],
     *, request=None, intelligence: dict | None = None, citations: list[Citation] | None = None,
@@ -71,10 +63,7 @@ def build_prompt_frame(
     )
     return PromptFrame(
         prompt, effective,
-        "\n\n".join([
-            build_system_prompt(), prompt.system_prompt,
-            "Required JSON schema:\n" + _rendered_schema(answer_type),
-        ]),
+        "\n\n".join((build_system_prompt(), prompt.system_prompt)),
         dict(question=effective, intent=intent, structured_context=structured_context,
              history_text=history, style_instructions=style),
     )
@@ -92,7 +81,7 @@ def build_system_prompt() -> str:
         "Separate observations, derived facts, evidence-limited interpretations, hypotheses and unavailable evidence. "
         "Do not assert retention, sentiment, revenue, virality, causality or guaranteed improvement from public evidence. "
         "Do not invent a weakness or advice when no canonical V2 action exists. Preserve Content 1/Content 2 identities. "
-        "Return structured JSON only. confidence is compatibility-only: use 0; do not present a correctness probability. "
+        "Confidence is a compatibility field. Use 0 and avoid presenting a correctness probability. "
         "Use concise supported explanations. Hypothetical drafts require an existing recommendation ID, owned sources and explicit hypothesis status."
     )
 

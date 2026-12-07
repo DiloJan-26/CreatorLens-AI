@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from tests.native_gemini_double import fake_native_llm
 from types import SimpleNamespace
 
 from app.db.repositories.chat_repository import ChatRepository
@@ -82,7 +83,7 @@ def test_resumption_reload_scope_switch_and_generation(monkeypatch, db_session, 
         }]
         return SimpleNamespace(content=json.dumps(payload), usage_metadata={})
 
-    monkeypatch.setattr(chat_service, "get_llm", lambda **_: SimpleNamespace(ainvoke=invoke))
+    monkeypatch.setattr(chat_service, "get_llm", lambda **_: fake_native_llm(invoke))
 
     async def collect(question, session="s"):
         return [
