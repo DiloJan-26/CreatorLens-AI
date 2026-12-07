@@ -54,15 +54,15 @@ def _explanation_supported(point, context, citations, evidence):
     return bool(words(text)) and all(words(text)&words(s.excerpt or '') for s in textual)
 
 
-def validate_generated_answer(answer,context,question,intent,citations):
+def validate_generated_answer(answer,context,question,intent,citations,*,request=None):
     allowed={c['evidence_id']:c for c in context.get('citations',[])}
     citations=[c for c in citations if c.evidence_id in allowed and c.model_dump(mode='json')==allowed[c.evidence_id]]
-    base=canonical_answer(context,question,intent,citations)
+    base=canonical_answer(context,question,intent,citations,request=request)
     if context['status']!='ready':return base,['Evidence changed; generated response withheld.']
     warnings=[]
     def fail(reason):return base,[reason+' Canonical facts and supported actions were retained.']
     if type(answer) is not type(base):return fail('Generated answer type conflicts with the requested canonical task.')
-    if answer.objective not in {None,context['selected_objective']}:return fail('Generated objective conflicts with the question.')
+    if answer.objective not in {None,base.objective}:return fail('Generated objective conflicts with the question.')
     catalog={c.citation_label:c for c in citations}
     for item in answer.evidence:
         source=catalog.get(item.citation_label)
@@ -93,12 +93,19 @@ def validate_generated_answer(answer,context,question,intent,citations):
         if expected is None or any(getattr(r,k)!=getattr(expected,k) for k in ('target_content_id','target_slot','priority','objective','recommendation','rationale','source_evidence_ids')):
             return fail('Generated recommendation identity, target, priority or action is not authoritative.')
     if any(_unsupported(t, answer.evidence) for t in texts):return fail('Unsupported outcome or causal statement was withheld.')
+    analytical = request.analytical if request else None
+    mixed = analytical is not None and len(request.operations) > 1
+    analytical_labels = {
+        c.citation_label for c in citations
+        if mixed and c.slot in analytical.slots and c.source_type in {"opening", "hook", "transcript", "description"}
+        and (not analytical.source_type or c.source_type == analytical.source_type)
+    }
     for point in answer.explanation:
-        if _explanation_supported(point,context,citations,answer.evidence):
+        if (not mixed or set(point.citation_labels) <= analytical_labels) and _explanation_supported(point,context,citations,answer.evidence):
             base.explanation.append(point)
         else:warnings.append('An unsupported or insufficiently sourced explanation was withheld.')
     safe=[]
-    for text in texts:
+    for text in ([] if mixed else texts):
         if supported_metric_claim(text,context,citations):
             safe.append('Evidence-limited interpretation: '+text[:900])
         elif sentiment_uncertainty(text) or source_quotation(text,answer.evidence):

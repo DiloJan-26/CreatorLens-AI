@@ -73,13 +73,14 @@ def evidence_items(citations):
         excerpt=c.text,start_time=c.start_time,end_time=c.end_time) for c in citations]
 
 
-def recommendation_items(context, question, citations):
+def recommendation_items(context, question, citations, *, operation=None):
     bundle=context['summary'].get('creator_recommendations') or {}
     target,_=parse_target_reference_slots(question)
+    allowed_slots = operation.slots if operation else ((target,) if target else ("content_1", "content_2"))
     labels={c.evidence_id:c.citation_label for c in citations}
     items=[]
     for r in bundle.get('recommendations',[]):
-        if target and r['target_slot']!=target:continue
+        if r['target_slot'] not in allowed_slots:continue
         refs=[e['evidence_id'] for e in r['evidence']]
         if context['summary'].get('intelligence') and not set(refs).issubset(labels):
             continue
@@ -91,13 +92,16 @@ def recommendation_items(context, question, citations):
     return items
 
 
-def canonical_answer(context, question, intent, citations=None):
+def canonical_answer(context, question, intent, citations=None, *, request=None):
     objective=context['selected_objective']
     if context['status']!='ready':
         return MetricAnswer(summary='Evidence changed while assembling the answer; please retry.',objective=objective,evidence_status='evidence_changed',limitations=context['limitations'])
     summary=context['summary'];decision=summary['goal_comparison']
     citations=citations if citations is not None else [Citation.model_validate(c) for c in context['citations']]
     if summary.get('intelligence'):
+        if request is not None:
+            from app.rag.routing_answers import routed_answer
+            return routed_answer(context, request, citations)
         from app.rag.observed_context import observed_answer
         return observed_answer(context,question,intent,citations)
     evidence=evidence_items(citations)
@@ -176,9 +180,17 @@ def canonical_answer(context, question, intent, citations=None):
         objective=objective,evidence_status='supported' if metrics else 'not_assessable',metrics=metrics,evidence=evidence,limitations=limitations)
 
 
-def compact_prompt_context(context, question):
+def compact_prompt_context(context, question, *, request=None):
     if context['status']!='ready':return json.dumps(context)
     summary=context['summary'];decision=summary['goal_comparison'];target,_=parse_target_reference_slots(question)
+    if summary.get("intelligence") and request is not None:
+        answer = canonical_answer(context, question, request.primary.intent, request=request)
+        contract = answer.model_dump(mode="json", exclude={"evidence", "explanation"})
+        return json.dumps(dict(
+            policy=context["policy_version"], objective=answer.objective,
+            operations=[dict(action=op.action, scope=op.slots, fields=op.fields) for op in request.operations],
+            answer_contract=contract,
+        ), ensure_ascii=False)
     if summary.get('intelligence'):
         from app.rag.query_router import classify_question
         contract=canonical_answer(context,question,classify_question(question)).model_dump(mode='json',

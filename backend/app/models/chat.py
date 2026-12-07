@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from app.insights.comparison_models import ComparisonObjective
 
 
@@ -95,6 +95,7 @@ class Citation(BaseModel):
 
 
 class RagContext(BaseModel):
+    _request_plan = PrivateAttr(default=None)
     intelligence: dict | None = None
     project_id: str
     intent: QuestionIntent

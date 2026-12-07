@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from app.schemas.retrieval import RetrievalMode
 
@@ -94,6 +94,8 @@ class RagChunkListResponse(BaseModel):
 
 
 class RetrieveRequest(BaseModel):
+    _comparative: bool | None = PrivateAttr(default=None)
+
     purpose: Literal["assistant", "evidence_search"] = "assistant"
     query: str
     top_k: int = 6

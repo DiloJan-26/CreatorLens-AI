@@ -33,6 +33,7 @@ def parse_structured_output(
     canonical_context: dict | None = None,
     question: str = "",
     intent: str = "general",
+    resolved_request=None,
 ) -> StructuredOutputParseResult:
     normalized_type = StructuredAnswerType(answer_type)
 
@@ -47,7 +48,7 @@ def parse_structured_output(
         )
         if canonical_context is not None:
             from app.rag.intelligence_context import canonical_answer
-            return StructuredOutputParseResult(answer=canonical_answer(canonical_context,question,intent,list(citations or [])),used_fallback=True,warnings=["Generated JSON was invalid; the current canonical answer was retained."])
+            return StructuredOutputParseResult(answer=canonical_answer(canonical_context,question,intent,list(citations or []),request=resolved_request),used_fallback=True,warnings=["Generated JSON was invalid; the current canonical answer was retained."])
         return StructuredOutputParseResult(
             answer=_fallback_answer(normalized_type, warning),
             used_fallback=True,
@@ -56,7 +57,7 @@ def parse_structured_output(
 
     if canonical_context is not None:
         from app.llm.assistant_grounding import validate_generated_answer
-        answer,warnings=validate_generated_answer(answer,canonical_context,question,intent,list(citations or []))
+        answer,warnings=validate_generated_answer(answer,canonical_context,question,intent,list(citations or []),request=resolved_request)
         return StructuredOutputParseResult(answer=answer,used_fallback=bool(warnings),warnings=warnings)
     if citations is None:
         return StructuredOutputParseResult(answer=answer)

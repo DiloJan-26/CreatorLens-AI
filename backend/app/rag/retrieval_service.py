@@ -103,8 +103,8 @@ def retrieve_project_chunks(
         raise RetrievalValidationError("Query must not be empty.")
 
     top_k = max(1, min(request.top_k, 12))
-    mode = request.retrieval_mode or _route_mode(query)
     evidence_search = request.purpose == "evidence_search"
+    mode = request.retrieval_mode or (_evidence_search_mode(query) if evidence_search else _route_mode(query))
     if evidence_search and len(query) > 1000:
         raise RetrievalValidationError("Evidence queries must be at most 1,000 characters.")
     filters = {
@@ -274,6 +274,8 @@ def _comparative_request(query: str, request: RetrieveRequest, snapshot: SourceS
         slot for _, slot, platform in snapshot.revisions if platform == request.platform
     }) < 2:
         return False
+    if request._comparative is not None:
+        return request._comparative
     both = re.search(r"\b(?:both|each)\b", query, re.IGNORECASE)
     target, reference = parse_target_reference_slots(query)
     if target and reference is None and not both:
@@ -353,6 +355,31 @@ def retrieve_balanced_evidence(
 def _route_mode(query: str) -> RetrievalMode:
     intent = classify_question(query)
     return get_retrieval_plan(intent, query)["mode"]
+
+
+def _evidence_search_mode(query: str) -> RetrievalMode:
+    """Preserve the Evidence panel's search presets independently of Assistant routing."""
+    text = " ".join(query.casefold().split()).replace("-", " ")
+    def includes(*terms: str) -> bool:
+        return any(term in text for term in terms)
+
+    if includes("missing", "unavailable", "metadata"):
+        return RetrievalMode.METRIC_DIRECT
+    if includes("score", "insight summary", "strengths", "weaknesses"):
+        return RetrievalMode.STRATEGY_RECOMMENDATION
+    if includes("rewrite", "caption", "opening", "hook", "first seconds", "first 5 seconds", "first five seconds", "first few seconds"):
+        return RetrievalMode.HOOK_FOCUSED
+    if includes("engagement rate", "views", "likes", "comments", "metrics", "follower count") and not includes("why", "explain", "reason"):
+        return RetrievalMode.METRIC_DIRECT
+    if includes("why", "outperform", "performed better", "stronger engagement", "more engagement", "compare", "performance"):
+        return RetrievalMode.BALANCED_COMPARE
+    if includes("improve", "improvement", "suggest", "recommendation", "make better", "based on"):
+        return RetrievalMode.STRATEGY_RECOMMENDATION
+    if includes("facebook", "meta", "cross post", "combined engagement", "engagement rate", "views", "likes",
+                "comments", "metrics", "follower count", "creator", "followers", "subscribers", "who is", "upload date",
+                "duration", "posted"):
+        return RetrievalMode.METRIC_DIRECT
+    return RetrievalMode.TRANSCRIPT_DEEP
 
 
 def _metric_direct_response(

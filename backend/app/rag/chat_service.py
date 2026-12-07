@@ -33,6 +33,7 @@ from app.llm.structured_outputs import (
 )
 from app.models.chat import ChatMessage, ChatStreamRequest, Citation
 from app.rag.query_router import parse_target_reference_slots
+from app.rag.routing_answers import preserve_mixed_excerpt
 from app.rag.context_builder import (
     RagContextProjectNotFoundError,
     RagContextValidationError,
@@ -313,11 +314,22 @@ async def stream_chat_answer(
             history_message_count=len(recent_messages),
             citation_count=len(citations),
         )
-        target_slot, reference_slot = parse_target_reference_slots(question)
+        resolved_request = rag_context._request_plan
+        analytical = resolved_request.analytical if resolved_request else None
+        target_slot, reference_slot = (
+            (analytical.slots[0] if len(analytical.slots) == 1 else None, analytical.reference)
+            if analytical else parse_target_reference_slots(question)
+        )
+        style = _answer_style_instructions(rag_context.intent, target_slot, reference_slot)
+        if analytical and len(resolved_request.operations) > 1:
+            style += (
+                "\nAnswer the analytical operation in explanation points using its scoped verbal or description citations. "
+                "The separately requested canonical result is already supplied. Keep its values and scope unchanged."
+            )
         answer_type = _answer_type_for_intent(rag_context.intent)
         if rag_context.intelligence is not None:
             from app.rag.intelligence_context import canonical_answer
-            answer_type=StructuredAnswerType(canonical_answer(rag_context.intelligence,question,rag_context.intent,citations).answer_type)
+            answer_type=StructuredAnswerType(canonical_answer(rag_context.intelligence, question, rag_context.intent, citations, request=resolved_request).answer_type)
         with trace_span(
             "creatorlens.prompt",
             run_type="prompt",
@@ -381,11 +393,7 @@ async def stream_chat_answer(
                     ),
                     history_text=history_text,
                     citation_catalog=_citation_catalog(citations),
-                    style_instructions=_answer_style_instructions(
-                        rag_context.intent,
-                        target_slot,
-                        reference_slot,
-                    ),
+                    style_instructions=style,
                 )
             ),
         ]
@@ -475,7 +483,10 @@ async def stream_chat_answer(
             canonical_context=rag_context.intelligence,
             question=question,
             intent=rag_context.intent,
+            resolved_request=resolved_request,
         )
+        if rag_context.intelligence and rag_context.intelligence["status"] == "ready":
+            parsed.answer = preserve_mixed_excerpt(parsed.answer, resolved_request, citations)
         if provider_failure:
             parsed.warnings.append("Provider request failed; current canonical facts were returned without a generated explanation.")
         answer_validation = None if provider_failure else parsed
