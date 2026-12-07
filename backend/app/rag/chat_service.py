@@ -39,7 +39,7 @@ from app.rag.context_builder import (
     build_direct_answer_if_possible,
     build_rag_context,
 )
-from app.rag.retrieval_service import RetrievalProjectNotFoundError
+from app.rag.retrieval_service import RetrievalProjectNotFoundError, RetrievalValidationError
 from app.services.chat_memory_service import (
     ChatProjectNotFoundError,
     ChatSessionNotFoundError,
@@ -603,6 +603,7 @@ async def stream_chat_answer(
     except (
         ChatValidationError,
         RagContextValidationError,
+        RetrievalValidationError,
     ) as exc:
         fail_llm_run(
             llm_run_id,

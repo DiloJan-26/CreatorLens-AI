@@ -1,9 +1,10 @@
 import logging
+import math
 
 from app.core.config import get_settings
 from app.models.rag import IndexProjectResponse, RagChunk
 from app.rag.chunk_builder import build_project_chunks
-from app.services.embedding_service import embed_texts
+from app.services.embedding_service import EmbeddingInputError, embed_texts, validate_embedding_inputs
 from app.services.hash_service import hash_embedding
 from app.services.qdrant_service import (
     QdrantCollectionError,
@@ -43,7 +44,10 @@ def index_project(
         raise ProjectIndexingNotFoundError("Project not found.")
 
     if rebuild_chunks:
-        chunks = build_project_chunks(project_id)
+        try:
+            chunks = build_project_chunks(project_id)
+        except EmbeddingInputError as exc:
+            return _failed_response(project_id, [], str(exc))
         replace_rag_chunks(project_id=project_id, chunks=chunks)
     else:
         chunks = [
@@ -65,7 +69,12 @@ def index_project(
             message="Qdrant is not configured.",
         )
 
+    texts = [chunk.text for chunk in chunks]
     if _has_reusable_embeddings(chunks) and _stored_points_exist(chunks):
+        try:
+            validate_embedding_inputs(texts)
+        except EmbeddingInputError as exc:
+            return _failed_response(project_id, chunks, _rebuild_message(exc))
         logger.info(
             "Embedding cache hit project_id=%s total_chunks=%s; "
             "skipping embedding generation and Qdrant upsert",
@@ -87,16 +96,17 @@ def index_project(
 
     vectors = _reusable_vectors(chunks)
     reused_embedding_vectors = vectors is not None
-    if vectors is None:
-        try:
-            vectors = embed_texts([chunk.text for chunk in chunks])
-        except Exception:
-            return _failed_response(
-                project_id=project_id,
-                chunks=chunks,
-                message="Could not load embedding model or embed chunks.",
-            )
-    else:
+    try:
+        if vectors is None:
+            vectors = embed_texts(texts)
+        else:
+            validate_embedding_inputs(texts)
+    except EmbeddingInputError as exc:
+        return _failed_response(project_id, chunks, _rebuild_message(exc))
+    except Exception:
+        return _failed_response(project_id, chunks, "Could not load embedding model or embed chunks.")
+
+    if reused_embedding_vectors:
         logger.info(
             "Embedding vectors reused project_id=%s total_chunks=%s",
             project_id,
@@ -105,7 +115,7 @@ def index_project(
 
     vector_size = _vector_size(vectors)
 
-    if vector_size is None:
+    if vector_size is None or len(vectors) != len(chunks):
         return _failed_response(
             project_id=project_id,
             chunks=chunks,
@@ -345,7 +355,14 @@ def _vector_size(vectors: list[list[float]]) -> int | None:
     if not vectors or not vectors[0]:
         return None
 
-    return len(vectors[0])
+    size = len(vectors[0])
+    if any(len(vector) != size or not all(math.isfinite(value) for value in vector) for vector in vectors):
+        return None
+    return size
+
+
+def _rebuild_message(exc: EmbeddingInputError) -> str:
+    return f"{exc} Rebuild evidence chunks before indexing."
 
 
 def _safe_error_message(exc: Exception) -> str:

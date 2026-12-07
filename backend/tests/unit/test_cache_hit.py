@@ -57,7 +57,7 @@ def test_valid_cache_hit_skips_extraction(monkeypatch) -> None:
     assert stored["normalized_url"] == "https://www.youtube.com/watch?v=AbC_123-xYz"
 
 
-def test_compatible_embedding_cache_skips_embedding_and_qdrant(monkeypatch) -> None:
+def test_compatible_embedding_cache_skips_embedding_and_qdrant(monkeypatch, offline_embedding_budget) -> None:
     chunk_hash = "a" * 64
     from app.core.config import get_settings
     from app.services.hash_service import hash_embedding
@@ -107,7 +107,7 @@ def test_compatible_embedding_cache_skips_embedding_and_qdrant(monkeypatch) -> N
     assert "reused" in str(response.message).lower()
 
 
-def test_cached_vector_skips_embedding_for_a_new_project(monkeypatch) -> None:
+def test_cached_vector_skips_embedding_for_a_new_project(monkeypatch, offline_embedding_budget) -> None:
     from app.core.config import get_settings
     from app.services.hash_service import hash_embedding
 

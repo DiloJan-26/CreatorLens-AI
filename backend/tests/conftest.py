@@ -60,3 +60,21 @@ def block_external_provider_network(monkeypatch):
         return resolve(host, *args, **kwargs)
     monkeypatch.setattr(socket.socket, 'connect', safe_connect)
     monkeypatch.setattr(socket, 'getaddrinfo', safe_resolve)
+
+
+@pytest.fixture
+def offline_embedding_budget(monkeypatch):
+    """Exercise token policy without downloading or loading an ONNX model."""
+    import re
+    from types import SimpleNamespace
+
+    from app.services import embedding_service
+
+    class StubTokenizer:
+        def encode(self, text, *, add_special_tokens):
+            count = len(re.findall(r"\w{1,4}|[^\w\s]", text)) + (2 if add_special_tokens else 0)
+            return SimpleNamespace(ids=range(count))
+
+    budget = embedding_service.EmbeddingTokenBudget(StubTokenizer(), 512)
+    monkeypatch.setattr(embedding_service, "_get_runtime", lambda: SimpleNamespace(budget=budget))
+    return budget

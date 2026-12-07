@@ -93,7 +93,10 @@ def build_hybrid_candidates(
         platform = _text(record.get("platform"))
         source_type = _text(record.get("source_type"))
         citation_label = _text(record.get("citation_label"))
-        text = _text(record.get("text"))
+        # Keep exact stored passage text for source validation and citations.
+        text = record.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
         if not all((chunk_id, platform, source_type, citation_label, text)):
             continue
 

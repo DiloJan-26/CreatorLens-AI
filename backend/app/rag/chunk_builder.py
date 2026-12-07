@@ -1,10 +1,12 @@
 import json
 import hashlib
+import re
 import uuid
 from typing import Any
 
 from app.core.config import get_settings
 from app.models.video import VideoExtractionResult, VideoMetadata, TranscriptSegment
+from app.services.embedding_service import EmbeddingInputError, EmbeddingTokenBudget, get_embedding_token_budget
 from app.services.evidence_quality import validate_extraction
 from app.services.evidence_window import select_evidence_window
 from app.models.rag import RagChunk, RagPlatform, RagSourceType
@@ -69,106 +71,54 @@ def _build_platform_chunks(
     transcript_segments = [s.model_dump(mode="json") for s in checked.transcript_segments]
     revision = checked.metadata.transcript_evidence["revision"]
     metadata["verbal_hook_window"] = select_evidence_window(transcript_segments).describe()
+    budget = get_embedding_token_budget()
     chunks: list[RagChunk] = []
-    chunk_index = 0
     content_id = (
         _optional_text(metadata.get("content_id"))
         or _optional_text(metadata.get("id"))
     )
 
-    chunks.append(
-        _make_chunk(
+    def append_chunk(source_type, source_label, text, start_time=None, end_time=None):
+        chunks.append(_make_chunk(
             project_id=project_id,
             content_id=content_id,
             evidence_revision=revision,
             slot=slot,
             platform=platform,
-            source_type="metadata",
-            chunk_index=chunk_index,
+            source_type=source_type,
+            chunk_index=len(chunks),
+            start_time=start_time,
+            end_time=end_time,
             title=_optional_text(metadata.get("title")),
             creator=_optional_text(metadata.get("creator")),
-            text=_metadata_text(project_id, platform, metadata),
-            citation_label=_citation_label(slot, platform, "metadata", None, None),
-        )
-    )
-    chunk_index += 1
+            text=text,
+            citation_label=_citation_label(slot, platform, source_label, start_time, end_time),
+        ))
 
+    def append_text(source_type, source_label, text):
+        parts = _split_token_text(text, budget)
+        for index, part in enumerate(parts, start=1):
+            label = source_label if len(parts) == 1 else f"{source_label} (part {index}/{len(parts)})"
+            append_chunk(source_type, label, part)
+
+    append_text("metadata", "metadata", _metadata_text(project_id, platform, metadata))
     description = _description_source_text(platform, metadata)
-
     if description:
-        description_label = _description_label(platform)
-        chunks.append(
-            _make_chunk(
-                project_id=project_id,
-                content_id=content_id,
-                evidence_revision=revision,
-                slot=slot,
-                platform=platform,
-                source_type="description",
-                chunk_index=chunk_index,
-                title=_optional_text(metadata.get("title")),
-                creator=_optional_text(metadata.get("creator")),
-                text=_description_text(platform, metadata, description),
-                citation_label=_citation_label(
-                    slot,
-                    platform,
-                    description_label,
-                    None,
-                    None,
-                ),
-            )
-        )
-        chunk_index += 1
+        append_text("description", _description_label(platform), _description_text(platform, metadata, description))
 
     clean_segments = _clean_transcript_segments(transcript_segments)
-    hook_segments = _hook_segments(clean_segments)
-
-    if hook_segments:
-        start_time, end_time = _segment_time_range(hook_segments)
-        chunks.append(
-            _make_chunk(
-                project_id=project_id,
-                content_id=content_id,
-                evidence_revision=revision,
-                slot=slot,
-                platform=platform,
-                source_type="hook",
-                chunk_index=chunk_index,
-                start_time=start_time,
-                end_time=end_time,
-                title=_optional_text(metadata.get("title")),
-                creator=_optional_text(metadata.get("creator")),
-                text=_segments_text(hook_segments),
-                citation_label=_citation_label(slot, platform, "hook", start_time, end_time),
-            )
-        )
-        chunk_index += 1
-    for transcript_chunk_segments in _transcript_chunk_segments(clean_segments):
-        start_time, end_time = _segment_time_range(transcript_chunk_segments)
-        chunks.append(
-            _make_chunk(
-                project_id=project_id,
-                content_id=content_id,
-                evidence_revision=revision,
-                slot=slot,
-                platform=platform,
-                source_type="transcript",
-                chunk_index=chunk_index,
-                start_time=start_time,
-                end_time=end_time,
-                title=_optional_text(metadata.get("title")),
-                creator=_optional_text(metadata.get("creator")),
-                text=_segments_text(transcript_chunk_segments),
-                citation_label=_citation_label(
-                    slot,
-                    platform,
-                    "transcript",
-                    start_time,
-                    end_time,
-                ),
-            )
-        )
-        chunk_index += 1
+    for source_type, segments in (("hook", _hook_segments(clean_segments)), ("transcript", clean_segments)):
+        groups = _transcript_chunk_segments(segments, budget, character_targets=source_type == "transcript")
+        for index, group in enumerate(groups, start=1):
+            label = source_type
+            fragment = group[0].get("part")
+            if fragment:
+                # A split excerpt inherits the authoritative segment's full range.
+                label += f" (segment {group[0]['segment_index']}, part {fragment}, excerpt {index}, parent range)"
+            elif source_type == "hook" and len(groups) > 1:
+                label += f" (part {index}/{len(groups)})"
+            start_time, end_time = _segment_time_range(group)
+            append_chunk(source_type, label, _segments_text(group), start_time, end_time)
 
     return chunks
 
@@ -269,26 +219,84 @@ def _hook_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return select_evidence_window(segments).segments
 
 
+def _split_token_text(text: str, budget: EmbeddingTokenBudget) -> list[str]:
+    """Split an over-budget source into exact contiguous slices."""
+    if budget.fits(text):
+        return [text]
+
+    target = min(384, budget.max_tokens)
+    parts = []
+    start = 0
+    while start < len(text):
+        # The window bounds tokenizer work per fragment. Token counts, not this
+        # character bound, decide whether a slice can be embedded.
+        first_token_char = re.compile(r"\s*").match(text, start).end()
+        end = min(first_token_char + 2048, len(text))
+        if budget.count(text[start:end]) > target:
+            low, high = first_token_char, end
+            while high - low > 1:
+                mid = (low + high) // 2
+                if budget.count(text[start:mid]) <= target:
+                    low = mid
+                else:
+                    high = mid
+            end = low
+        if end == first_token_char:
+            raise EmbeddingInputError("A source character cannot fit the embedding token budget.")
+        if end < len(text):
+            # Prefer line, sentence, or word boundaries near the chosen cut.
+            # Always recheck the proposed cut because token counts can change
+            # when a word is shortened.
+            window = text[start:end]
+            for pattern in (r"\n", r"(?<=[.!?])\s+", r"\s+"):
+                cuts = list(re.finditer(pattern, window))
+                if cuts:
+                    cut = cuts[-1].end()
+                    boundary = start + cut
+                    if (boundary > first_token_char
+                            and boundary >= first_token_char + (end - first_token_char) // 2
+                            and budget.count(window[:cut]) <= target):
+                        end = boundary
+                        break
+            end = re.compile(r"\s*").match(text, end).end()
+        part = text[start:end]
+        if not part.strip() or not budget.fits(part):
+            raise EmbeddingInputError("Could not split a source into compatible embedding inputs.")
+        parts.append(part)
+        start = end
+    return parts
+
+
 def _transcript_chunk_segments(
     segments: list[dict[str, Any]],
+    budget: EmbeddingTokenBudget,
+    *,
+    character_targets: bool = True,
 ) -> list[list[dict[str, Any]]]:
-    if not segments:
-        return []
-
     chunks: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
 
     for segment in segments:
-        projected_length = _segments_length(current) + len(str(segment["text"])) + 1
+        text = segment["text"]
+        if not budget.fits(text):
+            if current:
+                chunks.append(current)
+                current = []
+            parts = _split_token_text(text, budget)
+            chunks.extend([[{**segment, "text": part, "part": f"{index}/{len(parts)}"}]
+                           for index, part in enumerate(parts, start=1)])
+            continue
 
-        if (
-            current
-            and projected_length > TRANSCRIPT_MAX_CHARS
-            and _segments_length(current) >= TRANSCRIPT_MIN_CHARS
-        ):
+        proposed = _segments_text([*current, segment])
+        char_boundary = (character_targets and len(proposed) > TRANSCRIPT_MAX_CHARS
+                         and _segments_length(current) >= TRANSCRIPT_MIN_CHARS)
+        if current and (char_boundary or not budget.fits(proposed)):
             chunks.append(current)
-            current = current[-1:] if len(current) > 1 else []
-
+            last = current[-1:]
+            use_overlap = (character_targets and len(current) > 1
+                           and budget.count(last[0]["text"]) <= budget.max_tokens // 2
+                           and budget.fits(_segments_text([*last, segment])))
+            current = last if use_overlap else []
         current.append(segment)
 
     if current:
@@ -404,7 +412,7 @@ def _clean_transcript_segments(
                 "segment_index": segment.get("segment_index"),
                 "start_time": _as_float(segment.get("start_time")),
                 "end_time": _as_float(segment.get("end_time")),
-                "text": text,
+                "text": segment["text"],
             }
         )
 
@@ -412,6 +420,8 @@ def _clean_transcript_segments(
 
 
 def _segments_text(segments: list[dict[str, Any]]) -> str:
+    if len(segments) == 1 and segments[0].get("part"):
+        return segments[0]["text"]
     return " ".join(str(segment["text"]).strip() for segment in segments).strip()
 
 

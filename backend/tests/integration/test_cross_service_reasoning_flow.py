@@ -12,6 +12,7 @@ from app.schemas.retrieval import RetrievalMode
 def test_fixture_flows_through_insights_chunks_routing_and_reranking(
     monkeypatch,
     comparison_project_fixture: dict[str, object],
+    offline_embedding_budget,
 ) -> None:
     project = comparison_project_fixture["project"]
     transcripts = comparison_project_fixture["transcripts"]

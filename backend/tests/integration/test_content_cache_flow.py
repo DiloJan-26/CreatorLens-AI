@@ -5,7 +5,7 @@ from app.services import project_service
 from app.services.hash_service import hash_embedding
 
 
-def test_repeated_url_reuses_extraction_and_index(monkeypatch) -> None:
+def test_repeated_url_reuses_extraction_and_index(monkeypatch, offline_embedding_budget) -> None:
     extraction_calls = 0
     persisted: dict[str, object] = {}
     result = VideoExtractionResult(

@@ -1,34 +1,119 @@
+from dataclasses import dataclass
+import math
+from pathlib import Path
+from threading import Lock
+
 from fastembed import TextEmbedding
+from fastembed.common.preprocessor_utils import load_tokenizer
+from tokenizers import Tokenizer
 
 from app.core.config import get_settings
 
 
-_embedding_model: TextEmbedding | None = None
-_embedding_model_name: str | None = None
-_embedding_dimension: int | None = None
+# Limit padding to a small group when a batch contains near-limit passages.
+EMBEDDING_BATCH_SIZE = 8
+
+
+class EmbeddingInputError(ValueError):
+    """The supplied text cannot be embedded without changing its content."""
+
+
+class EmbeddingOutputError(RuntimeError):
+    """FastEmbed returned unusable vectors or a mismatched batch."""
+
+
+@dataclass(frozen=True)
+class EmbeddingTokenBudget:
+    _tokenizer: Tokenizer
+    max_tokens: int
+
+    def count(self, text: str) -> int:
+        # The active document and query paths both call plain embed() on stripped text.
+        return len(self._tokenizer.encode(text.strip(), add_special_tokens=True).ids)
+
+    def fits(self, text: str) -> bool:
+        return self.count(text) <= self.max_tokens
+
+
+@dataclass
+class _EmbeddingRuntime:
+    name: str
+    model: TextEmbedding
+    budget: EmbeddingTokenBudget
+    dimension: int
+    inference_ready: bool = False
+    verified_dimension: int | None = None
+
+
+_runtime: _EmbeddingRuntime | None = None
+_runtime_lock = Lock()
+
+
+def _get_runtime() -> _EmbeddingRuntime:
+    global _runtime
+
+    name = get_settings().embedding_model_name
+    with _runtime_lock:
+        if _runtime is None or _runtime.name != name:
+            # Resolves exactly the FastEmbed snapshot used by inference. Lazy loading
+            # lets chunk-only callers tokenize without allocating an ONNX session.
+            model = TextEmbedding(model_name=name, lazy_load=True)
+            backend = model.model
+            tokenizer, _ = load_tokenizer(Path(backend._model_dir))
+            max_tokens = tokenizer.truncation["max_length"]
+            tokenizer.no_truncation()
+            tokenizer.no_padding()
+            # The counting tokenizer is private to this runtime and never changed
+            # after publication. FastEmbed owns its separate inference tokenizer.
+            _runtime = _EmbeddingRuntime(
+                name, model, EmbeddingTokenBudget(tokenizer, max_tokens),
+                backend.model_description.dim,
+            )
+        return _runtime
+
+
+def _inference_model(runtime: _EmbeddingRuntime) -> TextEmbedding:
+    with _runtime_lock:
+        if not runtime.inference_ready:
+            runtime.model.model.load_onnx_model()
+            runtime.inference_ready = True
+        return runtime.model
 
 
 def get_embedding_model() -> TextEmbedding:
-    global _embedding_dimension, _embedding_model, _embedding_model_name
+    return _inference_model(_get_runtime())
 
-    model_name = get_settings().embedding_model_name
 
-    if _embedding_model is None or _embedding_model_name != model_name:
-        _embedding_model = TextEmbedding(model_name=model_name)
-        _embedding_model_name = model_name
-        _embedding_dimension = None
+def get_embedding_token_budget() -> EmbeddingTokenBudget:
+    return _get_runtime().budget
 
-    return _embedding_model
+
+def validate_embedding_inputs(texts: list[str]) -> None:
+    """Check text before reusing an existing embedding or vector cache entry."""
+    _prepare_inputs(texts, get_embedding_token_budget())
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
     if not texts:
-        raise ValueError("At least one text value is required for embedding.")
+        raise EmbeddingInputError("At least one text value is required for embedding.")
 
-    safe_texts = [_safe_embedding_text(text) for text in texts]
-    embeddings = get_embedding_model().embed(safe_texts)
-
-    return [_vector_to_float_list(vector) for vector in embeddings]
+    runtime = _get_runtime()
+    prepared = _prepare_inputs(texts, runtime.budget)
+    embeddings = _inference_model(runtime).embed(prepared, batch_size=EMBEDDING_BATCH_SIZE)
+    vectors: list[list[float]] = []
+    for embedding in embeddings:
+        if len(vectors) == len(prepared):
+            raise EmbeddingOutputError("Embedding output count does not match input count.")
+        try:
+            vector = [float(value) for value in embedding]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise EmbeddingOutputError("Embedding output is not a numeric vector.") from exc
+        if len(vector) != runtime.dimension or not all(math.isfinite(value) for value in vector):
+            raise EmbeddingOutputError("Embedding output has an invalid dimension or value.")
+        vectors.append(vector)
+    if len(vectors) != len(prepared):
+        raise EmbeddingOutputError("Embedding output count does not match input count.")
+    return vectors
 
 
 def embed_query(text: str) -> list[float]:
@@ -36,25 +121,24 @@ def embed_query(text: str) -> list[float]:
 
 
 def get_embedding_dimension() -> int:
-    global _embedding_dimension
-
-    if _embedding_dimension is None:
-        _embedding_dimension = len(embed_query("CreatorLens embedding health check."))
-
-    return _embedding_dimension
+    runtime = _get_runtime()
+    if runtime.verified_dimension is None:
+        runtime.verified_dimension = len(embed_query("CreatorLens embedding health check."))
+    return runtime.verified_dimension
 
 
-def _safe_embedding_text(text: str) -> str:
-    if isinstance(text, str) and text.strip():
-        return text.strip()
+def _prepare_inputs(texts: list[str], budget: EmbeddingTokenBudget) -> list[str]:
+    if not texts:
+        raise EmbeddingInputError("At least one text value is required for embedding.")
 
-    return "No text available."
-
-
-def _vector_to_float_list(vector: object) -> list[float]:
-    if hasattr(vector, "tolist"):
-        values = vector.tolist()
-    else:
-        values = list(vector)  # type: ignore[arg-type]
-
-    return [float(value) for value in values]
+    prepared = []
+    for index, text in enumerate(texts, start=1):
+        if not isinstance(text, str) or not (value := text.strip()):
+            raise EmbeddingInputError(f"Embedding input {index} must contain text.")
+        count = budget.count(value)
+        if count > budget.max_tokens:
+            raise EmbeddingInputError(
+                f"Embedding input {index} has {count} tokens. The limit is {budget.max_tokens}."
+            )
+        prepared.append(value)
+    return prepared

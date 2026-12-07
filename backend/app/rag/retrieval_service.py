@@ -23,7 +23,7 @@ from app.schemas.retrieval import (
     RetrievalRunListResponse,
     RetrievalRunRecord,
 )
-from app.services.embedding_service import embed_query
+from app.services.embedding_service import EmbeddingInputError, embed_query
 from app.services.qdrant_service import search_project_chunks
 from app.services.retrieval_run_service import (
     complete_retrieval_run,
@@ -376,10 +376,16 @@ def _semantic_results(
 
     results: list[dict[str, Any]] = []
     for search_query, search_slot in searches:
+        try:
+            vector = embed_query(search_query)
+        except EmbeddingInputError as exc:
+            raise RetrievalValidationError(
+                f"Search query exceeds the embedding input budget. Shorten the question. {exc}"
+            ) from exc
         results.extend(
             search_project_chunks(
                 project_id=project_id,
-                query_vector=embed_query(search_query),
+                query_vector=vector,
                 top_k=candidate_limit,
                 platform=platform,
                 slot=search_slot,
