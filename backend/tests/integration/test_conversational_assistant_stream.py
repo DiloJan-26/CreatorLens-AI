@@ -85,10 +85,17 @@ def test_resumption_reload_scope_switch_and_generation(monkeypatch, db_session, 
         )
         opening = next(item for item in answer.evidence if item.source_type == "opening")
         payload = answer.model_dump(mode="json")
-        payload["explanation"] = [{
-            "text": "The inspected passage says " + json.dumps(opening.excerpt) + ".",
-            "citation_labels": [opening.citation_label],
-        }]
+        other_slot = "Content 1" if opening.slot == "content_2" else "Content 2"
+        payload["explanation"] = [
+            {
+                "text": "The inspected passage says " + json.dumps(opening.excerpt) + ".",
+                "citation_labels": [opening.citation_label],
+            },
+            {
+                "text": f"{other_slot} proves the same point.",
+                "citation_labels": [f"{other_slot} / youtube / opening / unpresented"],
+            },
+        ]
         return SimpleNamespace(content=json.dumps(payload), usage_metadata={})
 
     monkeypatch.setattr(chat_service, "get_llm", lambda **_: fake_native_llm(invoke))
@@ -125,18 +132,27 @@ def test_resumption_reload_scope_switch_and_generation(monkeypatch, db_session, 
 
     answer("Now summarize Content 2.")
     assert current[-1].slot == "content_2"
+    directive = "Switch to the first video. Explain its opening."
+    switched = answer(directive)
+    assert current[-1].slot == "content_1"
+    assert len(contexts[-1]._request_plan.operations) == 1
+    assert len(switched["explanation"]) == 1
+    assert all(label.startswith("Content 1 ") for label in switched["explanation"][0]["citation_labels"])
+    assert len(admissions) == len(invocations) == 2
+
+    answer("Now summarize Content 2.")
     updated = answer("What about its views?")
     assert [(row["slot"], row["value"]) for row in updated["metrics"]] == [("content_2", 20000)]
-    assert len(admissions) == len(invocations) == 1
+    assert len(admissions) == len(invocations) == 2
 
     stored = ChatRepository(db_session).list_messages("p", "s", 100)
     assert [row["content"] for row in stored if row["role"] == "user"] == [
         initial, "Content 2.", "What about the other one?", "Explain its opening.",
-        "Now summarize Content 2.", "What about its views?",
+        "Now summarize Content 2.", directive, "Now summarize Content 2.", "What about its views?",
     ]
     forbidden = asyncio.run(collect("What about its views?", session="foreign-session"))
     assert any(name == "error" for name, _ in forbidden)
-    assert len(admissions) == 1
+    assert len(admissions) == 2
 
     from app.api.chat import preview_chat_context_endpoint
 

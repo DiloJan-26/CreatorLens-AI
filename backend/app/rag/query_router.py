@@ -29,7 +29,7 @@ ATTRIBUTION = re.compile(
 CLAUSE = re.compile(
     r"\s*(?:,\s*|\s+and\s+|\s+then\s+|[;?]\s*|[.!]\s+)(?:also\s+)?"
     r"(?=(?:list|show|give|report|tell|explain|summarize|summarise|compare|contrast|suggest|recommend|"
-    r"rewrite|draft|how|which|what|why|is|does)\b)", re.I
+    r"rewrite|draft|how|which|what|why|is|does|did|would|will)\b)", re.I
 )
 QUOTED = re.compile(r'"[^"]*"|\u201c[^\u201d]*\u201d')
 UNSUPPORTED = re.compile(
@@ -38,10 +38,38 @@ UNSUPPORTED = re.compile(
     r"|(?:measured|predicted) (?:effectiveness|lift|gain|improvement|impact))\b"
 )
 CAUSAL = re.compile(
-    r"\b(?:caus(?:e|es|ed|al)|result(?:ed|s) from|led to|drove|responsible for|made|guarantee(?:s|d)?"
+    r"\b(?:caus(?:e|es|ed|al)|result(?:ed|s)? from|led to|drove|responsible for|because of|due to|attribut(?:e[ds]?|able)|made|guarantee(?:s|d)?"
     r"|predict(?:ed|s)?|will)\b"
 )
 OUTCOME = re.compile(r"\b(?:views?|likes?|engagement|retention|watch[ -]time|reach|conversions?|sales|performance|growth)\b")
+_CREATIVE_CHANGE = (
+    r"(?:hooks?|openings?|intros?|introductions?|calls?[- ]to[- ]action|ctas?|"
+    r"edits?|rewrites?|captions?|thumbnails?)"
+)
+# Causal action questions can name the creative feature as the actor, without using "cause".
+_FEATURE_EFFECT = re.compile(
+    rf"\b(?:did|does|has|have)\b[^.!?;]{{0,100}}\b{_CREATIVE_CHANGE}\b"
+    r"[^.!?;]{0,55}\b(?:increas\w+|decreas\w+|boost\w*|generat\w+|driv\w+|reduc\w+|"
+    r"lift\w*|rais\w+|lower\w*|improv\w+|contribut\w+|affect\w*|impact\w*)\b"
+)
+_FEATURE_CHANGE = re.compile(
+    rf"\b(?:increase|decrease|gain|lift|uplift|change|improvement)\b[^.!?;]{{0,115}}\b{_CREATIVE_CHANGE}\b"
+    rf"|\b{_CREATIVE_CHANGE}\b[^.!?;]{{0,115}}\b(?:increase|decrease|gain|lift|uplift|improvement)\b"
+)
+_FORECAST = re.compile(
+    r"\b(?:predict\w*|forecast\w*|projected|expected (?:increase|decrease|gain|lift)|(?:can|should) (?:i|we) expect)\b"
+    r"|^(?:how (?:many|much)|what|which|by (?:how much|what percentage))\b[^.!?;]{0,110}\b(?:will|would)\b"
+    r"|^(?:would|will)\b"
+)
+CAUSAL_LIMITATION = (
+    "This analysis has no measurements that establish a causal effect. "
+    "The observed public metrics cannot measure the causal contribution of the change."
+)
+PREDICTION_LIMITATION = "The available observational evidence cannot predict the requested performance outcome."
+DESCRIPTIVE_GAP = re.compile(
+    r"\b(?:difference|gap|percentage points?)\b|"
+    r"\b(?:by what percent(?:age)?|how (?:much|many))\b[^.!?;]{0,100}\b(?:higher|lower|more|fewer|less)\b"
+)
 AVAILABILITY = re.compile(
     r"\b(?:missing|unavailable|availability|available|present|exist)\b|\b(?:have|has)\b.{0,28}\b(?:transcript|captions)\b"
 )
@@ -70,7 +98,7 @@ def operation_subject(message: str) -> str | None:
 
 SOURCE_REFERENCE = re.compile(
     r"\b(?:in|from|according to|using)\s+(?:(?:the|its|both)\s+)?(?:content\s*[12]'s\s+)?(description|transcripts?|captions?)\b"
-    r"|\b(?:content|video|clip)\s*[12]'s\s+(description|transcript|captions?)\b"
+    r"|\b(?:its|(?:content|video|clip)\s*[12]'s)\s+(description|transcript|captions?)\b"
 )
 SOURCE_FALLBACK = re.compile(
     r"\b(?:use|using)\s+(?:the\s+)?descriptions?\s+if\s+(?:the\s+)?"
@@ -81,7 +109,11 @@ SOURCE_DIRECTIVE = re.compile(
     r"(?P<target>(?:content|video|clip)\s*[12])['\u2019?]s\s+(?P<kind>description|transcript|captions?)\s*(?:only)?",
     re.I,
 )
-TARGET_DIRECTIVE = re.compile(r"(?:now\s+)?(?:for|about)\s+(?:content|video|clip)\s*[12](?:\s+only)?", re.I)
+TARGET_DIRECTIVE = re.compile(
+    rf"(?:now\s+)?(?:please\s+)?(?:let['\u2019]s\s+)?"
+    rf"(?:for|about|switch to|look at|focus on|use)\s+(?P<target>{SLOT_PATTERN.pattern})"
+    r"(?:\s+(?:only|instead|from now on))?", re.I,
+)
 DISCOURSE_START = re.compile(r"^(?:okay|ok|sure|great|thanks|alright)\s*[,;]\s*", re.I)
 LINKED_REASON = re.compile(r"^why\s+(?:is|are|was|were|does|do|did|would)\s+(?:that|it|this|they)\b", re.I)
 PARTIAL_INSTRUCTION = re.compile(
@@ -97,8 +129,8 @@ CREATOR_FIELDS = {
 }
 METRIC_TERMS = re.compile(
     r"(?P<audience_efficiency>\b(?:audience efficiency|views per (?:subscriber|follower|audience))\b)"
-    r"|(?P<like_rate>\b(?:like rate|likes per view|engagement(?: rate)?)\b)"
-    r"|(?P<comment_rate>\b(?:comment rate|comments per view)\b)"
+    r"|(?P<like_rate>\b(?:like rates?|likes per view|engagement(?: rate)?)\b)"
+    r"|(?P<comment_rate>\b(?:comment rates?|comments per view)\b)"
     r"|(?P<likes>\b(?:likes|like count|number of likes)\b)"
     r"|(?P<views>\b(?:views|view count[s]?|reach)\b)"
     r"|(?P<comments>\b(?:comments|comment count)\b)"
@@ -238,11 +270,18 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
     source = ATTRIBUTION.search(text)
     attributed = bool(source and (not source[1] or source[1].strip() not in {"you", "i", "we"}))
     fields = tuple(dict.fromkeys(match.lastgroup for match in METRIC_TERMS.finditer(text)))
-    comparison = bool(COMPARE_PATTERN.search(text))
+    comparison = bool(COMPARE_PATTERN.search(text) or fields and DESCRIPTIVE_GAP.search(text))
     if (attributed or SOURCE_REQUEST.search(text)) and not (AVAILABILITY.search(text) and re.search(r"^(?:is|are|has|do we have)\b", text)):
         intent = "hook_analysis" if OPENING_LOCATION.search(text) or HOOK.search(text) and re.search(r"\b(?:quote|words|phrases?)\b", text) else "content_summary"
         return "source", intent, (), comparison, None
-    if UNSUPPORTED.search(text) or (OUTCOME.search(text) and CAUSAL.search(text)):
+    outcome = bool(fields or OUTCOME.search(text))
+    forecast = (outcome or _FEATURE_CHANGE.search(text)) and _FORECAST.search(text) and not RECOMMEND.search(text)
+    if forecast:
+        return "limit", "general", (), False, PREDICTION_LIMITATION
+    if (outcome and _FEATURE_EFFECT.search(text)
+            or (outcome or _FEATURE_CHANGE.search(text)) and CAUSAL.search(text)):
+        return "limit", "general", (), False, CAUSAL_LIMITATION
+    if UNSUPPORTED.search(text):
         return "limit", "general", (), False, (
             "This analysis contains public metrics and source wording. It has no measurements for the requested outcome or causal effect."
         )
@@ -292,12 +331,12 @@ def _request_parts(message: str) -> tuple[list[str], str | None, str | None]:
     target, source_kind = None, None
     if len(parts) > 1:
         directive = SOURCE_DIRECTIVE.fullmatch(parts[0].rstrip(".?!"))
-        scope_directive = TARGET_DIRECTIVE.fullmatch(parts[0])
+        scope_directive = TARGET_DIRECTIVE.fullmatch(parts[0].rstrip(".?!"))
         if directive:
             target = directive["target"]
             source_kind = "description" if directive["kind"].casefold() == "description" else "transcript"
         elif scope_directive:
-            target = scope_directive[0]
+            target = scope_directive["target"]
         if target:
             parts.pop(0)
     if len(parts) == 2 and (
@@ -322,10 +361,13 @@ def resolve_request(
             clause_slots, _, clause_explicit = _scope(QUOTED.sub(" ", part.casefold()))
             if clause_explicit and clause_slots != target_slots:
                 return ResolvedRequest((_limitation(message, REFERENCE_CLARIFICATION),))
-            part = f"For {directive_target}, {part}"
         text = " ".join(part.casefold().replace("\u2019", "'").split())
         fallback = SOURCE_FALLBACK.search(text) is not None
         action, intent, fields, compare, limitation = _classify(SOURCE_FALLBACK.sub("", text))
+        if not operations and directive_target:
+            # Keep the clause as the operation. The preceding selection supplies its scope.
+            part = f"For Content {target_slots[0][-1]}, {part}"
+            text = f"for content {target_slots[0][-1]}, {text}"
         bound = bind_reference(part, tuple(operations)) if bind_reference and not limitation else None
         if bound:
             if bound.limitation:
@@ -336,6 +378,8 @@ def resolve_request(
         scope_text = QUOTED.sub(" ", text)
         slots, reference, explicit = _scope(scope_text)
         if limitation:
+            if not explicit and operations and operations[-1].explicit and limitation in {CAUSAL_LIMITATION, PREDICTION_LIMITATION}:
+                slots = operations[-1].slots
             operations.append(_limitation(part, limitation, slots))
             continue
         attribution = ATTRIBUTION.search(scope_text)
@@ -356,7 +400,8 @@ def resolve_request(
             return ResolvedRequest((_limitation(part, "Please specify both videos for a comparison, or ask for the selected video's value.", slots),))
         operations.append(RequestedOperation(
             action, intent, part, slots, fields, reference, compare, explicit,
-            subject=bound.subject if bound else operation_subject(part), contextual=bool(bound),
+            subject=bound.subject if bound else operation_subject(part),
+            contextual=bool(bound or directive_target and not operations),
             requested_source=directive_kind if not operations else None,
             description_fallback=fallback and action == "source",
         ))
@@ -364,7 +409,14 @@ def resolve_request(
         a, b = operations
         if a.action == b.action == "metric" and a.slots == b.slots:
             return ResolvedRequest((replace(a, fields=tuple(dict.fromkeys(a.fields + b.fields)), contextual=a.contextual or b.contextual),))
-        if a.retrieves == b.retrieves or any(op.action not in {"source", "performance", "metric", "metric_comparison", "recommend", "limit"} for op in operations):
+        canonical_with_limit = (
+            {a.action, b.action} in ({"metric", "limit"}, {"metric_comparison", "limit"})
+            and any(op.limitation in {CAUSAL_LIMITATION, PREDICTION_LIMITATION} for op in operations)
+        )
+        if not canonical_with_limit and (
+            a.retrieves == b.retrieves
+            or any(op.action not in {"source", "performance", "metric", "metric_comparison", "recommend", "limit"} for op in operations)
+        ):
             return ResolvedRequest((_limitation(message, "Please separate those operations into two questions so each can use the correct evidence and scope."),))
     return ResolvedRequest(tuple(operations))
 

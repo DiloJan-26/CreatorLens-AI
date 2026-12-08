@@ -151,6 +151,9 @@ def test_recommendations_remain_canonical_and_scoped(current):
 @pytest.mark.parametrize("question,expected_calls", [
     ("What is Content 2's like count?", 0),
     ("Which video has the better watch-through rate?", 0),
+    ("How much higher was the like rate because of Content 1's hook?", 0),
+    ("What was Content 1's like rate due to its opening?", 0),
+    ("Show Content 1's like rate and how many likes did its introduction generate?", 0),
     ("Which video has more views, and explain Content 2's opening?", 1),
 ])
 def test_sse_invocation_and_prompt_scope(monkeypatch, current, question, expected_calls):
@@ -217,6 +220,55 @@ def test_sse_invocation_and_prompt_scope(monkeypatch, current, question, expecte
         assert [request.slot for request in current] == ["content_2"]
     else:
         assert not current
+        if "hook?" in question or "due to" in question:
+            assert "causal contribution" in answer["summary"] and not answer["metrics"]
+        if "introduction generate" in question:
+            assert [(row["slot"], row["value"]) for row in answer["metrics"]] == [("content_1", 1.0)]
+            assert any("causal contribution" in note for note in answer["limitations"])
+
+
+@pytest.mark.parametrize("question,action", [
+    ("Did the opening cause higher engagement for Content 2?", "limit"),
+    ("What percentage increase resulted from changing Content 2's opening?", "limit"),
+    ("How many extra likes would a shorter opening bring Content 2?", "limit"),
+    ("What should I test to improve Content 2's opening?", "recommend"),
+    ("What does Content 2 say about why hooks increase engagement?", "source"),
+])
+def test_distinguish_attribution_forecast_and_source_topic(question, action):
+    operation = resolve_request(question).primary
+    assert operation.action == action and operation.slots == ("content_2",)
+
+
+@pytest.mark.parametrize("question,slot,source", [
+    ("Now switch to the second video. What does it recommend?", "content_2", None),
+    ("Let's look at Content 1 instead. What is its main message?", "content_1", None),
+    ("Use Content 2 from now on. Explain its description.", "content_2", "description"),
+    ("Focus on the first video. What does it say in the transcript?", "content_1", "transcript"),
+])
+def test_switch_directive_uses_one_scoped_source_operation(current, question, slot, source):
+    context = context_builder.build_rag_context("p", question)
+    plan = context._request_plan
+    assert plan.analytical.action == "source" and len(plan.operations) == 1
+    assert plan.analytical.slots == (slot,)
+    assert [(call.slot, call.source_type) for call in current] == [(slot, source)]
+    assert all(c.slot == slot and (not source or c.source_type in {source, "metadata"}) for c in context.citations)
+
+
+def test_switch_does_not_override_conflicting_explicit_scope(current):
+    context = context_builder.build_rag_context("p", "Switch to Content 2. Summarize Content 1's transcript.")
+    assert "Which video do you mean" in context._request_plan.primary.limitation
+    assert not current
+
+
+def test_observed_rate_gap_preserves_unknowns(current):
+    question = "By how many percentage points is Content 1's like rate higher than Content 2's?"
+    context = context_builder.build_rag_context("p", question)
+    answer = context_builder.build_direct_answer_if_possible("p", question, context)["structured_answer"]
+    assert not current
+    assert answer.canonical_decision["values"] == {"content_1": 1.0, "content_2": None}
+    assert answer.canonical_decision["difference"] is None
+    assert all("observed gap" not in reason for reason in answer.key_reasons)
+
 
 def test_evidence_panel_does_not_adopt_assistant_execution_routes():
     from app.rag.retrieval_service import _evidence_search_mode

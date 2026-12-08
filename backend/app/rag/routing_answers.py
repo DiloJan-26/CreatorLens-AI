@@ -1,11 +1,14 @@
 """Project resolved operations into existing response types using canonical values."""
 
+import re
+
 from app.insights.observed_intelligence import compare_reported_counts
 from app.llm.structured_outputs import ComparisonAnswer, ExplanationPoint, MetricAnswer, MetricItem, RecommendationAnswer
-from app.rag.query_router import ResolvedRequest
+from app.rag.query_router import DESCRIPTIVE_GAP, QUOTED, ResolvedRequest, parse_target_reference_slots
 
 
 _VALUE_KEYS = {"subscriber_count": "subscribers", "follower_count": "followers"}
+_REPORTED_COUNTS = {"likes", "comments", "reactions", "shares", "subscribers", "followers"}
 _DECISIONS = {"views": "reach", "like_rate": "like_rate", "comment_rate": "comment_rate", "audience_efficiency": "audience_efficiency"}
 
 
@@ -108,12 +111,15 @@ def _comparison_answer(context, data, operation, evidence, limitations):
     reported = _VALUE_KEYS.get(field, field)
     if field in _DECISIONS:
         decision = data["decisions"][_DECISIONS[field]]
-    elif reported in {"likes", "comments", "reactions", "shares", "subscribers", "followers"}:
+    elif reported in _REPORTED_COUNTS:
         decision = compare_reported_counts(data["contents"], reported)
     reasons = [decision["explanation"]]
     if field:
         for slot, value in decision["values"].items():
             reasons.append(f"Content {slot[-1]} {field.replace('_', ' ')}: {value if value is not None else 'Unavailable'}.")
+    if field in _DECISIONS or reported in _REPORTED_COUNTS:
+        if gap := _descriptive_gap(operation, decision):
+            reasons.append(gap)
     return ComparisonAnswer(
         winner=decision["outcome"] if decision["outcome"] in {"content_1", "content_2", "tie"} else "insufficient_evidence",
         confidence=0, objective={"views": "reach", "like_rate": "engagement"}.get(field, field), decision_status=decision["outcome"],
@@ -121,6 +127,32 @@ def _comparison_answer(context, data, operation, evidence, limitations):
         canonical_decision=decision, key_reasons=reasons, evidence=evidence,
         limitations=list(dict.fromkeys([*decision["limitations"], *limitations])),
     )
+
+
+def _descriptive_gap(operation, decision):
+    text = QUOTED.sub(" ", operation.text.casefold())
+    if decision["status"] not in {"eligible", "descriptive"} or not DESCRIPTIVE_GAP.search(text):
+        return None
+    difference = decision["difference"]
+    if difference is None:
+        return None
+    if re.search(r"\bpercentage points?\b", text):
+        if decision["units"] != "percent":
+            return "Percentage points apply to rates expressed as percentages."
+        return f"The observed gap is {abs(difference):.6g} percentage points."
+    if re.search(r"\b(?:relativ\w+|percent(?:age)?)\b", text):
+        baseline_phrase = re.search(r"\b(?:relative to|compared (?:to|with)|than)\s+(.+)$", text)
+        baseline_slot = parse_target_reference_slots(baseline_phrase[1])[0] if baseline_phrase else None
+        if not baseline_slot:
+            return "Specify a baseline video to calculate a relative percentage difference."
+        baseline = decision["values"][baseline_slot]
+        if not baseline:
+            return "A relative percentage difference requires a nonzero baseline."
+        target = next(slot for slot in decision["values"] if slot != baseline_slot)
+        relative = 100 * (decision["values"][target] - baseline) / baseline
+        return f"Content {target[-1]}'s observed value is {relative:+.6g}% relative to Content {baseline_slot[-1]}."
+    unit = "percentage points" if decision["units"] == "percent" else decision["units"].replace("_", " ")
+    return f"The observed gap is {abs(difference):.6g} {unit}."
 
 
 def preserve_mixed_excerpt(answer, plan, citations):
