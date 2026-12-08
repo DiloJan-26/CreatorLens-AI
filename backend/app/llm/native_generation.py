@@ -13,7 +13,7 @@ from app.llm.structured_outputs import StructuredAnswer, StructuredAnswerType
 from app.services.llm_service import LLMConfigurationError
 
 
-SCHEMA_VERSION = "assistant-native-1.0.0"
+SCHEMA_VERSION = "assistant-native-2.0.0"
 _SCHEMA_ANNOTATIONS = {"title", "default", "minLength", "maxLength"}
 _SAFETY_STOPS = {
     "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MODEL_ARMOR",
@@ -43,6 +43,11 @@ def provider_schema(answer_type: StructuredAnswerType) -> dict:
     # The backend supplies this decision from the canonical snapshot. Leaving an
     # unconstrained object in the provider schema invites a second decision.
     schema["properties"].pop("canonical_decision", None)
+    # Native responses must make the explanation explicit. An empty array
+    # permits abstention and drafts whose content lives in their own field.
+    required = schema.setdefault("required", [])
+    if "explanation" not in required:
+        required.append("explanation")
     return _provider_projection(schema)
 
 
@@ -125,7 +130,7 @@ def decode_native_answer(raw: types.GenerateContentResponse | None, answer_type:
     if raw.parsed is None:
         status = "invalid_json" if (raw.text or "").strip() else "empty"
         return NativeDecode(status, finish_reason=finish, block_reason=block)
-    if not isinstance(raw.parsed, dict):
+    if not isinstance(raw.parsed, dict) or "explanation" not in raw.parsed:
         return NativeDecode("invalid_contract", finish_reason=finish, block_reason=block)
     try:
         answer = structured_answer_schema(answer_type).model_validate(raw.parsed)

@@ -17,7 +17,7 @@ def decode(event):
     return lines[0].removeprefix('event: ').strip(),json.loads(lines[1].removeprefix('data: '))
 
 
-@pytest.mark.parametrize('mode',['deterministic','generated','malformed','blocked','truncated','invalid_contract','wrong_citation','timeout','rate_limited','changed','input_rejected','admission_rejected'])
+@pytest.mark.parametrize('mode',['deterministic','generated','malformed','blocked','truncated','invalid_contract','missing_explanation','unsupported_explanation','wrong_citation','timeout','rate_limited','changed','input_rejected','admission_rejected'])
 def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mode):
     project=configure(monkeypatch,semantic('content_1',{'verbal_hook_clarity':'partial'}),semantic('content_2'))
     monkeypatch.setattr(context_builder,'retrieve_project_chunks',lambda **kwargs:RetrieveResponse(project_id=PROJECT,query='Explain the opening',total_results=0,results=[]))
@@ -75,8 +75,14 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
                 payload['explanation']=[dict(text='The inspected passage says "'+source.excerpt+'".',citation_labels=[source.citation_label])]
                 if mode=='wrong_citation':
                     payload['evidence'] = [dict(source.model_dump(mode='json'), evidence_id="unpresented-id")]
+            if mode=='unsupported_explanation':
+                source=next(e for e in expected.evidence if e.source_type in {'opening','hook','transcript'})
+                payload['explanation']=[dict(text='The hook guarantees increased audience retention.',
+                    citation_labels=[source.citation_label])]
             if mode=='invalid_contract':
                 payload['winner'] = "invented"
+            if mode=='missing_explanation':
+                del payload['explanation']
             if mode=='truncated':
                 return sdk_response(json.dumps(payload), {'input_tokens':100,'output_tokens':25,'total_tokens':125}, finish="MAX_TOKENS")
             return SimpleNamespace(content='bad json' if mode=='malformed' else json.dumps(payload),usage_metadata={'input_tokens':100,'output_tokens':25,'total_tokens':125})
@@ -133,7 +139,8 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
             assert final['telemetry']['validation']['warning_count']==len(structured[0]['warnings'])
             assert counts['settlements'] == [{'known_response': True, 'known_not_invoked': False}]
             structural = {'malformed': 'invalid_json', 'blocked': 'blocked', 'truncated': 'incomplete',
-                          'invalid_contract': 'invalid_contract', 'wrong_citation': 'accepted'}
+                          'invalid_contract': 'invalid_contract', 'missing_explanation': 'invalid_contract',
+                          'wrong_citation': 'accepted', 'unsupported_explanation': 'accepted'}
             if mode in structural:
                 assert final['telemetry']['native_generation']['structure'] == structural[mode]
             if mode=='wrong_citation':
@@ -142,9 +149,15 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
                 assert all(item['evidence_id'] != 'unpresented-id' for item in counts['citations'])
             elif mode in structural:
                 assert final['telemetry']['outcome']=='validation_fallback'
+            if mode=='unsupported_explanation':
+                assert final['telemetry']['native_generation']['grounding']=='fallback'
+                assert not structured[0]['answer']['explanation']
+            if mode=='missing_explanation':
+                assert final['telemetry']['native_generation']['grounding']=='not_run'
+                assert not structured[0]['answer']['explanation']
     assert len(counts['cost'])==1
     assert counts['cost'][0]['provider_invocation_count']==(0 if mode=='deterministic' else 1)
-    if mode in {'malformed','blocked','truncated','invalid_contract','timeout','rate_limited'}:assert structured[0]['fallback_used'] and structured[0]['warnings']
+    if mode in {'malformed','blocked','truncated','invalid_contract','missing_explanation','timeout','rate_limited'}:assert structured[0]['fallback_used'] and structured[0]['warnings']
 
 
 @pytest.mark.parametrize('question,selected,expected',[

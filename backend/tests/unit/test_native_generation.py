@@ -22,6 +22,7 @@ FENCED = chr(96) * 3 + 'json\n{"summary":"Wrapped"}\n' + chr(96) * 3
 PAYLOADS = {
     StructuredAnswerType.METRIC: {
         "answer_type": "metric", "summary": "Views are unavailable.", "objective": None,
+        "explanation": [],
         "metrics": [{"name": "views", "slot": "content_1", "availability": "unavailable", "value": None}],
     },
     StructuredAnswerType.COMPARISON: {
@@ -32,9 +33,15 @@ PAYLOADS = {
     },
     StructuredAnswerType.RECOMMENDATION: {
         "answer_type": "recommendation", "summary": "Try naming the topic first.",
+        "explanation": [],
         "hypothetical_draft": {"target_content_id": "content-fixture", "recommendation_id": "action-fixture",
                                "source_evidence_ids": ["opening-fixture"], "text": "Start with the topic."},
     },
+}
+REQUIRED_FIELDS = {
+    StructuredAnswerType.METRIC: {"summary", "explanation"},
+    StructuredAnswerType.COMPARISON: {"winner", "confidence", "explanation"},
+    StructuredAnswerType.RECOMMENDATION: {"summary", "explanation"},
 }
 
 
@@ -93,7 +100,12 @@ def test_native_schema_reaches_serialized_transport_for_every_allowed_model(mode
     payload = record["body"]
     generation = payload["generationConfig"]
     assert generation["responseMimeType"] == "application/json"
-    assert generation["responseJsonSchema"] == provider_schema(answer_type)
+    schema = generation["responseJsonSchema"]
+    assert schema == provider_schema(answer_type)
+    assert set(schema["required"]) == REQUIRED_FIELDS[answer_type]
+    assert schema["properties"]["explanation"] == {
+        "type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ExplanationPoint"},
+    }
     assert generation["maxOutputTokens"] == 1400 and generation["temperature"] == .2
     assert "responseSchema" not in generation and not payload.get("tools") and not payload.get("toolConfig")
     assert payload["systemInstruction"]["parts"][0]["text"] == MESSAGES[0].content
@@ -108,7 +120,8 @@ def test_native_schema_reaches_serialized_transport_for_every_allowed_model(mode
 def test_schema_projection_preserves_nested_model_contract_and_backend_constraints():
     schema = provider_schema(StructuredAnswerType.COMPARISON)
     runtime = structured_answer_schema(StructuredAnswerType.COMPARISON).model_json_schema()
-    assert set(schema["required"]) == set(runtime["required"]) == {"winner", "confidence"}
+    assert set(runtime["required"]) == {"winner", "confidence"}
+    assert set(schema["required"]) == {*runtime["required"], "explanation"}
     assert schema["properties"]["answer_type"]["enum"] == ["comparison"]
     assert "canonical_decision" not in schema["properties"]
     assert schema["$defs"]["EvidenceItem"]["properties"]["start_time"]["anyOf"] == [
@@ -117,6 +130,72 @@ def test_schema_projection_preserves_nested_model_contract_and_backend_constrain
     assert schema["$defs"]["ExplanationPoint"]["properties"]["citation_labels"]["minItems"] == 1
     assert "maxLength" not in schema["$defs"]["ExplanationPoint"]["properties"]["text"]
     assert runtime["$defs"]["ExplanationPoint"]["properties"]["text"]["maxLength"] == 600
+
+
+@pytest.mark.parametrize("answer_type", list(StructuredAnswerType))
+@pytest.mark.parametrize("state", ["omitted", "null", "empty", "populated"])
+def test_native_explanation_requires_an_array_but_allows_abstention(answer_type, state):
+    payload = PAYLOADS[answer_type].copy()
+    if state == "omitted":
+        del payload["explanation"]
+    elif state == "null":
+        payload["explanation"] = None
+    elif state == "empty":
+        payload["explanation"] = []
+        payload["limitations"] = ["The presented evidence does not answer this question."]
+        payload.pop("hypothetical_draft", None)
+    else:
+        payload["explanation"] = [{"text": 'The transcript says "Begin with focus.".', "citation_labels": ["opening"]}]
+
+    raw, requests = asyncio.run(exchange(
+        model="gemini-3.5-flash-lite", answer_type=answer_type, reply=wire_reply(json.dumps(payload)),
+    ))
+    outcome = decode_native_answer(raw, answer_type)
+    assert len(requests) == 1
+    if state in {"omitted", "null"}:
+        assert outcome.status == "invalid_contract" and outcome.answer is None
+    else:
+        assert outcome.status == "accepted"
+        assert outcome.answer.model_dump()["explanation"] == payload["explanation"]
+        assert outcome.answer.limitations == payload.get("limitations", [])
+
+
+@pytest.mark.parametrize("question", ["What should Content 1 improve?", "Rewrite Content 1 opening"])
+def test_recommendation_and_rewrite_with_empty_explanation_keep_canonical_actions(monkeypatch, question):
+    from app.llm.structured_output_service import validate_structured_answer
+    from app.models.chat import Citation
+    from app.rag.query_router import classify_question
+    from tests.unit.test_assistant_intelligence import answer, pack, semantic
+
+    context = pack(monkeypatch, question, a=semantic("content_1", {"verbal_hook_clarity": "partial"}),
+                   b=semantic("content_2"))
+    canonical = answer(context, question)
+    payload = canonical.model_dump(mode="json")
+    recommendation = canonical.recommendations[0]
+    assert payload["explanation"] == []
+    rewrite = question.startswith("Rewrite")
+    if rewrite:
+        source = next(c for c in context["citations"] if c["slot"] == "content_1" and c["source_type"] == "opening")
+        payload["hypothetical_draft"] = dict(
+            target_content_id=recommendation.target_content_id, recommendation_id=recommendation.recommendation_id,
+            source_evidence_ids=[source["evidence_id"]],
+            text="Why do students get distracted? Consider a focused explanation.",
+        )
+
+    family = StructuredAnswerType.RECOMMENDATION
+    raw, requests = asyncio.run(exchange(model="gemini-3.5-flash-lite", answer_type=family,
+                                         reply=wire_reply(json.dumps(payload))))
+    native = decode_native_answer(raw, family)
+    assert len(requests) == 1 and native.status == "accepted"
+    result = validate_structured_answer(
+        native.answer, citations=[Citation.model_validate(c) for c in context["citations"]],
+        canonical_context=context, question=question, intent=classify_question(question),
+    )
+    assert not result.used_fallback
+    assert result.answer.recommendations == canonical.recommendations
+    assert result.answer.explanation == []
+    assert bool(result.answer.hypothetical_draft) is rewrite
+
 
 
 @pytest.mark.parametrize("body,state", [
@@ -132,7 +211,7 @@ def test_schema_projection_preserves_nested_model_contract_and_backend_constrain
     (wire_reply('[]'), "invalid_contract"),
     (wire_reply('{"summary":42}'), "invalid_contract"),
     (wire_reply('{"summary":"Basic", "answer_type":"comparison"}'), "invalid_contract"),
-    (wire_reply('{"summary":"Basic","metrics":[{"name":"views","slot":"content_1","availability":"confirmed"}]}'),
+    (wire_reply('{"summary":"Basic","explanation":[],"metrics":[{"name":"views","slot":"content_1","availability":"confirmed"}]}'),
      "invalid_contract"),
     (wire_reply(json.dumps({"summary": "Basic", "explanation": [{"text": "x" * 601, "citation_labels": ["e"]}]})),
      "invalid_contract"),
