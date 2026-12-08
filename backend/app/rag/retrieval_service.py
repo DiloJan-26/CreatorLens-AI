@@ -500,17 +500,21 @@ def _semantic_results(
         searches.append((f"{query} strengths weaknesses hook caption CTA", slot))
 
     results: list[dict[str, Any]] = []
+    # One authorized retrieval plan uses one embedding space and preprocessing
+    # policy. Content filters change the search, not its input vector.
+    vectors: dict[str, list[float]] = {}
     for search_query, search_slot in searches:
-        try:
-            vector = embed_query(search_query)
-        except EmbeddingInputError as exc:
-            raise RetrievalValidationError(
-                f"Search query exceeds the embedding input budget. Shorten the question. {exc}"
-            ) from exc
+        if search_query not in vectors:
+            try:
+                vectors[search_query] = embed_query(search_query)
+            except EmbeddingInputError as exc:
+                raise RetrievalValidationError(
+                    f"Search query exceeds the embedding input budget. Shorten the question. {exc}"
+                ) from exc
         results.extend(
             search_project_chunks(
                 project_id=project_id,
-                query_vector=vector,
+                query_vector=vectors[search_query],
                 top_k=candidate_limit,
                 platform=platform,
                 slot=search_slot,

@@ -8,7 +8,10 @@ from collections.abc import AsyncIterator
 from decimal import Decimal
 from time import perf_counter
 from typing import Any
+from functools import partial
 
+from anyio import CapacityLimiter, to_thread
+from anyio.lowlevel import checkpoint_if_cancelled
 from httpx import TimeoutException as HttpxTimeout
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -65,6 +68,10 @@ from app.services.storage_compat_service import save_chat_citations
 
 
 logger = logging.getLogger(__name__)
+
+# Keep SSE context preparation off the event loop while preserving its
+# previous one-at-a-time execution per API process.
+_stream_context_limiter = CapacityLimiter(1)
 
 
 async def stream_chat_answer(
@@ -139,13 +146,18 @@ async def stream_chat_answer(
             ),
         ) as retrieval_trace:
             context_started = perf_counter()
-            rag_context = build_rag_context(
-                project_id=project_id,
-                message=question,
-                recent_messages=recent_messages,
-                session_id=session_id,
-                **({"objective": request.objective} if request.objective is not None else {}),
+            rag_context = await to_thread.run_sync(
+                partial(
+                    build_rag_context,
+                    project_id=project_id,
+                    message=question,
+                    recent_messages=recent_messages,
+                    session_id=session_id,
+                    **({"objective": request.objective} if request.objective is not None else {}),
+                ),
+                limiter=_stream_context_limiter,
             )
+            await checkpoint_if_cancelled()
             if langsmith_trace_id is None:
                 langsmith_trace_id = retrieval_trace.trace_id
             retrieval_trace.set_outputs(
