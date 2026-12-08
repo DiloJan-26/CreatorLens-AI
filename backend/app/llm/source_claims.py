@@ -49,6 +49,18 @@ SPONSOR_QUESTION = re.compile(r"\b(?:who (?:is|sponsors?)|(?:what is|name|identi
 SPONSOR_NAME = re.compile(r"(?:\b(?:sponsored|paid for) by|\b(?:my|our|the) sponsor is)\s+[A-Z][\w&'-]+")
 RATE_QUESTION = re.compile(r"\bwhat\s+(?P<subject>[a-z][\w%-]*)\s+rate\b", re.I)
 PERCENT = re.compile(r"\d+(?:\.\d+)?\s*(?:%|percent\b)", re.I)
+COLOR_QUESTION = re.compile(
+    r"\b(?:what|which)\s+colou?r\s+(?:is|was|are|were)\s+(?:the\s+|a\s+|an\s+)?"
+    r"(?P<target>[\w -]{2,65}?)(?=\s+(?:in|from|on|at|during|according)\b|[?!.,]|$)", re.I,
+)
+COLOR_VALUE = (
+    r"(?:(?:light|dark|bright|pale)[ -])?"
+    r"(?:black|white|gr[ae]y|red|orange|yellow|green|blue|purple|violet|brown|pink|silver|gold|beige|teal|cyan|magenta|amber|turquoise)"
+)
+AUDIENCE_OUTCOME_QUESTION = re.compile(
+    r"\bhow many\s+(?P<actor>viewers|users|people|watchers)\s+"
+    r"(?P<action>[a-z][a-z -]{2,65}?)\s+(?:after|as a result of)\s+(?:viewing|watching|seeing)\b", re.I,
+)
 DRAFT_SENTENCE = re.compile(
     r"(?:(?:try|consider|test|compare|start|open|show|say|name|ask|look|write|keep|state|pause|use|take|put|"
     r"focus|listen|watch|remember|imagine|give|choose|explain)\b.+|(?:why|how|what|where|when|can|do|does|did|"
@@ -109,6 +121,30 @@ def _said_advice(body, verb, sentence, question):
     claim_body = _advice_body(body)
     timing_requested = re.search(r"\b(?:when|how long|what time|before|after)\b", question, re.I)
     return source_body == claim_body or not timing_requested and source_body.partition(" before ")[0] == claim_body
+
+
+def addresses_requested_component(text: str, question: str) -> bool:
+    """Require an answer-bearing relation for a small set of explicit attributes."""
+    color = COLOR_QUESTION.search(question)
+    measured = AUDIENCE_OUTCOME_QUESTION.search(question)
+    if not color and not measured:
+        return True
+    quote = QUOTE.search(text)
+    proposition = (quote["plain"] or quote["curly"]) if quote else text
+    if color:
+        target = color["target"].split()[-1]
+        subject = re.escape(target.casefold())
+        return any(not re.search(r"\b(?:if|whether|maybe|might|could|would)\b", sentence, re.I) and re.search(
+            rf"\b{subject}\s+(?:is|was|are|were)\s+{COLOR_VALUE}\b"
+            rf"|\b(?:the|a|an)\s+{COLOR_VALUE}\s+{subject}\b",
+            sentence, re.I,
+        ) for sentence in _sentences(proposition))
+    actor = re.escape(measured["actor"])
+    action = re.escape(" ".join(measured["action"].split()))
+    return re.search(
+        rf"\b(?:\d[\d,]*|no|zero)\s+{actor}\s+{action}\s+"
+        r"(?:after|as a result of)\s+(?:viewing|watching|seeing)\b", proposition, re.I,
+    ) is not None
 
 
 def _answers_specific_request(text, question):

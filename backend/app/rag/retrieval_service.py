@@ -148,7 +148,7 @@ def retrieve_project_chunks(
         evidence_records, lexical_texts, invalid_sources = _eligible_source_records(
             records, project_id, source_snapshot, request, window_seconds, allowed_ids,
         )
-        source_filter = _semantic_source_filter(request.source_type, mode, evidence_records)
+        source_filter = None if request._source_types_by_slot else _semantic_source_filter(request.source_type, mode, evidence_records)
         if source_filter is not None:
             evidence_records = [row for row in evidence_records if row["source_type"] == source_filter]
 
@@ -409,6 +409,9 @@ def _eligible_source_records(
     request: RetrieveRequest, window_seconds: float | None, published_ids: set[str],
 ) -> tuple[list[dict[str, Any]], dict[str, str], int]:
     evidence_search = request.purpose == "evidence_search"
+    from app.services.evidence_window import requires_verbal_timing
+
+    timing_required = not evidence_search and requires_verbal_timing(request.query)
     source_by_content: dict[tuple[str, str, str], SourceEvidence] = {}
     eligible = []
     lexical_texts = {}
@@ -419,6 +422,7 @@ def _eligible_source_records(
             (request.platform is not None and row.get("platform") != request.platform)
             or (request.slot is not None and row.get("slot") != request.slot)
             or (request.source_type is not None and kind != request.source_type)
+            or (request._source_types_by_slot and kind != request._source_types_by_slot.get(row.get("slot")))
             or (not evidence_search and kind not in ANALYTICAL_SOURCES)
         ):
             continue
@@ -435,13 +439,14 @@ def _eligible_source_records(
             else:
                 invalid_sources += 1
             continue
-        if window_seconds is not None:
-            if kind in VERBAL_SOURCES:
-                start, end = row.get("start_time"), row.get("end_time")
-                if not valid_timing(kind, start, end, window_seconds) or start is None or end is None:
+        if window_seconds is not None or timing_required:
+            if kind not in VERBAL_SOURCES:
+                if not evidence_search:
                     continue
-            elif not evidence_search:
-                continue
+            else:
+                start, end = row.get("start_time"), row.get("end_time")
+                if start is None or end is None or not valid_timing(kind, start, end, window_seconds):
+                    continue
         key = (row["content_id"], row["slot"], row["platform"])
         if key not in source_by_content and key in snapshot.contents:
             source_by_content[key] = SourceEvidence(snapshot.contents[key])

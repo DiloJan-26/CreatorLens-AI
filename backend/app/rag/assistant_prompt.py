@@ -57,6 +57,11 @@ def build_prompt_frame(
             "\nAnswer the analytical operation in explanation points using its scoped verbal or description citations. "
             "The separately requested canonical result is already supplied. Keep its values and scope unchanged."
         )
+    if analytical and analytical.first_spoken_line:
+        style += ("\nQuote only the first spoken cue presented for each scoped video. Treat it as the first recorded cue "
+                  "with speech; report missing source evidence and do not infer elapsed time where timestamps are absent.")
+    if analytical and analytical.description_fallback:
+        style += "\nUse the selected transcript or description for each slot, and identify a description as such."
     history = (
         "The relevant reference from prior user turns is included in the resolved question."
         if request and request.contextual else format_chat_history(recent_messages)

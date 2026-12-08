@@ -7,6 +7,7 @@ from app.insights.comparison_models import ComparisonObjective
 
 from app.models.chat import QuestionIntent
 from app.schemas.retrieval import RetrievalMode
+from app.services.evidence_window import unsupported_verbal_window
 
 
 SLOTS = ("content_1", "content_2")
@@ -20,7 +21,7 @@ SOURCE_REQUEST = re.compile(
 BOTH_PATTERN = re.compile(r"\b(?:both|each)\b|\b(?:the\s+)?two\s+(?:videos|clips|transcripts|openings)\b", re.I)
 COMPARE_PATTERN = re.compile(r"\b(?:compare|comparison|contrast|versus|vs|difference|which|winner|wins|leads|outperform(?:s|ed)?)\b")
 ATTRIBUTION = re.compile(
-    r"\b(?:does|did|do)\s+(.{1,80}?)\s+(?:say|suggest|recommend|ask|mention|state|describe|use|advise|connect|tell|name)\b"
+    r"\b(?:does|did|do)\s+(.{1,80}?)\s+(?:say|suggest|recommend|ask|mention|state|describe|explain|use|advise|connect|tell|name)\b"
     r"|\b(?:said|suggested|recommended|mentioned|stated)\b"
     r"|\b(?:what|which)\b.{0,60}\b(?:advice|message|takeaway)\b"
     r"|\b(?:quote|find\s+(?:the\s+)?passage)\b"
@@ -44,7 +45,8 @@ OUTCOME = re.compile(r"\b(?:views?|likes?|engagement|retention|watch[ -]time|rea
 AVAILABILITY = re.compile(
     r"\b(?:missing|unavailable|availability|available|present|exist)\b|\b(?:have|has)\b.{0,28}\b(?:transcript|captions)\b"
 )
-HOOK = re.compile(r"\b(?:hooks?|openings?|beginning|intro(?:duction)?|first (?:few |five |[1-8] )?seconds)\b")
+HOOK = re.compile(r"\b(?:hooks?|openings?|beginning|first (?:few |five |[1-8] )?seconds)\b")
+POSSESSIVE_INTRO = re.compile(r"\b(?:its|(?:content|video|clip)\s*[12]['\u2019]s)\s+intro(?:duction)?\b")
 OPENING_LOCATION = re.compile(r"\b(?:in|during|at|from|of)\s+(?:the\s+|its\s+)?(?:(?:both|two)\s+)?(?:opening|beginning|intro|first (?:few |five |[1-8] )?seconds)\b")
 OUT_OF_SCOPE = re.compile(r"^(?:hello|hi|hey|thanks|thank you|help|what can you do)[!.?]*$|\b(?:write (?:me )?a (?:python|javascript)|weather forecast)\b")
 REFERENCE_PENDING = re.compile(
@@ -53,7 +55,7 @@ REFERENCE_PENDING = re.compile(
 )
 REFERENCE_CLARIFICATION = "Which video do you mean? Please specify Content 1, Content 2, or both."
 _SUBJECT_PATTERNS = {
-    "opening": HOOK,
+    "opening": re.compile("|".join(pattern.pattern for pattern in (HOOK, OPENING_LOCATION, POSSESSIVE_INTRO))),
     "description": re.compile(r"\bdescriptions?\b"),
     "transcript": re.compile(r"\b(?:transcripts?|captions?)\b"),
     "message": re.compile(r"\bmessages?\b"),
@@ -70,6 +72,23 @@ SOURCE_REFERENCE = re.compile(
     r"\b(?:in|from|according to|using)\s+(?:(?:the|its|both)\s+)?(?:content\s*[12]'s\s+)?(description|transcripts?|captions?)\b"
     r"|\b(?:content|video|clip)\s*[12]'s\s+(description|transcript|captions?)\b"
 )
+SOURCE_FALLBACK = re.compile(
+    r"\b(?:use|using)\s+(?:the\s+)?descriptions?\s+if\s+(?:the\s+)?"
+    r"(?:captions?|transcripts?)\s+(?:are\s+)?(?:missing|unavailable)\b", re.I,
+)
+SOURCE_DIRECTIVE = re.compile(
+    r"(?:now\s+)?(?:only\s+)?(?:use|read|look at)\s+(?:only\s+)?(?:the\s+)?"
+    r"(?P<target>(?:content|video|clip)\s*[12])['\u2019?]s\s+(?P<kind>description|transcript|captions?)\s*(?:only)?",
+    re.I,
+)
+TARGET_DIRECTIVE = re.compile(r"(?:now\s+)?(?:for|about)\s+(?:content|video|clip)\s*[12](?:\s+only)?", re.I)
+DISCOURSE_START = re.compile(r"^(?:okay|ok|sure|great|thanks|alright)\s*[,;]\s*", re.I)
+LINKED_REASON = re.compile(r"^why\s+(?:is|are|was|were|does|do|did|would)\s+(?:that|it|this|they)\b", re.I)
+PARTIAL_INSTRUCTION = re.compile(
+    r"^(?:tell|show)\s+(?:(?:me|us)\s+)?if\s+(?:you\s+)?(?:only\s+have|have\s+only)\s+one[.!?]?$", re.I,
+)
+FIRST_SPOKEN = re.compile(r"\bfirst\s+(?:spoken\s+(?:lines?|words?|sentences?)|lines?\s+(?:spoken|said))\b", re.I)
+DESCRIPTIVE_TARGET = re.compile(r"\bthe\s+([\w][\w'\u2019 -]{2,65}?)\s+(?:video|clip|episode)\b", re.I)
 CREATOR_FIELDS = {
     "creator": re.compile(r"\b(?:creator|channel|author|who (?:made|posted|created|uploaded))\b"),
     "title": re.compile(r"\b(?:title|name of (?:this|the) video)\b"),
@@ -109,6 +128,12 @@ class RequestedOperation:
     limitation: str | None = None
     subject: str | None = None
     contextual: bool = False
+    requested_source: str | None = None
+    description_fallback: bool = False
+
+    @property
+    def first_spoken_line(self) -> bool:
+        return self.action == "source" and FIRST_SPOKEN.search(self.text) is not None
 
     @property
     def retrieves(self) -> bool:
@@ -117,6 +142,10 @@ class RequestedOperation:
     @property
     def source_type(self) -> str | None:
         if self.action == "source":
+            if self.description_fallback:
+                return None
+            if self.requested_source:
+                return self.requested_source
             reference = SOURCE_REFERENCE.search(self.text.casefold().replace("\u2019", "'"))
             if reference:
                 return "description" if "description" in reference.groups() else "transcript"
@@ -202,6 +231,10 @@ def _limitation(text: str, reason: str, slots: tuple[str, ...] = ()) -> Requeste
 
 
 def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, str | None]:
+    if unsupported_verbal_window(text):
+        return "limit", "general", (), False, (
+            "I can supply timed transcript evidence for the opening interval, but cannot verify a specific later point or interval."
+        )
     source = ATTRIBUTION.search(text)
     attributed = bool(source and (not source[1] or source[1].strip() not in {"you", "i", "we"}))
     fields = tuple(dict.fromkeys(match.lastgroup for match in METRIC_TERMS.finditer(text)))
@@ -223,7 +256,9 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
         return "recommend", "improvement_suggestions", (), False, None
     if re.search(r"\b(?:real winner|overall winner|current .{0,35}decision|(?:who|which).{0,40}\b(?:wins?|leads?|performed better|performs better)|(?:which|who).{0,40}\bcreative (?:execution|quality))\b", text) and not fields:
         return "metric_comparison", "performance_reasoning", (), True, None
-    if HOOK.search(text) and not fields:
+    if FIRST_SPOKEN.search(text) and not fields:
+        return "source", "content_summary", (), comparison, None
+    if not fields and (HOOK.search(text) or OPENING_LOCATION.search(text) or POSSESSIVE_INTRO.search(text)):
         return "source", "hook_analysis", (), comparison, None
     analytical = re.search(r"^(?:why|explain why|what (?:might|could))\b|\b(?:perform(?:ed|s)?|outperform(?:ed|s)?)\b", text)
     if fields and analytical:
@@ -245,10 +280,8 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
     return "source", "content_summary" if re.search(r"\b(?:summary|summari[sz]e|about|topic|story|message|transcript)\b", text) or comparison else "general", (), comparison, None
 
 
-def resolve_request(
-    message: str, *,
-    bind_reference: Callable[[str, tuple[RequestedOperation, ...]], ReferenceBinding | None] | None = None,
-) -> ResolvedRequest:
+def _request_parts(message: str) -> tuple[list[str], str | None, str | None]:
+    message = DISCOURSE_START.sub("", message)
     unquoted = QUOTED.sub(lambda match: " " * len(match[0]), message)
     boundaries = list(CLAUSE.finditer(unquoted))
     if boundaries and re.fullmatch(r"(?:for|about|regarding|as for|in|on)\s+[^,;?!]+", unquoted[:boundaries[0].start()], re.I):
@@ -256,19 +289,50 @@ def resolve_request(
     starts = [0, *(match.end() for match in boundaries)]
     ends = [*(match.start() for match in boundaries), len(message)]
     parts = [message[start:end].strip(" ,;") for start, end in zip(starts, ends)]
+    target, source_kind = None, None
+    if len(parts) > 1:
+        directive = SOURCE_DIRECTIVE.fullmatch(parts[0].rstrip(".?!"))
+        scope_directive = TARGET_DIRECTIVE.fullmatch(parts[0])
+        if directive:
+            target = directive["target"]
+            source_kind = "description" if directive["kind"].casefold() == "description" else "transcript"
+        elif scope_directive:
+            target = scope_directive[0]
+        if target:
+            parts.pop(0)
+    if len(parts) == 2 and (
+        (LINKED_REASON.match(parts[1]) and not (UNSUPPORTED.search(parts[1]) or OUTCOME.search(parts[1])))
+        or (PARTIAL_INSTRUCTION.fullmatch(parts[1]) and (BOTH_PATTERN.search(parts[0]) or COMPARE_PATTERN.search(parts[0])))
+    ) and _classify(parts[0].casefold())[0] == "source":
+        parts = [", and ".join(parts)]
+    return parts, target, source_kind
+
+
+def resolve_request(
+    message: str, *,
+    bind_reference: Callable[[str, tuple[RequestedOperation, ...]], ReferenceBinding | None] | None = None,
+) -> ResolvedRequest:
+    parts, directive_target, directive_kind = _request_parts(message)
     if not parts or len(parts) > 2:
         return ResolvedRequest((_limitation(message, "Please ask for one operation or one source operation with one canonical result."),))
     operations = []
     for part in parts:
+        if not operations and directive_target:
+            target_slots, _, _ = _scope(directive_target.casefold())
+            clause_slots, _, clause_explicit = _scope(QUOTED.sub(" ", part.casefold()))
+            if clause_explicit and clause_slots != target_slots:
+                return ResolvedRequest((_limitation(message, REFERENCE_CLARIFICATION),))
+            part = f"For {directive_target}, {part}"
         text = " ".join(part.casefold().replace("\u2019", "'").split())
-        action, intent, fields, compare, limitation = _classify(text)
+        fallback = SOURCE_FALLBACK.search(text) is not None
+        action, intent, fields, compare, limitation = _classify(SOURCE_FALLBACK.sub("", text))
         bound = bind_reference(part, tuple(operations)) if bind_reference and not limitation else None
         if bound:
             if bound.limitation:
                 return ResolvedRequest((_limitation(part, bound.limitation, bound.slots),))
             part = bound.text
             text = " ".join(part.casefold().replace("\u2019", "'").split())
-            action, intent, fields, compare, limitation = _classify(text)
+            action, intent, fields, compare, limitation = _classify(SOURCE_FALLBACK.sub("", text))
         scope_text = QUOTED.sub(" ", text)
         slots, reference, explicit = _scope(scope_text)
         if limitation:
@@ -293,6 +357,8 @@ def resolve_request(
         operations.append(RequestedOperation(
             action, intent, part, slots, fields, reference, compare, explicit,
             subject=bound.subject if bound else operation_subject(part), contextual=bool(bound),
+            requested_source=directive_kind if not operations else None,
+            description_fallback=fallback and action == "source",
         ))
     if len(operations) == 2:
         a, b = operations
@@ -301,6 +367,37 @@ def resolve_request(
         if a.retrieves == b.retrieves or any(op.action not in {"source", "performance", "metric", "metric_comparison", "recommend", "limit"} for op in operations):
             return ResolvedRequest((_limitation(message, "Please separate those operations into two questions so each can use the correct evidence and scope."),))
     return ResolvedRequest(tuple(operations))
+
+
+def bind_descriptive_targets(request, contents, source_evidence):
+    """Resolve an explicit named clip from current public metadata, or ask which one."""
+    operations = []
+    for operation in request.operations:
+        match = DESCRIPTIVE_TARGET.search(operation.text) if not operation.explicit and not operation.comparative else None
+        if not match or operation.action not in {"metric", "availability", "source", "performance"}:
+            operations.append(operation)
+            continue
+        words = _identity_words(match[1])
+        if not words:
+            operations.append(operation)
+            continue
+        matches = []
+        for item in contents:
+            title = _identity_words(item.get("title") or "")
+            description = source_evidence.get(item["slot"], {}).get("description")
+            body = _identity_words(description[1]) if description else set()
+            if words <= title or words & title and words <= body:
+                matches.append(item["slot"])
+        operations.append(
+            replace(operation, slots=(matches[0],), explicit=True) if len(matches) == 1
+            else _limitation(operation.text, REFERENCE_CLARIFICATION)
+        )
+    return replace(request, operations=tuple(operations))
+
+
+def _identity_words(text: str) -> set[str]:
+    return {word.removesuffix("s") for word in re.findall(r"[a-z]{3,}", text.casefold())
+            if word not in {"first", "second", "one", "two", "other", "this", "that", "same", "the", "and", "for"}}
 
 
 def classify_question(message: str) -> QuestionIntent:

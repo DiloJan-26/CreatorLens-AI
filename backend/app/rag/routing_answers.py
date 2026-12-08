@@ -56,7 +56,8 @@ def routed_answer(context, plan: ResolvedRequest, citations):
             label = f"Content {slot[-1]}"
             if "transcript" in source_kinds or "caption" in source_kinds:
                 quality = source.get("quality", {}).get("status", "unavailable")
-                notes.append(f"{label} transcript evidence status: {quality.replace('_', ' ')}.")
+                status = "text available; timestamps unavailable" if quality == "not_assessable" else quality.replace("_", " ")
+                notes.append(f"{label} transcript evidence status: {status}.")
             elif "description" in source_kinds:
                 notes.append(f"{label} description: {'available' if source.get('description') else 'unavailable'}.")
             elif not fields:

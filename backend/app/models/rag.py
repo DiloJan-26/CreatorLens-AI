@@ -95,6 +95,7 @@ class RagChunkListResponse(BaseModel):
 
 class RetrieveRequest(BaseModel):
     _comparative: bool | None = PrivateAttr(default=None)
+    _source_types_by_slot: dict[str, str] = PrivateAttr(default_factory=dict)
 
     purpose: Literal["assistant", "evidence_search"] = "assistant"
     query: str

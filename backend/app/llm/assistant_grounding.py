@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 
 from app.llm.grounded_claims import sentiment_uncertainty, supported_bound_metric
-from app.llm.source_claims import DEFAULT_EVIDENCE_CLAIM, TEXT_SOURCES, proposed_draft, source_supports
+from app.llm.source_claims import (
+    DEFAULT_EVIDENCE_CLAIM, TEXT_SOURCES, addresses_requested_component, proposed_draft, source_supports,
+)
 from app.llm.structured_outputs import ComparisonAnswer, MetricAnswer, RecommendationAnswer, StructuredAnswer
 from app.models.chat import Citation
 from app.rag.evidence_manifest import citation_identity
@@ -127,11 +129,13 @@ def validate_generated_answer(answer, context, question, intent, citations, *, r
         key = (point.text, frozenset(point.citation_labels))
         if key in seen:
             continue
-        if supports(point):
+        if not supports(point):
+            reject("An explanation was withheld because its cited sources did not establish the claim.")
+        elif not addresses_requested_component(point.text, operation.text if operation else question):
+            reject("An explanation was withheld because it did not provide the requested attribute or outcome.")
+        else:
             base.explanation.append(point)
             seen.add(key)
-        else:
-            reject("An explanation was withheld because its cited sources did not establish the claim.")
 
     if isinstance(answer, ComparisonAnswer):
         if answer.winner != base.winner:

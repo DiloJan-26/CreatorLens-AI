@@ -1,10 +1,25 @@
 ﻿"""Shared verbal evidence windows. Whole text is never falsely time-clipped."""
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
 from app.services.evidence_quality import finite_time
 
 VERBAL_HOOK_SECONDS = 8.0
+_QUOTED = re.compile(r'"[^"]*"|\u201c[^\u201d]*\u201d')
+_SPOKEN_COUNTS = dict(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
+_FIRST_TIME = re.compile(
+    r"\bfirst\s+([1-9][0-9]{0,2}(?:\.[0-9]{1,2})?|one|two|three|four|five|six|seven|eight|nine|ten|few)\s+seconds?\b",
+    re.I,
+)
+_TIMESTAMP_REQUEST = re.compile(
+    r"\b(?:what (?:video )?time|which second|(?:give|include|show|provide|list|with|find)\b.{0,24}"
+    r"\b(?:time[ -]?stamps?|time[ -]?codes?))\b", re.I,
+)
+_UNSUPPORTED_WINDOW = re.compile(
+    r"\b(?:at|from|between|after|before)\s+(?:\d{1,3}:\d{2}(?::\d{2})?|\d+(?:\.\d+)?\s*"
+    r"(?:(?:-|to|and)\s*\d+(?:\.\d+)?\s*)?(?:seconds?|minutes?)\b)", re.I,
+)
 
 
 @dataclass
@@ -53,7 +68,21 @@ def select_evidence_window(segments: list[dict[str, Any]], *, start: float = 0.0
 
 
 def requested_verbal_window(query: str) -> float | None:
-    """The existing supported explicit first-seconds query policy."""
-    import re
-    match=re.search(r"first\s+(5|five|[1-8])\s+seconds",query,re.IGNORECASE)
-    return (5.0 if match.group(1).lower()=='five' else float(match.group(1))) if match else None
+    """Return the explicit upper time boundary without changing the hook rubric."""
+    match = _FIRST_TIME.search(_QUOTED.sub(" ", query))
+    if not match:
+        return None
+    count = match[1].casefold()
+    if count == "few":
+        return VERBAL_HOOK_SECONDS
+    return float(_SPOKEN_COUNTS[count]) if count in _SPOKEN_COUNTS else float(count)
+
+
+def requires_verbal_timing(query: str) -> bool:
+    """A timestamp request requires actual timed evidence even without a stated window."""
+    return requested_verbal_window(query) is not None or bool(_TIMESTAMP_REQUEST.search(_QUOTED.sub(" ", query)))
+
+
+def unsupported_verbal_window(query: str) -> bool:
+    """Point and arbitrary interval requests require a separate window contract."""
+    return _UNSUPPORTED_WINDOW.search(_QUOTED.sub(" ", query)) is not None

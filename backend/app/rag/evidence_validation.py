@@ -45,8 +45,9 @@ def valid_timing(source_type: str, start: Any, end: Any, duration: Any) -> bool:
     )
 
 
-def usable_verbal_quality(quality: dict[str, Any]) -> bool:
-    return quality.get("status") in {"valid", "partial"}
+def usable_transcript_text(quality: dict[str, Any]) -> bool:
+    """Extraction retains usable untimed text even when timing cannot be assessed."""
+    return quality.get("status") in {"valid", "partial", "not_assessable"}
 
 
 class SourceEvidence:
@@ -62,7 +63,7 @@ class SourceEvidence:
     @cached_property
     def transcript(self) -> list[dict[str, Any]]:
         quality = self.item.get("transcript_evidence") or {}
-        if self.item.get("transcript_available") is False or not usable_verbal_quality(quality):
+        if self.item.get("transcript_available") is False or not usable_transcript_text(quality):
             return []
         rejected = {_segment_key(segment) for segment in quality.get("rejected_segments", [])}
         return [

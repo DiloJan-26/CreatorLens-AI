@@ -14,7 +14,7 @@ from app.models.metrics import MetricSourceRecord, MetricSummaryResponse
 from app.models.rag import RetrieveRequest, RetrievedChunk
 from app.rag.evidence_validation import (
     ANALYTICAL_SOURCES, SOURCE_BINDING_FIELDS, VERBAL_SOURCES,
-    description_excerpt, usable_verbal_quality, valid_timing,
+    description_excerpt, usable_transcript_text, valid_timing,
 )
 from app.rag.retrieval_service import retrieve_project_chunks
 from app.services.metric_source_service import get_metric_summary
@@ -105,17 +105,21 @@ def build_rag_context(
     from app.rag.intelligence_context import build_intelligence_context, snapshot_fingerprint
     from app.rag.intelligence_context import recommendation_items
     from app.rag.conversation_resolution import resolve_conversational_request, scoped_history
-    from app.rag.query_router import plan_operation
+    from app.rag.query_router import bind_descriptive_targets, plan_operation
     from app.services.storage_compat_service import get_rag_chunks
     query=message.strip()
     if not query:raise RagContextValidationError("Message must not be empty.")
     history = scoped_history(recent_messages or [], project_id, session_id)
     request = resolve_conversational_request(query, history)
-    analytical = request.analytical
     try:intelligence=build_intelligence_context(project_id,request.authority_query,objective)
     except ValueError as exc:
         if str(exc)=="Project not found.":raise RagContextProjectNotFoundError(str(exc)) from exc
         raise RagContextValidationError(str(exc)) from exc
+    if intelligence["status"] == "ready":
+        observed = intelligence["summary"].get("intelligence")
+        if observed:
+            request = bind_descriptive_targets(request, observed.get("contents", []), intelligence["content_evidence"])
+    analytical = request.analytical
     intent = request.primary.intent
     metric_slots = {slot for op in request.operations if op.action in {"metric", "metric_comparison", "availability", "overview", "recommend", "rewrite", "performance"}
                     for slot in op.slots}
@@ -133,6 +137,26 @@ def build_rag_context(
         citations = [
             c for c in citations if c.source_type in {"metadata", analytical.source_type} or c.slot in action_slots
         ]
+    preferred_sources = {}
+    if analytical and analytical.description_fallback:
+        for slot in analytical.slots:
+            source = intelligence["content_evidence"].get(slot, {})
+            preferred_sources[slot] = (
+                "transcript" if usable_transcript_text(source.get("quality", {})) else "description"
+            )
+        citations = [c for c in citations if c.source_type == "metadata"
+                     or c.source_type == preferred_sources.get(c.slot)]
+
+    first_spoken = bool(analytical and analytical.first_spoken_line)
+    if first_spoken and intelligence["status"] == "ready":
+        citations = [c for c in citations if c.source_type == "metadata"]
+        for slot in analytical.slots:
+            opening = _first_spoken_citation(project_id, slot, intelligence)
+            if opening is None:
+                intelligence["limitations"].append(f"The first spoken line could not be verified for Content {slot[-1]}.")
+            else:
+                citations.append(opening)
+
     if analytical and analytical.action == "rewrite" and analytical.reference:
         # The explicit reference is available as wording only. Retrieval and draft ownership stay on the target.
         citations.extend(
@@ -145,7 +169,7 @@ def build_rag_context(
         or intelligence["status"] != "ready"
         or bool(recommendation_items(intelligence, analytical.text, citations, operation=analytical))
     )
-    if intelligence["status"] == "ready" and analytical is not None and can_rewrite:
+    if intelligence["status"] == "ready" and analytical is not None and can_rewrite and not first_spoken:
         plan = plan_operation(analytical)
         try:
             retrieval_request = RetrieveRequest(
@@ -153,6 +177,7 @@ def build_rag_context(
                 source_type=plan["source_type"], retrieval_mode=plan["mode"],
             )
             retrieval_request._comparative = plan["multi_source"]
+            retrieval_request._source_types_by_slot = preferred_sources
             response = retrieve_project_chunks(project_id=project_id, request=retrieval_request)
             intelligence['limitations'].extend(response.evidence_limitations)
             records={r['chunk_id']:r for r in get_rag_chunks(project_id)}
@@ -174,24 +199,64 @@ def build_rag_context(
         if latest is None or snapshot_fingerprint(latest)!=intelligence['snapshot_fingerprint']:
             intelligence.update(status='evidence_changed',summary=None,citations=[],limitations=['Evidence changed during retrieval; retry the question.'])
             citations, retained = [], []
-    from app.services.evidence_window import requested_verbal_window
+    from app.services.evidence_window import requested_verbal_window, requires_verbal_timing
     window = requested_verbal_window(analytical.text) if analytical else None
-    if window is not None:
+    if analytical and requires_verbal_timing(analytical.text):
         def within_window(citation: Citation) -> bool:
             if citation.source_type not in {"opening", "hook", "transcript"}:
-                return True
+                return citation.source_type == "metadata"
             start, end = citation.start_time, citation.end_time
-            return start is not None and end is not None and 0 <= start < end <= window
+            return start is not None and end is not None and 0 <= start < end and (window is None or end <= window)
 
         citations = [c for c in citations if within_window(c)]
         retained = [c for c in retained if within_window(c)]
-        intelligence["limitations"].append(
-            f"Only whole timed verbal sources inside 0-{window:g}s are supplied for this question; no word-level clipping is possible. "
-            "The canonical Creative Quality decision remains the full configured rubric."
-        )
+        if window is None:
+            intelligence["limitations"].append("Only sources with verified transcript timestamps can support this request.")
+        else:
+            intelligence["limitations"].append(
+                f"Only whole timed verbal sources inside 0-{window:g}s are supplied for this question; no word-level clipping is possible. "
+                "The canonical Creative Quality decision remains the full configured rubric."
+            )
     return _finalize_context(
         project_id, query, history, request, intelligence, citations, retained, response, can_rewrite,
     )
+
+
+def _first_spoken_citation(project_id, slot, intelligence):
+    import re
+    from app.insights.hook_message import spoken_text
+    from app.rag.evidence_validation import SourceEvidence
+    from app.services.evidence_quality import finite_time
+    from app.services.hash_service import hash_payload
+
+    source = intelligence["content_evidence"].get(slot, {})
+    identity = intelligence["summary"]["goal_comparison"].get(slot, {})
+    quality = source.get("quality", {})
+    revision = quality.get("revision")
+    if not revision or revision != identity.get("transcript_revision"):
+        return None
+    segments = SourceEvidence({"transcript_evidence": quality}).transcript
+    if not segments:
+        return None
+    # A monotonically timed track establishes cue order. An untimed source must
+    # explicitly attest its sequence. Never infer elapsed time from text order.
+    starts = [finite_time(segment.get("start_time")) for segment in segments]
+    has_ordered_times = all(value is not None for value in starts) and starts == sorted(starts)
+    if not has_ordered_times and (quality.get("provenance") or {}).get("transcript_order_verified") is not True:
+        return None
+    for segment in segments:
+        text = segment["text"]
+        spoken = spoken_text(text).strip(" .!?")
+        if not spoken or re.fullmatch(r"(?:music|silence|applause|laughter)(?: (?:throughout|playing))?", spoken):
+            continue
+        start, end = segment.get("start_time"), segment.get("end_time")
+        if len(text) > 1200 or not valid_timing("transcript", start, end, source.get("duration")):
+            return None
+        evidence_id = hash_payload((project_id, identity["content_id"], revision, text, start, end))
+        return Citation(project_id=project_id, content_id=identity["content_id"], slot=slot, platform=identity["platform"],
+            source_type="opening", citation_label=f"Content {slot[-1]} / opening / {evidence_id[:12]}",
+            text=text, evidence_id=evidence_id, evidence_revision=revision, start_time=start, end_time=end)
+    return None
 
 
 def _finalize_context(project_id, question, history, request, intelligence, canonical, retrieved, response, can_rewrite):
@@ -208,7 +273,8 @@ def _finalize_context(project_id, question, history, request, intelligence, cano
     intent = request.primary.intent
     ready = intelligence["status"] == "ready"
     opening_available = bool(
-        analytical and not analytical.source_type and analytical.intent in {"hook_analysis", "rewrite_request"}
+        analytical and (analytical.first_spoken_line or not analytical.source_type
+                        and analytical.intent in {"hook_analysis", "rewrite_request"})
         and any(c.slot in analytical.slots and c.source_type in {"opening", "hook", "transcript"} for c in canonical)
     )
     if ready and analytical:
@@ -1642,7 +1708,7 @@ def validate_retrieved_source(chunk, record, project_id, intelligence):
         or chunk.source_type not in ANALYTICAL_SOURCES
     ):
         return "A retrieved source was withheld because ownership, revision or stored text could not be verified."
-    if chunk.source_type in VERBAL_SOURCES and not usable_verbal_quality(source.get("quality", {})):
+    if chunk.source_type in VERBAL_SOURCES and not usable_transcript_text(source.get("quality", {})):
         return "A retrieved verbal source was withheld because current transcript evidence is unavailable."
     if chunk.source_type == "description" and not description_excerpt(chunk.text, source.get("description")):
         return "A retrieved description was withheld because its wording could not be attributed."
