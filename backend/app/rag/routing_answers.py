@@ -149,3 +149,27 @@ def preserve_mixed_excerpt(answer, plan, citations):
         "explanation": points,
         "limitations": list(dict.fromkeys([*answer.limitations, "The analytical component is shown as a source excerpt."])),
     })
+
+
+def analytical_source_limitations(context, operation, supported_slots, citations):
+    """Distinguish unavailable sources from passages that did not establish an answer."""
+    from app.llm.source_claims import TEXT_SOURCES
+
+    visible = {source.slot for source in citations if source.source_type in TEXT_SOURCES
+               and (not operation.source_type or source.source_type == operation.source_type)}
+    notes = []
+    for slot in sorted(set(operation.slots) - supported_slots):
+        label = f"Content {slot[-1]}"
+        availability = context.get("content_evidence", {}).get(slot, {})
+        if slot in visible:
+            notes.append(f"The presented passages did not verify the requested conclusion for {label}.")
+        elif operation.source_type == "description":
+            notes.append(f"{label} has a description, but no supporting passage was presented."
+                         if availability.get("description") else f"{label} has no available description.")
+        elif (availability.get("quality") or {}).get("status") in {"valid", "partial", "not_assessable"}:
+            notes.append(f"{label} has transcript evidence, but no supporting passage was presented.")
+        elif availability.get("description") and not operation.source_type:
+            notes.append(f"{label} has a description, but no supporting passage was presented.")
+        else:
+            notes.append(f"No usable transcript was available for {label}.")
+    return notes

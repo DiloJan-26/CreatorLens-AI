@@ -6,7 +6,8 @@ from app.evaluations.intelligence_fixtures import fixtures, assistant_context
 from app.evaluations.intelligence_checks import execute_case
 from app.evaluations.intelligence_runner import load_intelligence_dataset, check_expected
 from app.llm.structured_output_service import parse_structured_output
-from app.llm.structured_outputs import ComparisonAnswer
+from app.llm.grounded_claims import COUNT, normalized
+from app.llm.structured_outputs import ComparisonAnswer, ExplanationPoint
 from app.rag.intelligence_context import evidence_items
 from app.rag.query_router import classify_question
 from tests.unit.test_creator_recommendations import semantic, run, contexts
@@ -20,10 +21,18 @@ def context():
 def parsed_claim(text, data=None, evidence_claim=False):
     ctx, citations, question = data or context()
     decision = ctx['summary']['goal_comparison']
+    count = COUNT.fullmatch(normalized(text))
+    if text.startswith("The transcript says"):
+        refs = [next(c for c in citations if c.source_type == "transcript")]
+    elif "introduces the study topic" in text:
+        refs = [next(c for c in citations if c.slot == "content_1" and c.source_type == "opening")]
+    else:
+        refs = [c for c in citations if c.source_type == "metadata" and (not count or c.slot == "content_" + count["slot"])]
     payload = ComparisonAnswer(
         winner=decision['outcome'] if decision['outcome'] != 'incomparable' else 'insufficient_evidence',
-        confidence=0, objective=ctx['selected_objective'], key_reasons=[text],
-        evidence=evidence_items(citations),
+        confidence=0, objective=ctx['selected_objective'],
+        explanation=[ExplanationPoint(text=text, citation_labels=[c.citation_label for c in refs])],
+        evidence=evidence_items(refs),
     )
     if evidence_claim:
         source = next(e for e in payload.evidence if e.source_type == 'metadata' and e.slot == 'content_2')
@@ -33,7 +42,7 @@ def parsed_claim(text, data=None, evidence_claim=False):
 
 
 def retained(result, text):
-    return any(reason == 'Evidence-limited interpretation: '+text for reason in result.answer.key_reasons)
+    return any(point.text == text for point in result.answer.explanation)
 
 
 @pytest.mark.parametrize('claim', [
@@ -115,12 +124,17 @@ def test_grounding_remediation_rejects_unsupported_emotion_and_outcome_claims(cl
 @pytest.mark.parametrize('claim', [
     'The available metrics do not establish sentiment.',
     'Audience sentiment remains unknown.',
-    'Test two opening statements and compare the observed interaction rate.',
     'Content 1 introduces the study topic in its spoken explanation.',
 ])
 def test_grounding_remediation_preserves_uncertainty_and_qualitative_experiments(claim):
     result = parsed_claim(claim)
     assert retained(result, claim) and not result.used_fallback
+
+
+def test_free_form_experiment_requires_an_authoritative_action():
+    claim = "Test two opening statements and compare the observed interaction rate."
+    result = parsed_claim(claim)
+    assert result.used_fallback and not retained(result, claim)
 
 
 def test_grounding_remediation_source_quotation_is_not_a_sentiment_assertion():

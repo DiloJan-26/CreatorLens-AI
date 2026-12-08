@@ -126,7 +126,10 @@ def test_mixed_request_retains_each_operation(current, question, canonical_slot,
         "invalid json", base.answer_type, canonical_context=context.intelligence, citations=context.citations,
         question=question, intent=context.intent, resolved_request=plan,
     )
-    assert fallback.used_fallback and fallback.answer == base
+    assert fallback.used_fallback
+    assert fallback.answer.model_dump(exclude={"limitations"}) == base.model_dump(exclude={"limitations"})
+    assert set(base.limitations) <= set(fallback.answer.limitations)
+    assert any("could not verify the requested analytical conclusion" in note for note in fallback.answer.limitations)
     if kind == "metric":
         assert {m.slot for m in base.metrics} == canonical_slot
     elif kind == "metric_comparison":

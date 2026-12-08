@@ -53,8 +53,8 @@ def test_wrong_winner_does_not_discard_independently_supported_explanation(monke
     payload.update(winner='content_1',key_reasons=['Content 1 is the winner.'],
         explanation=[dict(text='The inspected passage introduces dopamine and the brain.',citation_labels=[label])])
     result=parse(context,citations,payload)
-    assert result.used_fallback and result.answer.winner=='insufficient_evidence'
-    assert len(result.answer.explanation)==1
+    assert not result.used_fallback and result.grounding_outcome == 'partial'
+    assert result.answer.winner == 'insufficient_evidence' and len(result.answer.explanation) == 1
     assert 'Content 1 is the winner.' not in result.answer.key_reasons
 
 
@@ -98,5 +98,6 @@ def test_recommendation_forgery_remains_rejected_with_explanation(monkeypatch):
     payload['recommendations'][0]['target_content_id']='foreign'
     payload['explanation']=[dict(text='The inspected passage names dopamine.',citation_labels=[label])]
     result=parse(context,citations,payload)
-    assert result.used_fallback and not result.answer.explanation
-    assert all(r.target_content_id!='foreign' for r in result.answer.recommendations)
+    assert not result.used_fallback and result.grounding_outcome == 'partial'
+    assert len(result.answer.explanation) == 1
+    assert all(r.target_content_id != 'foreign' for r in result.answer.recommendations)

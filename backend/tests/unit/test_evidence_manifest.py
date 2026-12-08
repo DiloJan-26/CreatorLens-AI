@@ -125,7 +125,10 @@ def test_final_context_rejects_omitted_suffix_wrong_slot_stale_and_fabricated_id
         parsed = parse_structured_output(json.dumps(payload), base.answer_type, canonical_context=ctx.intelligence,
                                         citations=ctx.citations, question=question, intent=ctx.intent,
                                         resolved_request=ctx._request_plan)
-        assert parsed.used_fallback and any("mismatch" in w or "absent" in w for w in parsed.warnings)
+        assert parsed.used_fallback and parsed.grounding_outcome == "fallback"
+        assert not parsed.answer.explanation and parsed.rejected_components >= 1
+        assert "UNPRESENTED END" not in parsed.answer.model_dump_json()
+        assert {e.evidence_id for e in parsed.answer.evidence}.isdisjoint({"e2", "forged"})
 
 
 def test_actual_preview_and_prepared_messages_obey_utf8_budget(monkeypatch, current):

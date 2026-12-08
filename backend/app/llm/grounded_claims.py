@@ -12,12 +12,10 @@ DIRECTIONAL = (
     re.compile(r"the " + METRIC + r" (?P<direction>leader) is " + SUBJECT, re.I),
 )
 COUNT = re.compile(SUBJECT + r" (?:has|received|recorded) (?P<value>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?) (?:confirmed |public |observed )?(?P<count>views|likes|comments|reactions|shares)", re.I)
-METRIC_ASSERTION = re.compile(r"\bcontent [12]\b.*\b(?:views|reach|likes|comments|reactions|shares|engagement rate)\b|\b(?:views|reach|engagement rate)\b.*\bcontent [12]\b", re.I)
 ACTOR = r"(?:audience|viewers?|people|fans?|users?|watchers?|everyone|comments?|reactions?)"
 EMOTION = r"(?:ador(?:e[ds]?|ing)|lov(?:e[ds]?|ing)|hat(?:e[ds]?|ing)|enjoy(?:s|ed)?|prefer(?:s|red)?|dislik(?:e[ds]?|ing)|lik(?:e[ds]?|ing)|satisfied|captivated|positive|negative|happy|angry|bored|delighted|enthusiastic|amused|disappointed)"
 SENTIMENT = re.compile(r"\bsentiment\b|\b" + ACTOR + r"\b.{0,70}\b" + EMOTION + r"\b|\b" + EMOTION + r"\b.{0,70}\b" + ACTOR + r"\b", re.I)
 UNCERTAINTY = re.compile(r"(?:the (?:available|public|observed) metrics (?:do not|cannot|can't) (?:establish|measure|determine|show) (?:audience )?sentiment|(?:audience )?sentiment (?:is|remains) (?:unknown|unavailable|not assessable)(?: from (?:the )?(?:available|public) metrics)?)", re.I)
-QUOTATION = re.compile(r'the (?P<type>transcript|description|opening) (?:says|states|quotes|contains)[: ]+["\u201c](?P<quote>.+)["\u201d]', re.I)
 
 
 def normalized(text):
@@ -27,14 +25,6 @@ def normalized(text):
 def sentiment_uncertainty(text):
     # Full-match prevents a disclaimer from laundering a following factual assertion.
     return UNCERTAINTY.fullmatch(normalized(text)) is not None
-
-
-def source_quotation(text, evidence):
-    match = QUOTATION.fullmatch(" ".join(text.strip().split()).rstrip("."))
-    if not match:
-        return None
-    quote = match["quote"]
-    return quote if any(e.source_type == match["type"].lower() and quote in (e.excerpt or "") for e in evidence) else None
 
 
 def _owned_metadata(context, citations, slot):
@@ -94,3 +84,61 @@ def supported_metric_claim(text, context, citations, *, source=None):
         lower = match["direction"].lower() in {"fewer", "lower", "less"}
         return (slot != winner) if lower else (slot == winner)
     return False
+
+NUMBER = r"(?P<value>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)"
+RATE_NAME = r"(?P<rate>like rate|comment rate|combined interaction rate)"
+RATE = re.compile(SUBJECT + r"(?: has (?:a |an )?" + RATE_NAME + " of |'s " + RATE_NAME.replace("?P<rate>", "?P<possessive_rate>") + " is )" + NUMBER + r"\s*(?:%| percent)", re.I)
+RATE_DIFFERENCE = re.compile(
+    SUBJECT + r"'s " + RATE_NAME + r" is " + NUMBER + r" percentage points? "
+    r"(?P<direction>higher|lower) than content (?P<other>[12])(?:'s)?", re.I,
+)
+RATE_KEYS = {"like rate": "like_rate", "comment rate": "comment_rate", "combined interaction rate": "combined_interaction_rate"}
+
+
+def _rounded_value(text, value):
+    if value is None:
+        return False
+    try:
+        reported = Decimal(text.replace(",", ""))
+        actual = Decimal(str(value))
+        if reported == actual:
+            return True
+        digits = -reported.as_tuple().exponent
+        return reported.is_finite() and actual.is_finite() and 0 < digits <= 2 and reported == round(actual, digits)
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def supported_bound_metric(text, context, sources):
+    """Require only the bound metadata references and the policy's original units."""
+    if len(text) > 900 or not sources or any(source.source_type != "metadata" for source in sources):
+        return False
+    summary = context["summary"]
+    text = normalized(text)
+    slots = {source.slot for source in sources}
+    match = RATE.fullmatch(text)
+    if match:
+        slot = SLOTS[match["slot"]]
+        name = RATE_KEYS[match["rate"] or match["possessive_rate"]]
+        values = next((i["values"] for i in summary.get("intelligence", {}).get("contents", []) if i["slot"] == slot), {})
+        return slots == {slot} and _owned_metadata(context, sources, slot) and _rounded_value(match["value"], values.get(name))
+    match = RATE_DIFFERENCE.fullmatch(text)
+    if match:
+        slot, peer = SLOTS[match["slot"]], SLOTS[match["other"]]
+        key = RATE_KEYS[match["rate"]]
+        decision = summary.get("intelligence", {}).get("decisions", {}).get(key, {})
+        winner = slot if match["direction"] == "higher" else peer
+        return (slot != peer and slots == {slot, peer} and all(_owned_metadata(context, sources, s) for s in slots)
+                and decision.get("status") == "eligible" and decision.get("outcome") == winner
+                and decision.get("units") == "percent" and decision.get("difference") is not None
+                and _rounded_value(match["value"], abs(decision["difference"])))
+    match = COUNT.fullmatch(text)
+    if match:
+        slot = SLOTS[match["slot"]]
+        return slots == {slot} and supported_metric_claim(text, context, sources, source=sources[0])
+    if slots != set(SLOTS.values()):
+        return False
+    if "engagement rate" in text and summary.get("intelligence"):
+        # The current like-rate policy does not establish general engagement.
+        return False
+    return supported_metric_claim(text, context, sources)

@@ -23,6 +23,9 @@ class StructuredOutputParseResult(BaseModel):
     answer: StructuredAnswer
     used_fallback: bool = False
     warnings: list[str] = Field(default_factory=list)
+    grounding_outcome: str | None = None
+    accepted_components: int = 0
+    rejected_components: int = 0
 
 
 def parse_structured_output(
@@ -69,7 +72,12 @@ def fallback_structured_answer(
 ) -> StructuredOutputParseResult:
     if canonical_context is not None:
         from app.rag.intelligence_context import canonical_answer
-        answer = canonical_answer(canonical_context, question, intent, list(citations or []), request=resolved_request)
+        presented = list(citations or [])
+        answer = canonical_answer(canonical_context, question, intent, presented, request=resolved_request)
+        if canonical_context["status"] == "ready" and resolved_request and resolved_request.analytical:
+            from app.llm.assistant_grounding import mark_analytical_insufficiency
+
+            mark_analytical_insufficiency(answer, canonical_context, resolved_request.analytical, presented)
     else:
         answer = _fallback_answer(answer_type, warning)
     return StructuredOutputParseResult(answer=answer, used_fallback=True, warnings=[warning])
@@ -86,8 +94,14 @@ def validate_structured_answer(
 ) -> StructuredOutputParseResult:
     if canonical_context is not None:
         from app.llm.assistant_grounding import validate_generated_answer
-        answer,warnings=validate_generated_answer(answer,canonical_context,question,intent,list(citations or []),request=resolved_request)
-        return StructuredOutputParseResult(answer=answer,used_fallback=bool(warnings),warnings=warnings)
+        result = validate_generated_answer(
+            answer, canonical_context, question, intent, list(citations or []), request=resolved_request,
+        )
+        return StructuredOutputParseResult(
+            answer=result.answer, used_fallback=result.outcome == "fallback", warnings=result.warnings,
+            grounding_outcome=result.outcome, accepted_components=result.accepted_components,
+            rejected_components=result.rejected_components,
+        )
     if citations is None:
         return StructuredOutputParseResult(answer=answer)
 

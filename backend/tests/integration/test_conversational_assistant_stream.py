@@ -2,6 +2,8 @@
 """Exercise conversational routing with persisted SQL history and the Assistant SSE path."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from itertools import count
 import json
 from tests.native_gemini_double import fake_native_llm
 from types import SimpleNamespace
@@ -17,6 +19,12 @@ from tests.unit.test_request_routing import current
 
 
 def test_resumption_reload_scope_switch_and_generation(monkeypatch, db_session, current):
+    from app.db.repositories import chat_repository
+
+    # Persisted reference resolution deliberately requires strictly ordered turns.
+    # Give the test separate timestamps regardless of Windows clock granularity.
+    ticks = count()
+    monkeypatch.setattr(chat_repository, "utc_now", lambda: datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=next(ticks)))
     projects = ProjectRepository(db_session)
     for project_id in ("p", "foreign"):
         projects.create(

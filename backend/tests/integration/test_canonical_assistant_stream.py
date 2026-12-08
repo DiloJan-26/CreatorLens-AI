@@ -137,7 +137,7 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
             if mode in structural:
                 assert final['telemetry']['native_generation']['structure'] == structural[mode]
             if mode=='wrong_citation':
-                assert final['telemetry']['native_generation']['grounding'] == 'warnings_or_fallback'
+                assert final['telemetry']['native_generation']['grounding'] == 'fallback'
                 assert not structured[0]['answer']['explanation']
                 assert all(item['evidence_id'] != 'unpresented-id' for item in counts['citations'])
             elif mode in structural:

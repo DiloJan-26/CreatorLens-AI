@@ -388,9 +388,11 @@ def test_slot_label_is_not_mistaken_for_a_numeric_measurement(monkeypatch):
     q='Why is this hook clearer?'
     context=pack(monkeypatch,q,a=semantic('content_1'),b=semantic('content_2'))
     payload=answer(context,q).model_dump(mode='json')
-    payload['key_reasons']=['Content 1 introduces the topic in its spoken explanation.']
+    opening = next(item for item in payload['evidence'] if item['source_type'] == 'opening' and item['slot'] == 'content_1')
+    text = 'Content 1 introduces the topic in its spoken explanation.'
+    payload['explanation'] = [{"text": text, "citation_labels": [opening['citation_label']]}]
     result=parse(context,payload,q)
-    assert any('Evidence-limited interpretation: Content 1 introduces' in reason for reason in result.answer.key_reasons)
+    assert [point.text for point in result.answer.explanation] == [text]
 
 
 

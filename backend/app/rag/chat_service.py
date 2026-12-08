@@ -16,6 +16,7 @@ from app.core.config import get_settings
 from app.services.llm_observability_service import annotate_operation, intelligence_policy_metadata
 from app.llm.token_usage import TokenUsage, parse_token_usage
 from app.llm.operation_telemetry import outcome_metadata
+from app.llm.assistant_grounding import delivered_citations
 from app.llm.native_generation import SCHEMA_VERSION, decode_native_answer, prepare_native_assistant, provider_schema_bytes
 from app.llm.tracing import build_trace_metadata, trace_span
 from app.llm.structured_output_service import (
@@ -426,19 +427,25 @@ async def stream_chat_answer(
             citations=citations, canonical_context=rag_context.intelligence,
             question=effective_question, intent=rag_context.intent, resolved_request=resolved_request,
         )
-        if native.answer is not None:
+        if native.answer is not None and rag_context.intelligence is not None:
             parsed = validate_structured_answer(native.answer, **validation_inputs)
-            generation_metadata["grounding"] = "warnings_or_fallback" if parsed.warnings else "passed"
+            generation_metadata.update(
+                grounding=parsed.grounding_outcome,
+                accepted_components=parsed.accepted_components,
+                rejected_components=parsed.rejected_components,
+            )
         else:
             warning = {
                 "blocked": "The provider blocked the response. Current canonical information was retained.",
                 "incomplete": "The provider returned an incomplete response. Current canonical information was retained.",
                 "no_response": "Provider request failed; current canonical facts were returned without a generated explanation.",
+                "accepted": "The authoritative context was unavailable, so generated claims were withheld.",
             }.get(native.status, "The native structured response could not be validated. Current canonical information was retained.")
             parsed = fallback_structured_answer(answer_type, warning, **validation_inputs)
             generation_metadata["grounding"] = "not_run"
-        if rag_context.intelligence and rag_context.intelligence["status"] == "ready":
+        if native.answer is None and rag_context.intelligence and rag_context.intelligence["status"] == "ready":
             parsed.answer = preserve_mixed_excerpt(parsed.answer, resolved_request, citations)
+        citations = delivered_citations(parsed.answer, citations) if rag_context.intelligence is not None else []
         answer_validation = None if provider_failure else parsed
         operation_outcome = "provider_fallback" if provider_failure else "validation_fallback" if parsed.used_fallback else "validation_warning" if parsed.warnings else "validated_answer"
         structured_answer = parsed.answer

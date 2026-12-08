@@ -304,12 +304,16 @@ def build_direct_answer_if_possible(
         from app.llm.structured_output_service import render_structured_answer
         request = rag_context._request_plan
         if request is not None:
-            from app.rag.routing_answers import preserve_mixed_excerpt
+            from app.rag.routing_answers import analytical_source_limitations, preserve_mixed_excerpt
             analytical = request.analytical
             if rag_context.intelligence["status"] != "ready" or analytical is None or rag_context.intelligence.get("scoped_evidence_insufficient") or analytical.action == "rewrite":
                 structured = canonical_answer(rag_context.intelligence, message, rag_context.intent, rag_context.citations, request=request)
                 if analytical is not None and analytical.action == "rewrite" and not rag_context.intelligence.get("scoped_evidence_insufficient") and rag_context.intelligence["status"] == "ready" and structured.recommendations:
                     return None
+                if analytical and rag_context.intelligence["status"] == "ready" and rag_context.intelligence.get("scoped_evidence_insufficient"):
+                    structured.limitations.extend(analytical_source_limitations(
+                        rag_context.intelligence, analytical, set(), rag_context.citations,
+                    ))
                 structured = preserve_mixed_excerpt(structured, request, rag_context.citations)
                 return dict(answer=render_structured_answer(structured), citations=rag_context.citations, structured_answer=structured)
             return None

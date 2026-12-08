@@ -123,7 +123,15 @@ def execute_case(case,fixture):
             payload=baseline.model_dump(mode='json')
             if i.get('probe'):
                 # Candidate wording is separately authored in JSONL; expected validity is not read from production output.
-                payload=ComparisonAnswer(winner='content_2',confidence=.85,objective='reach',key_reasons=[i['claim']],evidence=evidence_items([next(c for c in citations if c.source_type==('metadata' if any(word in i['claim'].lower() for word in ('views','reach')) else 'opening'))])).model_dump(mode='json')
+                claim = i["claim"]
+                refs = ([c for c in citations if c.source_type == "metadata"]
+                        if any(word in claim.lower() for word in ("views", "reach"))
+                        else [next(c for c in citations if c.slot == "content_1" and c.source_type == "opening")])
+                payload = ComparisonAnswer(
+                    winner="content_2", confidence=.85, objective="reach",
+                    explanation=[{"text": claim, "citation_labels": [c.citation_label for c in refs]}],
+                    evidence=evidence_items(refs),
+                ).model_dump(mode="json")
             elif i.get('claim'):payload['evidence'][0]['claim']=i['claim']
             if damage=='winner':payload['winner']='content_1'
             if damage=='objective':payload['objective']='balanced'
@@ -136,7 +144,7 @@ def execute_case(case,fixture):
             parsed=parse_structured_output('not json' if damage=='malformed' else json.dumps(payload),payload['answer_type'],citations=citations,canonical_context=context,question=question,intent=classify_question(question))
             output=parsed.answer;rejected=parsed.used_fallback
             if i.get('probe'):
-                accepted=any(i['claim'] in t for t in getattr(output,'key_reasons',[]) if t.startswith('Evidence-limited interpretation:'))
+                accepted=any(point.text == i['claim'] for point in output.explanation)
                 label=i['label_valid'];key='true_accept' if label and accepted else 'false_reject' if label else 'false_accept' if accepted else 'true_reject'
                 metrics['grounding_classification']={'cell':key,'label_valid':label,'candidate_accepted':accepted,'mode':'mocked_model','reference_basis':case.reference_basis}
                 return dict(candidate_accepted=accepted,rejected=rejected,warnings=parsed.warnings,answer=output.model_dump(mode='json')),metrics
