@@ -17,7 +17,17 @@ def evaluate_stream(mode):
         messages.append(kwargs)
         return ChatMessage(message_id='message-'+str(len(messages)),project_id=PROJECT,session_id='synthetic-session',role=kwargs['role'],content=kwargs['content'],created_at='2026-01-01')
     class MockModel:
-        async def ainvoke(self,*args):calls.append('mocked_provider');raise TimeoutError('Synthetic timeout')
+        model = "gemini-3.5-flash-lite"
+        temperature = 0.2
+        max_output_tokens = 4096
+        timeout = 30
+
+        def __init__(self):
+            self.client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=self.generate)))
+
+        async def generate(self, **kwargs):
+            calls.append("mocked_provider")
+            raise TimeoutError("Synthetic timeout")
     def get_llm(**kwargs):
         if mode!='timeout':raise AssertionError('Avoidable inference in deterministic stream.')
         return MockModel()

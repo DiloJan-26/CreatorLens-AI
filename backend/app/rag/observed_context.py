@@ -44,16 +44,16 @@ def project_current_context(summary, selected, question):
     return objective,summary,citations
 
 
-def observed_answer(context, question, intent, citations):
+def observed_answer(context, question, intent, citations, *, operation=None):
     from app.rag.intelligence_context import evidence_items,recommendation_items
     data=context['summary']['intelligence']; decision=context['summary']['goal_comparison'];objective=context['selected_objective']
     evidence=evidence_items(citations);text=question.lower()
-    recommendations=recommendation_items(context,question,citations)
-    if intent in {'improvement_suggestions','rewrite_request'} or re.search(r'\b(improve|recommend|experiment|test next)\b',text):
+    recommendations=recommendation_items(context,question,citations,operation=operation)
+    if intent in {'improvement_suggestions','rewrite_request'} or operation is None and re.search(r'\b(improve|recommend|experiment|test next)\b',text):
         return RecommendationAnswer(summary='Supported wording experiments from current evidence.' if recommendations else 'The available findings do not support a specific wording change.',
             objective=objective,evidence_status='supported' if recommendations else 'source_observations',recommendations=recommendations,evidence=evidence,limitations=data['limitations'])
     target=re.search(r'content ([12])',text)
-    target_slot='content_'+target[1] if target else None
+    target_slot=(operation.slots[0] if len(operation.slots)==1 else None) if operation else ('content_'+target[1] if target else None)
     if intent in {'hook_analysis','insight_summary'} or objective=='creative_quality':
         from app.services.evidence_window import requested_verbal_window
         window=requested_verbal_window(question)
@@ -73,7 +73,8 @@ def observed_answer(context, question, intent, citations):
                 unknown=next((a for a in analysis.get('assessments',[]) if a['rule_id']=='opening_topic'),None)
                 if unknown:coverage_notes.append(f"Content {item['slot'][-1]}: "+unknown['observation'])
         return ComparisonAnswer(winner='insufficient_evidence', confidence=0, objective=objective, decision_status='insufficient_evidence',
-            evidence_status='source_observations', canonical_decision=decision, key_reasons=(coverage_notes+observations)[:8] or [decision['explanation']],
+            evidence_status='source_observations', canonical_decision=decision if operation is None else None,
+            key_reasons=(coverage_notes+observations)[:8] or (['No scoped opening observation is available.'] if operation else [decision['explanation']]),
             recommendations=recommendations,evidence=evidence,limitations=data['limitations'])
     compare=bool(re.search(r'\b(?:which|winner|wins|leads|higher|lower|difference|overall|balanced|compare|real winner)\b',text)) or intent=='performance_reasoning'
     if compare:

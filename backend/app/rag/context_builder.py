@@ -1,4 +1,7 @@
+from time import perf_counter
 from typing import Any
+
+from app.core.config import get_settings
 
 from app.insights.insight_models import (
     ComparisonInsight,
@@ -9,9 +12,9 @@ from app.insights.insight_service import get_creator_insight_summary
 from app.models.chat import ChatMessage, Citation, RagContext
 from app.models.metrics import MetricSourceRecord, MetricSummaryResponse
 from app.models.rag import RetrieveRequest, RetrievedChunk
-from app.rag.query_router import (
-    classify_question,
-    get_retrieval_plan,
+from app.rag.evidence_validation import (
+    ANALYTICAL_SOURCES, SOURCE_BINDING_FIELDS, VERBAL_SOURCES,
+    description_excerpt, usable_transcript_text, valid_timing,
 )
 from app.rag.retrieval_service import retrieve_project_chunks
 from app.services.metric_source_service import get_metric_summary
@@ -96,63 +99,230 @@ def build_rag_context(
     message: str,
     recent_messages: list[ChatMessage] | None = None,
     objective=None,
+    *,
+    session_id: str | None = None,
 ) -> RagContext:
-    from app.rag.intelligence_context import build_intelligence_context, compact_prompt_context, snapshot_fingerprint
-    from app.rag.query_router import is_canonical_direct_question
+    from app.rag.intelligence_context import build_intelligence_context, snapshot_fingerprint
+    from app.rag.intelligence_context import recommendation_items
+    from app.rag.conversation_resolution import resolve_conversational_request, scoped_history
+    from app.rag.query_router import bind_descriptive_targets, plan_operation
     from app.services.storage_compat_service import get_rag_chunks
     query=message.strip()
     if not query:raise RagContextValidationError("Message must not be empty.")
-    try:intelligence=build_intelligence_context(project_id,query,objective)
+    history = scoped_history(recent_messages or [], project_id, session_id)
+    request = resolve_conversational_request(query, history)
+    try:intelligence=build_intelligence_context(project_id,request.authority_query,objective)
     except ValueError as exc:
         if str(exc)=="Project not found.":raise RagContextProjectNotFoundError(str(exc)) from exc
         raise RagContextValidationError(str(exc)) from exc
-    intent=classify_question(query)
-    plan=get_retrieval_plan(intent,query)
-    citations=[Citation.model_validate(c) for c in intelligence['citations']]
-    retrieved_context=''
-    response=None
-    if intelligence['status']=='ready' and not is_canonical_direct_question(query,intent) and plan['retrieve']:
+    if intelligence["status"] == "ready":
+        observed = intelligence["summary"].get("intelligence")
+        if observed:
+            request = bind_descriptive_targets(request, observed.get("contents", []), intelligence["content_evidence"])
+    analytical = request.analytical
+    intent = request.primary.intent
+    metric_slots = {slot for op in request.operations if op.action in {"metric", "metric_comparison", "availability", "overview", "recommend", "rewrite", "performance"}
+                    for slot in op.slots}
+    verbal_slots = {slot for op in request.operations if op.action in {"source", "performance", "recommend", "rewrite", "overview"}
+                     for slot in op.slots}
+    if len(request.operations) == 1 and request.primary.action == "source":
+        metric_slots.update(request.primary.slots)
+    available_citations = [Citation.model_validate(raw) for raw in intelligence["citations"]]
+    citations = [
+        citation for citation in available_citations
+        if citation.slot in (metric_slots if citation.source_type == "metadata" else verbal_slots)
+    ]
+    if analytical and analytical.source_type:
+        action_slots = {slot for op in request.operations if op.action == "recommend" for slot in op.slots}
+        citations = [
+            c for c in citations if c.source_type in {"metadata", analytical.source_type} or c.slot in action_slots
+        ]
+    preferred_sources = {}
+    if analytical and analytical.description_fallback:
+        for slot in analytical.slots:
+            source = intelligence["content_evidence"].get(slot, {})
+            preferred_sources[slot] = (
+                "transcript" if usable_transcript_text(source.get("quality", {})) else "description"
+            )
+        citations = [c for c in citations if c.source_type == "metadata"
+                     or c.source_type == preferred_sources.get(c.slot)]
+
+    first_spoken = bool(analytical and analytical.first_spoken_line)
+    if first_spoken and intelligence["status"] == "ready":
+        citations = [c for c in citations if c.source_type == "metadata"]
+        for slot in analytical.slots:
+            opening = _first_spoken_citation(project_id, slot, intelligence)
+            if opening is None:
+                intelligence["limitations"].append(f"The first spoken line could not be verified for Content {slot[-1]}.")
+            else:
+                citations.append(opening)
+
+    if analytical and analytical.action == "rewrite" and analytical.reference:
+        # The explicit reference is available as wording only. Retrieval and draft ownership stay on the target.
+        citations.extend(
+            c for c in available_citations if c.slot == analytical.reference and c.source_type == "opening"
+        )
+    response = None
+    retained = []
+    can_rewrite = (
+        analytical is None or analytical.action != "rewrite"
+        or intelligence["status"] != "ready"
+        or bool(recommendation_items(intelligence, analytical.text, citations, operation=analytical))
+    )
+    if intelligence["status"] == "ready" and analytical is not None and can_rewrite and not first_spoken:
+        plan = plan_operation(analytical)
         try:
-            response=retrieve_project_chunks(project_id=project_id,request=RetrieveRequest(query=query,top_k=plan['top_k'],
-                platform=plan['platform'],slot=plan['slot'],source_type=plan['source_type'],retrieval_mode=plan['mode']))
+            retrieval_request = RetrieveRequest(
+                query=analytical.text, top_k=plan["top_k"], platform=plan["platform"], slot=plan["slot"],
+                source_type=plan["source_type"], retrieval_mode=plan["mode"],
+            )
+            retrieval_request._comparative = plan["multi_source"]
+            retrieval_request._source_types_by_slot = preferred_sources
+            response = retrieve_project_chunks(project_id=project_id, request=retrieval_request)
+            intelligence['limitations'].extend(response.evidence_limitations)
             records={r['chunk_id']:r for r in get_rag_chunks(project_id)}
-            retained=[]
             for chunk in response.results:
+                if chunk.slot not in analytical.slots:
+                    continue
                 record=records.get(chunk.chunk_id)
                 problem=validate_retrieved_source(chunk,record,project_id,intelligence)
                 if problem:
                     intelligence['limitations'].append(problem)
                     continue
-                retained.append(chunk)
-                citations.append(Citation(project_id=project_id,content_id=chunk.content_id,slot=chunk.slot,platform=chunk.platform,
+                retained.append(Citation(project_id=project_id,content_id=chunk.content_id,slot=chunk.slot,platform=chunk.platform,
                     source_type=chunk.source_type,citation_label=chunk.citation_label,text=chunk.text,evidence_id=chunk.chunk_id,
                     evidence_revision=chunk.evidence_revision,start_time=chunk.start_time,end_time=chunk.end_time,score=chunk.score))
-            retrieved_context=_retrieved_context_text(retained)
-            if len(retrieved_context)>14000:
-                retrieved_context=retrieved_context[:14000]+"\nSource context truncated; timestamps describe actual segments, not word-level clipping."
         except QdrantConfigurationError:
             intelligence['limitations'].append('Vector retrieval is unavailable; only current canonical evidence is available.')
     if intelligence['status']=='ready':
         latest=get_project_detail_record(project_id)
         if latest is None or snapshot_fingerprint(latest)!=intelligence['snapshot_fingerprint']:
             intelligence.update(status='evidence_changed',summary=None,citations=[],limitations=['Evidence changed during retrieval; retry the question.'])
-            citations=[];retrieved_context=''
-    # Colliding display labels are ambiguous: retain neither source under that label.
-    by_label={}
-    for citation in citations:by_label.setdefault(citation.citation_label,[]).append(citation)
-    citations=[items[0] for items in by_label.values() if len({c.model_dump_json() for c in items})==1]
-    from app.services.evidence_window import requested_verbal_window
-    window=requested_verbal_window(query)
-    if window is not None:
-        citations=[c for c in citations if c.source_type not in {'opening','hook','transcript'} or c.start_time is not None and c.end_time is not None and 0<=c.start_time<c.end_time<=window]
-        intelligence['limitations'].append(f'Only whole timed verbal sources inside 0-{window:g}s are supplied for this question; no word-level clipping is possible. The canonical Creative Quality decision remains the full configured rubric, not a newly scored narrower-window winner.')
-    intelligence['citations']=[c.model_dump(mode='json') for c in citations]
-    return RagContext(project_id=project_id,intent=intent,intelligence=intelligence,
-        structured_context=compact_prompt_context(intelligence,query),retrieved_context=retrieved_context,
-        citations=citations,retrieval_run_id=response.retrieval_run_id if response else None,
+            citations, retained = [], []
+    from app.services.evidence_window import requested_verbal_window, requires_verbal_timing
+    window = requested_verbal_window(analytical.text) if analytical else None
+    if analytical and requires_verbal_timing(analytical.text):
+        def within_window(citation: Citation) -> bool:
+            if citation.source_type not in {"opening", "hook", "transcript"}:
+                return citation.source_type == "metadata"
+            start, end = citation.start_time, citation.end_time
+            return start is not None and end is not None and 0 <= start < end and (window is None or end <= window)
+
+        citations = [c for c in citations if within_window(c)]
+        retained = [c for c in retained if within_window(c)]
+        if window is None:
+            intelligence["limitations"].append("Only sources with verified transcript timestamps can support this request.")
+        else:
+            intelligence["limitations"].append(
+                f"Only whole timed verbal sources inside 0-{window:g}s are supplied for this question; no word-level clipping is possible. "
+                "The canonical Creative Quality decision remains the full configured rubric."
+            )
+    return _finalize_context(
+        project_id, query, history, request, intelligence, citations, retained, response, can_rewrite,
+    )
+
+
+def _first_spoken_citation(project_id, slot, intelligence):
+    import re
+    from app.insights.hook_message import spoken_text
+    from app.rag.evidence_validation import SourceEvidence
+    from app.services.evidence_quality import finite_time
+    from app.services.hash_service import hash_payload
+
+    source = intelligence["content_evidence"].get(slot, {})
+    identity = intelligence["summary"]["goal_comparison"].get(slot, {})
+    quality = source.get("quality", {})
+    revision = quality.get("revision")
+    if not revision or revision != identity.get("transcript_revision"):
+        return None
+    segments = SourceEvidence({"transcript_evidence": quality}).transcript
+    if not segments:
+        return None
+    # A monotonically timed track establishes cue order. An untimed source must
+    # explicitly attest its sequence. Never infer elapsed time from text order.
+    starts = [finite_time(segment.get("start_time")) for segment in segments]
+    has_ordered_times = all(value is not None for value in starts) and starts == sorted(starts)
+    if not has_ordered_times and (quality.get("provenance") or {}).get("transcript_order_verified") is not True:
+        return None
+    for segment in segments:
+        text = segment["text"]
+        spoken = spoken_text(text).strip(" .!?")
+        if not spoken or re.fullmatch(r"(?:music|silence|applause|laughter)(?: (?:throughout|playing))?", spoken):
+            continue
+        start, end = segment.get("start_time"), segment.get("end_time")
+        if len(text) > 1200 or not valid_timing("transcript", start, end, source.get("duration")):
+            return None
+        evidence_id = hash_payload((project_id, identity["content_id"], revision, text, start, end))
+        return Citation(project_id=project_id, content_id=identity["content_id"], slot=slot, platform=identity["platform"],
+            source_type="opening", citation_label=f"Content {slot[-1]} / opening / {evidence_id[:12]}",
+            text=text, evidence_id=evidence_id, evidence_revision=revision, start_time=start, end_time=end)
+    return None
+
+
+def _finalize_context(project_id, question, history, request, intelligence, canonical, retrieved, response, can_rewrite):
+    from app.rag.assistant_prompt import PreparedAssistantPrompt, build_prompt_frame
+    from app.rag.evidence_manifest import EvidenceBudgetError, bind_citations, finalize_manifest
+    from app.rag.intelligence_context import compact_prompt_context
+    from app.services.provider_admission import provider_input_size
+
+    started = perf_counter()
+    sources, identity_removed = bind_citations([*canonical, *retrieved])
+    canonical = [c for c in sources if c.score is None]
+    retrieved = [c for c in sources if c.score is not None]
+    analytical = request.analytical
+    intent = request.primary.intent
+    ready = intelligence["status"] == "ready"
+    opening_available = bool(
+        analytical and (analytical.first_spoken_line or not analytical.source_type
+                        and analytical.intent in {"hook_analysis", "rewrite_request"})
+        and any(c.slot in analytical.slots and c.source_type in {"opening", "hook", "transcript"} for c in canonical)
+    )
+    if ready and analytical:
+        intelligence["scoped_evidence_insufficient"] = not retrieved and not opening_available
+    intelligence["citations"] = [c.model_dump(mode="json") for c in canonical]
+    structured = compact_prompt_context(intelligence, question, request=request)
+    manifest = prepared = None
+    presented = canonical
+    if ready and analytical and can_rewrite and (retrieved or opening_available):
+        frame = build_prompt_frame(question, intent, structured, history, request=request,
+                                   intelligence=intelligence, citations=canonical)
+        limit = get_settings().provider_input_byte_limit
+        manifest = finalize_manifest(
+            project_id=project_id, scope=analytical.slots, snapshot=intelligence["snapshot_fingerprint"],
+            canonical=canonical, retrieved=retrieved, base_bytes=frame.base_bytes, byte_limit=limit,
+            comparative=analytical.comparative, removed_redundant=identity_removed,
+        )
+        presented = list(manifest.entries)
+        balance = manifest.source_balance
+        if any(balance.values()) or opening_available:
+            messages = frame.messages(manifest.catalog)
+            if provider_input_size(messages) > limit:
+                raise EvidenceBudgetError("Required Assistant input exceeds the configured message budget. Shorten the question.")
+            prepared = PreparedAssistantPrompt(frame.prompt, frame.question, messages)
+        else:
+            intelligence["scoped_evidence_insufficient"] = True
+            intelligence["limitations"].append("Ranked passages could not fit the final evidence budget.")
+            structured = compact_prompt_context(intelligence, question, request=request)
+        intelligence["presented_evidence"] = {
+            **manifest.diagnostics,
+            "retrieval_returned": len(response.results) if response else 0,
+            "retrieval_returned_slots": sorted({c.slot for c in response.results if c.slot}) if response else [],
+            "provider_message_bytes": manifest.input_bytes if prepared else None,
+            "finalization_ms": (perf_counter() - started) * 1000,
+        }
+    intelligence["citations"] = [c.model_dump(mode="json") for c in presented]
+    counts = manifest.source_balance if manifest else dict.fromkeys(("content_1", "content_2"), 0)
+    result = RagContext(
+        project_id=project_id, intent=intent, intelligence=intelligence, structured_context=structured,
+        retrieved_context=manifest.retrieved_context if manifest else "", citations=presented,
+        retrieval_run_id=response.retrieval_run_id if response else None,
         retrieval_latency_ms=response.retrieval_latency_ms if response else 0,
-        retrieved_chunk_count=len([c for c in citations if c.score is not None]),
-        source_balance={slot:sum(c.slot==slot and c.score is not None for c in citations) for slot in ('content_1','content_2')})
+        retrieved_chunk_count=sum(counts.values()), source_balance=counts,
+    )
+    result._request_plan = request
+    result._evidence_manifest = manifest
+    result._prepared_prompt = prepared
+    return result
 
 
 def _source_balance(results: list[RetrievedChunk]) -> dict[str, int]:
@@ -167,11 +337,17 @@ def build_grounded_prompt_inputs(
     project_id: str,
     message: str,
     recent_messages: list[ChatMessage] | None = None,
+    *,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
+    from app.rag.conversation_resolution import scoped_history
+
+    history = scoped_history(recent_messages or [], project_id, session_id)
     rag_context = build_rag_context(
         project_id=project_id,
         message=message,
-        recent_messages=recent_messages,
+        recent_messages=history,
+        session_id=session_id,
     )
 
     return {
@@ -179,7 +355,7 @@ def build_grounded_prompt_inputs(
         "structured_context": rag_context.structured_context,
         "retrieved_context": rag_context.retrieved_context,
         "citations": [citation.model_dump() for citation in rag_context.citations],
-        "history_text": _history_text(recent_messages or []),
+        "history_text": _history_text(history),
     }
 
 
@@ -192,6 +368,21 @@ def build_direct_answer_if_possible(
         from app.rag.intelligence_context import canonical_answer
         from app.rag.query_router import is_canonical_direct_question
         from app.llm.structured_output_service import render_structured_answer
+        request = rag_context._request_plan
+        if request is not None:
+            from app.rag.routing_answers import analytical_source_limitations, preserve_mixed_excerpt
+            analytical = request.analytical
+            if rag_context.intelligence["status"] != "ready" or analytical is None or rag_context.intelligence.get("scoped_evidence_insufficient") or analytical.action == "rewrite":
+                structured = canonical_answer(rag_context.intelligence, message, rag_context.intent, rag_context.citations, request=request)
+                if analytical is not None and analytical.action == "rewrite" and not rag_context.intelligence.get("scoped_evidence_insufficient") and rag_context.intelligence["status"] == "ready" and structured.recommendations:
+                    return None
+                if analytical and rag_context.intelligence["status"] == "ready" and rag_context.intelligence.get("scoped_evidence_insufficient"):
+                    structured.limitations.extend(analytical_source_limitations(
+                        rag_context.intelligence, analytical, set(), rag_context.citations,
+                    ))
+                structured = preserve_mixed_excerpt(structured, request, rag_context.citations)
+                return dict(answer=render_structured_answer(structured), citations=rag_context.citations, structured_answer=structured)
+            return None
         no_actions=rag_context.intelligence['status']=='ready' and rag_context.intent in {'improvement_suggestions','rewrite_request'} and not canonical_answer(rag_context.intelligence,message,rag_context.intent,rag_context.citations).recommendations
         if rag_context.intelligence['status']!='ready' or is_canonical_direct_question(message,rag_context.intent) or no_actions:
             structured=canonical_answer(rag_context.intelligence,message,rag_context.intent,rag_context.citations)
@@ -518,22 +709,6 @@ def _platform_metadata_section(platform_label: str, metadata: Any) -> str:
         )
 
     return "\n".join(lines)
-
-
-def _retrieved_context_text(chunks: list[RetrievedChunk]) -> str:
-    blocks = []
-
-    for index, chunk in enumerate(chunks, start=1):
-        blocks.append(
-            "\n".join(
-                [
-                    f"[Source {index}] {chunk.citation_label}",
-                    chunk.text,
-                ]
-            )
-        )
-
-    return "\n\n".join(blocks)
 
 
 def _citation_from_chunk(chunk: RetrievedChunk) -> Citation:
@@ -1519,18 +1694,24 @@ def _compact_text(value: str, max_length: int) -> str:
     return f"{normalized[: max_length - 3].rstrip()}..."
 
 
-def validate_retrieved_source(chunk,record,project_id,intelligence):
-    """Pure source-binding boundary shared by chat assembly and offline regressions."""
-    identity=(intelligence['summary']['goal_comparison'].get(chunk.slot or '') or {})
-    quality=(intelligence['content_evidence'].get(chunk.slot) or {}).get('quality',{})
-    fields=('content_id','slot','platform','source_type','text','evidence_revision','start_time','end_time','citation_label')
-    if (not record or record.get('project_id')!=project_id or not chunk.content_id or chunk.content_id!=identity.get('content_id')
-        or chunk.platform!=identity.get('platform') or not chunk.evidence_revision or chunk.evidence_revision!=identity.get('transcript_revision')
-        or any(record.get(k)!=getattr(chunk,k) for k in fields) or chunk.source_type not in {'hook','transcript','description'}
-        or quality.get('status') not in {'valid','partial'}):
-        return 'A retrieved source was withheld because ownership, current revision, type or stored text/timing could not be verified.'
-    if chunk.start_time is not None or chunk.end_time is not None:
-        duration=intelligence['content_evidence'][chunk.slot]['duration']
-        if chunk.start_time is None or chunk.end_time is None or not 0<=chunk.start_time<chunk.end_time or duration is not None and chunk.end_time>duration:
-            return 'A retrieved source has invalid timestamp coverage.'
+def validate_retrieved_source(chunk, record, project_id, intelligence):
+    """Recheck final citations against canonical identity and the current SQL passage."""
+    identity = intelligence["summary"]["goal_comparison"].get(chunk.slot or "") or {}
+    source = intelligence["content_evidence"].get(chunk.slot) or {}
+    if (
+        not record or record.get("project_id") != project_id
+        or not chunk.content_id or chunk.content_id != identity.get("content_id")
+        or chunk.platform != identity.get("platform")
+        or not chunk.evidence_revision or chunk.evidence_revision != identity.get("transcript_revision")
+        or record.get("chunk_id") != chunk.chunk_id
+        or any(record.get(key) != getattr(chunk, key) for key in SOURCE_BINDING_FIELDS)
+        or chunk.source_type not in ANALYTICAL_SOURCES
+    ):
+        return "A retrieved source was withheld because ownership, revision or stored text could not be verified."
+    if chunk.source_type in VERBAL_SOURCES and not usable_transcript_text(source.get("quality", {})):
+        return "A retrieved verbal source was withheld because current transcript evidence is unavailable."
+    if chunk.source_type == "description" and not description_excerpt(chunk.text, source.get("description")):
+        return "A retrieved description was withheld because its wording could not be attributed."
+    if not valid_timing(chunk.source_type, chunk.start_time, chunk.end_time, source.get("duration")):
+        return "A retrieved source has invalid timestamp coverage."
     return None

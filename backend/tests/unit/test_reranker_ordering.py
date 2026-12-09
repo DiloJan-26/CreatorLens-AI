@@ -49,12 +49,13 @@ def test_hook_mode_prioritizes_hook_when_relevance_is_equal() -> None:
         ],
         mode=RetrievalMode.HOOK_FOCUSED,
         top_k=2,
+        evidence_search=True,
     )
 
     assert ranked[0].candidate.chunk_id == "hook"
 
 
-def test_balanced_compare_selects_both_slots() -> None:
+def test_comparative_selection_does_not_displace_stronger_same_slot_evidence() -> None:
     ranked = rerank_candidates(
         [
             _candidate(
@@ -75,13 +76,13 @@ def test_balanced_compare_selects_both_slots() -> None:
                 "two-a",
                 slot="content_2",
                 source_type="transcript",
-                semantic_score=0.4,
+                semantic_score=0.71,
                 keyword_score=0.3,
             ),
         ],
         mode=RetrievalMode.BALANCED_COMPARE,
         top_k=2,
-        balance_slots=True,
+        comparative=True,
     )
 
-    assert {item.candidate.slot for item in ranked} == {"content_1", "content_2"}
+    assert [item.candidate.chunk_id for item in ranked] == ["one-a", "one-b"]

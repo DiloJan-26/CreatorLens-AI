@@ -1,4 +1,5 @@
 import json
+from tests.native_gemini_double import fake_native_llm
 from types import SimpleNamespace
 
 from app.models.chat import (
@@ -37,11 +38,12 @@ class _StructuredComparisonLlm:
                     ],
                     "recommendations": [],
                 }
-            )
+            ),
+            usage_metadata={},
         )
 
 
-def test_comparison_chat_emits_validated_structure_and_citations(monkeypatch) -> None:
+def test_comparison_chat_withholds_claims_without_authoritative_context(monkeypatch) -> None:
     from app.services import provider_admission
     monkeypatch.setattr(provider_admission,"admit_current",lambda *args,**kwargs:"mocked-stream-admission")
     monkeypatch.setattr(provider_admission,"finish",lambda *args,**kwargs:None)
@@ -114,7 +116,7 @@ def test_comparison_chat_emits_validated_structure_and_citations(monkeypatch) ->
     monkeypatch.setattr(
         chat_service,
         "get_llm",
-        lambda **_kwargs: _StructuredComparisonLlm(),
+        lambda **_kwargs: fake_native_llm(_StructuredComparisonLlm().ainvoke),
     )
     monkeypatch.setattr(
         chat_service,
@@ -154,21 +156,12 @@ def test_comparison_chat_emits_validated_structure_and_citations(monkeypatch) ->
     )
 
     assert structured["answer"]["answer_type"] == "comparison"
-    assert structured["answer"]["winner"] == "content_1"
-    assert structured["answer"]["limitations"] == [
-        "Content 2 confirmed view count is unavailable."
-    ]
-    assert {
-        item["citation_label"] for item in structured["answer"]["evidence"]
-    } == {"Content 1 hook", "Content 2 transcript"}
-    assert structured["fallback_used"] is False
-    assert any(event == "citations" for event, _data in parsed_events)
-    assert len(saved_citations) == 2
-    assert "1000" not in "".join(
-        data["text"]
-        for event, data in parsed_events
-        if event == "token"
-    )
+    assert structured["answer"]["winner"] == "insufficient_evidence"
+    assert not structured["answer"]["evidence"] and not structured["answer"]["key_reasons"]
+    assert structured["fallback_used"] is True
+    assert next(data["citations"] for event, data in parsed_events if event == "citations") == saved_citations == []
+    rendered = "".join(data["text"] for event, data in parsed_events if event == "token")
+    assert "communicates its opening claim" not in rendered and "1000" not in rendered
 
 
 def _parse_sse_event(value: str) -> tuple[str, dict]:

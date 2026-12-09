@@ -113,10 +113,14 @@ def admit_current(project_id,kind,**kwargs):
         return admit(session,require_principal(),project_id,kind,**kwargs)
 
 
+def provider_input_size(messages) -> int:
+    return sum(len(str(getattr(message, "content", message)).encode("utf-8")) for message in messages)
+
+
 def check_input(messages):
     if not active_operation.get():raise HTTPException(403,"Provider invocation requires durable admission.")
-    size=sum(len(str(getattr(message,"content",message)).encode("utf-8")) for message in messages)
-    if size>get_settings().provider_input_byte_limit:raise HTTPException(413,"Provider input exceeds the approved token budget.")
+    size=provider_input_size(messages)
+    if size>get_settings().provider_input_byte_limit:raise HTTPException(413,"Provider input exceeds the configured UTF-8 message budget.")
 
 
 @contextmanager

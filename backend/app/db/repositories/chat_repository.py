@@ -76,7 +76,7 @@ class ChatRepository:
                     ChatMessage.project_id == project_id,
                     ChatMessage.session_id == session_id,
                 )
-                .order_by(desc(ChatMessage.created_at))
+                .order_by(desc(ChatMessage.created_at), desc(ChatMessage.id))
                 .limit(safe_limit)
             ).all()
         )

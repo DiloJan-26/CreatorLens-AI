@@ -86,6 +86,7 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             _verify_configured_grants_and_parallel_admission(scoped,monkeypatch)
             _verify_automatic_completion_race(scoped,monkeypatch)
             _verify_evaluation_publication_race(scoped,monkeypatch)
+            _verify_index_publication_race(scoped, project, monkeypatch)
         finally:scoped.dispose()
     finally:
         # The generated schema is verified before removing only isolated test resources.
@@ -268,3 +269,37 @@ def _verify_evaluation_publication_race(engine,monkeypatch):
         runs=session.scalars(select(EvaluationRun)).all()
         assert len(runs)==1 and runs[0].passed_cases==5 and runs[0].status=='COMPLETED'
         assert len(session.scalars(select(EvaluationResult).where(EvaluationResult.run_id==ids[0])).all())==5
+
+
+def _verify_index_publication_race(engine, project_id, monkeypatch):
+    """Two writers can publish at most one generation from the same SQL snapshot."""
+    from contextlib import contextmanager
+
+    from app.db.repositories import storage_repository
+    from app.models.rag import RagChunk
+
+    @contextmanager
+    def scoped_transaction():
+        with Session(engine) as session, session.begin():
+            yield session
+
+    draft = RagChunk(
+        chunk_id=str(uuid4()), project_id=project_id, platform="youtube",
+        source_type="metadata", chunk_index=0, text="Fixture evidence",
+        content_hash="fixture", citation_label="Metadata",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(storage_repository, "database_session", scoped_transaction)
+        storage_repository.replace_rag_chunks(project_id, [draft])
+        expected = storage_repository.get_rag_chunks(project_id)
+        proposed = [draft.model_copy(update={"qdrant_point_id": str(uuid4())}) for _ in range(2)]
+        barrier = Barrier(2)
+
+        def attempt(candidate):
+            barrier.wait(timeout=10)
+            return storage_repository.publish_rag_index(project_id, [candidate], expected)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(attempt, proposed))
+        assert sum(results) == 1
+        assert storage_repository.get_rag_chunks(project_id) == [proposed[results.index(True)].model_dump()]

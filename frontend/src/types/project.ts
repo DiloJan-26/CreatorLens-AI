@@ -159,7 +159,8 @@ export type RetrievalMatchDetails = {
 export type RetrievalDiagnostics = {
   policy_version: string;
   embedding_model: string;
-  embedding_version: string;
+  embedding_version: string | null;
+  vector_index_status: VectorIndexStatus;
   strategy: string;
   vector_matches: number;
   eligible_candidates: number;
@@ -191,7 +192,10 @@ export type StoredEvidenceChunk = Omit<RetrievedChunk, "score"> & {
   evidence_revision?: string | null;
 };
 
+export type VectorIndexStatus = "ready" | "pending" | "reindex_required" | "unavailable";
+
 export type EvidenceChunkListResponse = {
+  vector_index_status: VectorIndexStatus;
   project_id: string;
   total_chunks: number;
   chunks: StoredEvidenceChunk[];

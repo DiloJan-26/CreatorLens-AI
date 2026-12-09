@@ -65,8 +65,8 @@ def _content(project, raw, segments):
     del item['source']
     return item
 
-def _decision(contents, name):
-    value_key={'reach':'views','like_rate':'like_rate','comment_rate':'comment_rate','audience_efficiency':'audience_efficiency'}[name]
+def _decision(contents, name, *, reported_count=None):
+    value_key=reported_count or {'reach':'views','like_rate':'like_rate','comment_rate':'comment_rate','audience_efficiency':'audience_efficiency'}[name]
     by={i['slot']:i for i in contents}; values={s:by[s]['values'][value_key] if s in by else None for s in SLOTS}
     missing=[]; incompatible=[]; notes=[]; scope='same_platform'
     if len(by)!=2:missing.append('Both distinct content slots are required.')
@@ -77,7 +77,8 @@ def _decision(contents, name):
             incompatible.append('A supported public-video platform is required for each content.')
         if a['platform']!=b['platform']:
             scope='cross_platform_descriptive'
-            notes.append('Cross-platform comparison of reported counts only: view definitions, audiences and distribution differ; the leader is not a platform-normalized effectiveness winner.')
+            unit = "metric" if reported_count else "view"
+            notes.append(f'Cross-platform comparison of reported counts only: {unit} definitions, audiences and distribution differ; the leader is not a platform-normalized effectiveness winner.')
         if name=='like_rate':
             notes.append('Only explicitly reported likes are used; Facebook reactions are never substituted for likes.')
         if a['publication_date']!=b['publication_date']:notes.append('Publication dates differ or are unknown; lifetime counts are not growth velocity.')
@@ -102,11 +103,19 @@ def _decision(contents, name):
         outcome='tie' if abs(diff)<=(LIKE_TOLERANCE if name=='like_rate' else 0) else 'content_1' if diff>0 else 'content_2'
         winner=outcome if outcome in SLOTS else None
     elif status=='descriptive':outcome='descriptive'
-    units='views' if name=='reach' else 'views_per_current_audience' if name=='audience_efficiency' else 'percent'
+    units=reported_count or ('views' if name=='reach' else 'views_per_current_audience' if name=='audience_efficiency' else 'percent')
     explanation=(("Cross-platform reported " if scope=='cross_platform_descriptive' else "")+f"{name.replace('_',' ').title()}: "+(f"Content {winner[-1]} leads the observed signal." if winner else 'The observed values are equal or within the policy tolerance.' if outcome=='tie' else 'Descriptive values only.' if status=='descriptive' else ' '.join(incompatible+missing)))
     return dict(dimension=name,policy_version=POLICY,status=status,outcome=outcome,winner_slot=winner,
         winner_content_id=by[winner]['content_id'] if winner else None,values=values,difference=float(diff) if diff is not None else None,
         comparison_scope=scope,units=units,tie_tolerance=.10 if name=='like_rate' else 0,explanation=explanation,missing_inputs=missing,limitations=notes)
+
+
+def compare_reported_counts(contents, field):
+    """Use the same eligibility as reported reach for an explicitly requested public count."""
+    if field not in {"likes", "comments", "reactions", "shares", "subscribers", "followers"}:
+        raise ValueError("Unsupported reported count comparison.")
+    return _decision(contents, field, reported_count=field)
+
 
 ACTIONS={
  'generic_intro':('opening','Introduce the topic before background','Test the same explanation with the topic in the first sentence, before the greeting.'),

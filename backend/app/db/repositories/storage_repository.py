@@ -1,5 +1,9 @@
 from typing import Any
 
+from sqlalchemy import select
+
+from app.db.models.project import Project
+
 from app.db.repositories.chat_repository import ChatRepository
 from app.db.repositories.content_item_repository import ContentItemRepository
 from app.db.repositories.evidence_chunk_repository import EvidenceChunkRepository
@@ -275,7 +279,23 @@ def get_transcript_segments(
 
 def replace_rag_chunks(project_id: str, chunks: list[RagChunk]) -> None:
     with database_session() as session:
+        session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
         EvidenceChunkRepository(session).replace(project_id, chunks)
+
+
+def publish_rag_index(
+    project_id: str, chunks: list[RagChunk], expected_records: list[dict[str, Any]],
+) -> bool:
+    """Compare and publish all verified links under the project's SQL lock."""
+    with database_session() as session:
+        locked_id = session.scalar(
+            select(Project.id).where(Project.id == project_id).with_for_update()
+        )
+        repository = EvidenceChunkRepository(session)
+        if locked_id is None or repository.list(project_id) != expected_records:
+            return False
+        repository.replace(project_id, chunks)
+        return True
 
 
 def get_rag_chunks(

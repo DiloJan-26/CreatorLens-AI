@@ -78,7 +78,7 @@ def index_project_task(self, job_id: str) -> dict[str, str]:
             job_id,
             project_id,
         )
-        index_result = index_project(project_id, rebuild_chunks=False)
+        index_result = index_project(project_id)
         transition_job(job_id, IngestionJobStatus.INDEXING)
         if index_result.status != "indexed":
             raise EvidenceIndexingError(

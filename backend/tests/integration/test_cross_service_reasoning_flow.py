@@ -12,6 +12,7 @@ from app.schemas.retrieval import RetrievalMode
 def test_fixture_flows_through_insights_chunks_routing_and_reranking(
     monkeypatch,
     comparison_project_fixture: dict[str, object],
+    offline_embedding_budget,
 ) -> None:
     project = comparison_project_fixture["project"]
     transcripts = comparison_project_fixture["transcripts"]
@@ -47,7 +48,7 @@ def test_fixture_flows_through_insights_chunks_routing_and_reranking(
     semantic_results = [
         {
             "payload": chunk.model_dump(),
-            "score": 0.82 if chunk.slot == "content_1" else 0.74,
+            "score": 0.82 if chunk.slot == "content_1" else 0.81,
         }
         for chunk in chunks
     ]
@@ -60,7 +61,7 @@ def test_fixture_flows_through_insights_chunks_routing_and_reranking(
         candidates,
         mode=plan["mode"],
         top_k=4,
-        balance_slots=plan["multi_source"],
+        comparative=plan["multi_source"],
     )
     insight = insight_service.get_creator_insight_summary("fixture-project")
     assert insight.content_1.scoring.policy.version == "creator-insight-2.0.0"

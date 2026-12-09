@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { retrieveProjectChunks } from "@/lib/api";
-import type { ContentItem, ContentPlatform, ContentSlot, RetrievedChunk, RetrieveProjectChunksRequest, RetrieveResponse } from "@/types/project";
+import type { ContentItem, ContentPlatform, ContentSlot, RetrievedChunk, RetrieveProjectChunksRequest, RetrieveResponse, VectorIndexStatus } from "@/types/project";
 import { Icon, Notice } from "./ui";
 import { PlatformIcon } from "./PlatformIcon";
 
@@ -19,8 +19,8 @@ export function evidenceTimestamp(start?: number | null, end?: number | null) {
   return `${format(start)} - ${format(end)}`;
 }
 
-export function RetrievalTestPanel({ projectId, indexReady, contents = [] }: {
-  projectId: string | null; indexReady: boolean; contents?: ContentItem[];
+export function RetrievalTestPanel({ projectId, indexReady, indexStatus, contents = [] }: {
+  projectId: string | null; indexReady: boolean; indexStatus?: VectorIndexStatus | null; contents?: ContentItem[];
 }) {
   const [query, setQuery] = useState("");
   const [platform, setPlatform] = useState<ContentPlatform | "all">("all");
@@ -66,14 +66,14 @@ export function RetrievalTestPanel({ projectId, indexReady, contents = [] }: {
       </div>
       <div className="evidence-query-suggestions">{prompts.map(prompt => <button key={prompt} type="button" onClick={() => {clearSearch(); setQuery(prompt);}}>{prompt}</button>)}</div>
     </form>
-    {!indexReady && <Notice>Search will be available when indexing completes.</Notice>}
+    {indexStatus === "pending" && <Notice>Search will be available when indexing completes.</Notice>}
     {error && <Notice tone="error">{error}</Notice>}
     {searching && <p className="evidence-empty" role="status">Finding matching passages...</p>}
     {result && <>
       <div className="evidence-result-heading" aria-live="polite"><h3>{`Results for "${result.query}"`}</h3><span className="muted">{chunks.length} {chunks.length === 1 ? "passage" : "passages"} retrieved</span><button className="source-link" onClick={clearSearch}>Clear results</button></div>
       <RetrievalSummary response={result}/>
       {result.evidence_limitations?.filter(note => !note.startsWith("Relevance scores rank")).map((note,i) => <Notice key={i}>{note}</Notice>)}
-      {chunks.length ? <ol className="evidence-results">{chunks.slice(0,visible).map((chunk,i) => <EvidencePassage key={`${chunk.citation_label}-${i}`} chunk={chunk}/>)}</ol> : <p className="evidence-empty">No eligible indexed passages matched this search. Try another phrase or source type.</p>}
+      {chunks.length ? <ol className="evidence-results">{chunks.slice(0,visible).map((chunk,i) => <EvidencePassage key={`${chunk.citation_label}-${i}`} chunk={chunk}/>)}</ol> : result.diagnostics?.vector_index_status === "ready" && <p className="evidence-empty">No eligible indexed passages matched this search. Try another phrase or source type.</p>}
       {chunks.length > visible && <button className="button-secondary mt-4" onClick={() => setVisible(n => n + 6)}>Show more passages</button>}
     </>}
   </section>;
@@ -101,7 +101,7 @@ export function RetrievalSummary({response}: {response: RetrieveResponse}) {
   if (!details) return <p className="muted text-sm mb-4">Retrieval details are unavailable for this response.</p>;
   const modes: Record<string,string> = {metric_direct: "Metric evidence", hook_focused: "Opening evidence", transcript_deep: "Transcript search", balanced_compare: "Comparative search", strategy_recommendation: "Multi-source search"};
   return <div className="evidence-retrieval-summary" data-retrieval-run={response.retrieval_run_id ?? undefined}>
-    <dl><div><dt>Embedding</dt><dd>{details.embedding_model} <span>v{details.embedding_version}</span></dd></div><div><dt>Strategy</dt><dd>{modes[response.retrieval_mode ?? ""] ?? "Hybrid search"}</dd></div><div><dt>Vector candidates</dt><dd>{details.eligible_candidates}</dd></div><div><dt>Search time</dt><dd>{response.retrieval_latency_ms != null ? `${response.retrieval_latency_ms} ms` : "Not recorded"}</dd></div></dl>
+    <dl><div><dt>Embedding</dt><dd>{details.embedding_model} {details.embedding_version && <span title={details.embedding_version}>{details.embedding_version.slice(0, 21)}</span>}</dd></div><div><dt>Strategy</dt><dd>{modes[response.retrieval_mode ?? ""] ?? "Hybrid search"}</dd></div><div><dt>Vector candidates</dt><dd>{details.eligible_candidates}</dd></div><div><dt>Search time</dt><dd>{response.retrieval_latency_ms != null ? `${response.retrieval_latency_ms} ms` : "Not recorded"}</dd></div></dl>
     <div className="evidence-retrieval-caption"><span>{details.strategy}</span><span>Content 1: {details.returned_by_slot.content_1 ?? 0} / Content 2: {details.returned_by_slot.content_2 ?? 0}</span></div>
     <p>Relevance ranks passages; it is not confidence or a generated answer.</p>
   </div>;

@@ -4,6 +4,8 @@ import re
 from time import perf_counter
 from typing import Any
 
+from qdrant_client.http.exceptions import ApiException
+
 from app.models.rag import (
     RagChunk,
     RagChunkListResponse,
@@ -11,11 +13,21 @@ from app.models.rag import (
     RetrievedChunk,
     RetrievalDiagnostics,
     RetrievalMatchDetails,
+    VectorIndexStatus,
     RetrieveResponse,
 )
-from app.rag.hybrid_search import HybridCandidate, build_hybrid_candidates, matching_query_terms
-from app.rag.query_router import classify_question, get_retrieval_plan
-from app.rag.reranker import (RankedCandidate, rerank_candidates, SEMANTIC_WEIGHT, KEYWORD_WEIGHT, SOURCE_TYPE_WEIGHT, SLOT_BALANCE_WEIGHT)
+from app.rag.evidence_validation import ANALYTICAL_SOURCES, VERBAL_SOURCES, SourceEvidence, valid_timing
+from app.rag.index_compatibility import (
+    IndexCompatibility, SourceSnapshot, matches_point, published_point_ids, read_source_snapshot,
+)
+from app.rag.hybrid_search import (
+    HybridCandidate, build_hybrid_candidates, eligible_candidates, matching_query_terms,
+)
+from app.rag.query_router import classify_question, get_retrieval_plan, parse_target_reference_slots
+from app.rag.reranker import (
+    COMPARISON_SLOTS, KEYWORD_WEIGHT, RANKING_POLICY_VERSION, SEMANTIC_WEIGHT,
+    SOURCE_TYPE_WEIGHT, RankedCandidate, rerank_candidates,
+)
 from app.core.config import get_settings
 from app.services.hash_service import hash_payload
 from app.schemas.retrieval import (
@@ -23,8 +35,11 @@ from app.schemas.retrieval import (
     RetrievalRunListResponse,
     RetrievalRunRecord,
 )
-from app.services.embedding_service import embed_query
-from app.services.qdrant_service import search_project_chunks
+from app.services.embedding_service import EmbeddingInputError, embed_query
+from app.services.qdrant_service import (
+    QdrantCollectionError, QdrantConfigurationError, index_points_present,
+    is_qdrant_configured, search_project_chunks,
+)
 from app.services.retrieval_run_service import (
     complete_retrieval_run,
     fail_retrieval_run,
@@ -48,10 +63,13 @@ class RetrievalValidationError(Exception):
 def list_project_chunks(project_id: str) -> RagChunkListResponse:
     if get_project_record(project_id) is None:
         raise RetrievalProjectNotFoundError("Project not found.")
-    chunks = [RagChunk(**record) for record in get_rag_chunks(project_id)]
+    records = get_rag_chunks(project_id)
+    chunks = [RagChunk(**record) for record in records]
+    index_status, _, _ = _vector_index(project_id, records, read_source_snapshot(project_id))
     return RagChunkListResponse(
         project_id=project_id,
         total_chunks=len(chunks),
+        vector_index_status=index_status,
         chunks=chunks,
     )
 
@@ -85,8 +103,8 @@ def retrieve_project_chunks(
         raise RetrievalValidationError("Query must not be empty.")
 
     top_k = max(1, min(request.top_k, 12))
-    mode = request.retrieval_mode or _route_mode(query)
     evidence_search = request.purpose == "evidence_search"
+    mode = request.retrieval_mode or (_evidence_search_mode(query) if evidence_search else _route_mode(query))
     if evidence_search and len(query) > 1000:
         raise RetrievalValidationError("Evidence queries must be at most 1,000 characters.")
     filters = {
@@ -120,60 +138,65 @@ def retrieve_project_chunks(
             )
             return response
 
-        # Reuse query routing and ranking; Evidence must retrieve passages even for metrics.
-        # Only this explicit purpose requires vector-backed candidate membership.
-        settings = get_settings() if evidence_search else None
         from app.services.evidence_window import requested_verbal_window
         window_seconds = requested_verbal_window(query)
-        evidence_records = _filtered_evidence_records(
-            project_id=project_id,
-            platform=request.platform,
-            slot=request.slot,
-            source_type=request.source_type,
-            mode=mode,
+        records = get_rag_chunks(project_id)
+        source_snapshot = read_source_snapshot(project_id)
+        index_status, compatibility, point_ids = _vector_index(project_id, records, source_snapshot)
+        initial_snapshot = _evidence_snapshot(records)
+        allowed_ids = set(point_ids)
+        evidence_records, lexical_texts, invalid_sources = _eligible_source_records(
+            records, project_id, source_snapshot, request, window_seconds, allowed_ids,
         )
-        initial_snapshot = _evidence_snapshot(evidence_records) if evidence_search else None
-        if evidence_search:
-            evidence_records = [r for r in evidence_records if r.get("project_id") == project_id]
-        if window_seconds is not None:
-            evidence_records = [r for r in evidence_records if r.get("source_type") not in {"hook", "transcript"}
-                or (isinstance(r.get("start_time"), (int, float)) and isinstance(r.get("end_time"), (int, float))
-                    and 0 <= r["start_time"] < r["end_time"] <= window_seconds)]
-        semantic_results = _semantic_results(
-            project_id=project_id,
-            query=query,
-            mode=mode,
-            top_k=top_k,
-            platform=request.platform,
-            slot=request.slot,
-            source_type=_semantic_source_filter(request.source_type, mode, evidence_records),
-        )
-        raw_match_count = len(semantic_results)
-        rejected_matches = False
-        if evidence_search:
-            semantic_results = _validated_vector_matches(project_id, evidence_records, semantic_results, settings)
-            rejected_matches = len(semantic_results) < raw_match_count
-        candidates = build_hybrid_candidates(query, evidence_records, semantic_results)
-        if evidence_search:
-            vector_ids = {r["payload"]["chunk_id"] for r in semantic_results}
-            candidates = [c for c in candidates if c.chunk_id in vector_ids and c.semantic_score > 0]
+        source_filter = None if request._source_types_by_slot else _semantic_source_filter(request.source_type, mode, evidence_records)
+        if source_filter is not None:
+            evidence_records = [row for row in evidence_records if row["source_type"] == source_filter]
 
+        semantic_results = []
+        searchable = [row["qdrant_point_id"] for row in evidence_records
+                      if row.get("qdrant_point_id") in allowed_ids]
+        if index_status == "ready" and compatibility is not None and searchable:
+            try:
+                semantic_results = _semantic_results(
+                    project_id=project_id, query=query, mode=mode, top_k=top_k,
+                    platform=request.platform, slot=request.slot, source_type=source_filter,
+                    compatibility=compatibility, point_ids=searchable,
+                )
+            except (ApiException, QdrantCollectionError, QdrantConfigurationError):
+                if evidence_search:
+                    raise
+                index_status = "unavailable"
+
+        raw_match_count = len(semantic_results)
+        semantic_results = _validated_vector_matches(evidence_records, semantic_results)
+        invalid_vector_hits = raw_match_count - len(semantic_results)
+        generated = build_hybrid_candidates(query, evidence_records, semantic_results)
+        candidates = eligible_candidates(generated, query, lexical_texts, vector_only=evidence_search)
+        model = get_settings().embedding_model_name
+        comparative = not evidence_search and _comparative_request(query, request, source_snapshot)
         ranked = rerank_candidates(
-            candidates,
-            mode=mode,
-            top_k=top_k,
-            balance_slots=mode
-            in {
-                RetrievalMode.BALANCED_COMPARE,
-                RetrievalMode.STRATEGY_RECOMMENDATION,
-            },
+            candidates, mode=mode, top_k=top_k, evidence_search=evidence_search,
+            comparative=comparative, embedding_model=model,
         )
+        limitations = []
+        if not evidence_search and not ranked:
+            limitations.append("No passage met relevance selection for the requested scope.")
+        if comparative:
+            selected_slots = {row.candidate.slot for row in ranked}
+            available_slots = {row["slot"] for row in evidence_records}
+            for missing_slot in sorted(COMPARISON_SLOTS - selected_slots):
+                label = f"Content {missing_slot[-1]}"
+                if missing_slot in available_slots:
+                    limitations.append(f"Insufficient retrieved support selected for {label}. Source passages exist in this scope.")
+                else:
+                    limitations.append(f"No eligible source passage was available for {label} in this scope.")
         results = [_retrieved_chunk(item) for item in ranked]
+        if evidence_records and (
+            _evidence_snapshot(get_rag_chunks(project_id)) != initial_snapshot
+            or read_source_snapshot(project_id) != source_snapshot
+        ):
+            raise RetrievalValidationError("Source evidence changed during search. Please retry.")
         if evidence_search:
-            current_records = _filtered_evidence_records(project_id=project_id, platform=request.platform,
-                slot=request.slot, source_type=request.source_type, mode=mode)
-            if _evidence_snapshot(current_records) != initial_snapshot:
-                raise RetrievalValidationError("Source evidence changed during search. Please retry.")
             for rank, (result, item) in enumerate(zip(results, ranked, strict=True), 1):
                 result.match_details = RetrievalMatchDetails(rank=rank, vector_match=True,
                     semantic_similarity=item.candidate.semantic_score,
@@ -181,8 +204,7 @@ def retrieve_project_chunks(
                     matching_terms=matching_query_terms(query, item.candidate.text),
                     contributions={"semantic": SEMANTIC_WEIGHT * item.candidate.semantic_score,
                         "keyword": KEYWORD_WEIGHT * item.candidate.keyword_overlap_score,
-                        "source": SOURCE_TYPE_WEIGHT * item.source_type_boost,
-                        "balance": SLOT_BALANCE_WEIGHT * item.slot_balance_bonus})
+                        "source": SOURCE_TYPE_WEIGHT * item.source_type_boost})
 
         duration_ms = _complete_run(
             run_id,
@@ -191,22 +213,24 @@ def retrieve_project_chunks(
             results=results,
         )
         logger.info(
-            "Retrieval completed project_id=%s run_id=%s mode=%s candidates=%d results=%d",
-            project_id,
-            run_id,
-            mode.value,
-            len(candidates),
-            len(results),
+            "Retrieval completed project_id=%s run_id=%s mode=%s stored=%d scope_excluded=%d "
+            "invalid_sources=%d invalid_vector_hits=%d generated=%d signal_excluded=%d eligible=%d selected=%d",
+            project_id, run_id, mode.value, len(records),
+            len(records) - invalid_sources - len(evidence_records),
+            invalid_sources, invalid_vector_hits, len(generated), len(generated) - len(candidates),
+            len(candidates), len(results),
+            extra={"ranking_policy_version": RANKING_POLICY_VERSION},
         )
         return RetrieveResponse(
             purpose=request.purpose,
-            diagnostics=RetrievalDiagnostics(embedding_model=settings.embedding_model_name,
-                embedding_version=settings.embedding_model_version,
+            diagnostics=RetrievalDiagnostics(policy_version=RANKING_POLICY_VERSION, embedding_model=model,
+                embedding_version=compatibility.version if compatibility else None,
+                vector_index_status=index_status,
                 vector_matches=len({r["payload"]["chunk_id"] for r in semantic_results}),
                 eligible_candidates=len(candidates),
                 returned_by_slot={slot: sum(c.slot == slot for c in results) for slot in ("content_1", "content_2")},
                 weights={"semantic": SEMANTIC_WEIGHT, "keyword": KEYWORD_WEIGHT,
-                    "source": SOURCE_TYPE_WEIGHT, "balance": SLOT_BALANCE_WEIGHT}) if evidence_search else None,
+                    "source": SOURCE_TYPE_WEIGHT}) if evidence_search else None,
             project_id=project_id,
             query=query,
             retrieval_mode=mode,
@@ -214,10 +238,11 @@ def retrieve_project_chunks(
             retrieval_latency_ms=duration_ms,
             evidence_limitations=(
                 (["Relevance scores rank source passages; they are not answer confidence or proof of support."] if evidence_search else [])
-                + (["Some vector matches were excluded because source identity, revision or embedding compatibility could not be verified."] if rejected_matches else [])
+                + ([_INDEX_LIMITATIONS[index_status]] if index_status != "ready" else [])
+                + (["Some vector matches were excluded because source identity, revision or embedding compatibility could not be verified."] if invalid_vector_hits else [])
                 +
                 (["Whole segments crossing the requested verbal window are excluded; word-level clipping is unavailable."] if window_seconds is not None else [])
-                + (["Legacy chunks lack current-policy validation; use explicit project refresh before treating their provenance as validated."] if any(r.evidence_revision is None for r in results) else [])
+                + limitations
             ),
             structured_metadata_used=False,
             applied_platform=request.platform,
@@ -242,31 +267,70 @@ def retrieve_project_chunks(
         raise
 
 
+def _comparative_request(query: str, request: RetrieveRequest, snapshot: SourceSnapshot) -> bool:
+    if request.slot is not None:
+        return False
+    if request.platform is not None and len({
+        slot for _, slot, platform in snapshot.revisions if platform == request.platform
+    }) < 2:
+        return False
+    if request._comparative is not None:
+        return request._comparative
+    both = re.search(r"\b(?:both|each)\b", query, re.IGNORECASE)
+    target, reference = parse_target_reference_slots(query)
+    if target and reference is None and not both:
+        return False
+    return bool(both or re.search(
+        r"\b(?:compare|contrast|versus|vs|than|differences?|similarities)\b", query, re.IGNORECASE,
+    ))
+
+
 def _evidence_snapshot(records: list[dict[str, Any]]) -> str:
     return hash_payload(sorted((str(r.get("chunk_id")), hash_payload(r)) for r in records))
 
 
-def _validated_vector_matches(project_id, records, matches, settings):
-    """Bind vector hits to the stored source; never display orphan/stale payload text."""
-    by_id = {r.get("chunk_id"): r for r in records if r.get("chunk_id")}
+_INDEX_LIMITATIONS = {
+    "pending": "Vector indexing is pending.",
+    "reindex_required": "Vector search requires rebuilding this project's evidence index.",
+    "unavailable": "The evidence vector index is unavailable.",
+}
+
+
+def _vector_index(
+    project_id: str, records: list[dict[str, Any]], snapshot: SourceSnapshot,
+) -> tuple[VectorIndexStatus, IndexCompatibility | None, list[str]]:
+    if not records:
+        return "pending", None, []
+    if not any(row.get("qdrant_point_id") for row in records):
+        return "pending", None, []
+    if not all(str(row.get("embedding_model_version", "")).startswith("index-v1:") for row in records):
+        return "reindex_required", None, []
+    if not is_qdrant_configured():
+        return "unavailable", None, []
+    try:
+        compatibility = IndexCompatibility.current()
+        point_ids = published_point_ids(project_id, records, snapshot, compatibility)
+        if not point_ids or not index_points_present(records, compatibility):
+            return "reindex_required", compatibility, []
+    except Exception as exc:
+        logger.warning("Vector index readiness unavailable project_id=%s exception_type=%s",
+                       project_id, type(exc).__name__)
+        return "unavailable", None, []
+    return "ready", compatibility, point_ids
+
+
+def _validated_vector_matches(records, matches):
+    """Bind scores to the exact point and authoritative SQL payload before reranking."""
+    by_id = {row.get("qdrant_point_id"): row for row in records if row.get("qdrant_point_id")}
     valid = []
     for match in matches:
-        payload = match.get("payload")
-        if not isinstance(payload, dict):
-            continue
-        record = by_id.get(payload.get("chunk_id"))
+        point_id = match.get("point_id")
+        row = by_id.get(point_id)
         score = match.get("score")
-        if record is None or isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        if row is None or isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
             continue
-        if payload.get("project_id") != project_id or record.get("project_id") != project_id:
-            continue
-        if any(payload.get(key) != record.get(key) for key in
-            ("content_id", "slot", "platform", "source_type", "evidence_revision", "content_hash", "text", "start_time", "end_time")):
-            continue
-        if any(row.get("embedding_model_name") != settings.embedding_model_name or
-               row.get("embedding_model_version") != settings.embedding_model_version for row in (record, payload)):
-            continue
-        valid.append(match)
+        if matches_point(row, match.get("payload"), point_id):
+            valid.append(match)
     return valid
 
 
@@ -293,6 +357,31 @@ def _route_mode(query: str) -> RetrievalMode:
     return get_retrieval_plan(intent, query)["mode"]
 
 
+def _evidence_search_mode(query: str) -> RetrievalMode:
+    """Preserve the Evidence panel's search presets independently of Assistant routing."""
+    text = " ".join(query.casefold().split()).replace("-", " ")
+    def includes(*terms: str) -> bool:
+        return any(term in text for term in terms)
+
+    if includes("missing", "unavailable", "metadata"):
+        return RetrievalMode.METRIC_DIRECT
+    if includes("score", "insight summary", "strengths", "weaknesses"):
+        return RetrievalMode.STRATEGY_RECOMMENDATION
+    if includes("rewrite", "caption", "opening", "hook", "first seconds", "first 5 seconds", "first five seconds", "first few seconds"):
+        return RetrievalMode.HOOK_FOCUSED
+    if includes("engagement rate", "views", "likes", "comments", "metrics", "follower count") and not includes("why", "explain", "reason"):
+        return RetrievalMode.METRIC_DIRECT
+    if includes("why", "outperform", "performed better", "stronger engagement", "more engagement", "compare", "performance"):
+        return RetrievalMode.BALANCED_COMPARE
+    if includes("improve", "improvement", "suggest", "recommendation", "make better", "based on"):
+        return RetrievalMode.STRATEGY_RECOMMENDATION
+    if includes("facebook", "meta", "cross post", "combined engagement", "engagement rate", "views", "likes",
+                "comments", "metrics", "follower count", "creator", "followers", "subscribers", "who is", "upload date",
+                "duration", "posted"):
+        return RetrievalMode.METRIC_DIRECT
+    return RetrievalMode.TRANSCRIPT_DEEP
+
+
 def _metric_direct_response(
     project_id: str,
     query: str,
@@ -315,26 +404,60 @@ def _metric_direct_response(
     )
 
 
-def _filtered_evidence_records(
-    *,
-    project_id: str,
-    platform: str | None,
-    slot: str | None,
-    source_type: str | None,
-    mode: RetrievalMode,
-) -> list[dict[str, Any]]:
-    records = get_rag_chunks(project_id, platform)
-    if slot is not None:
-        records = [record for record in records if record.get("slot") == slot]
-    if source_type is not None:
-        return [record for record in records if record.get("source_type") == source_type]
-    if mode == RetrievalMode.TRANSCRIPT_DEEP:
-        transcript_records = [
-            record for record in records if record.get("source_type") == "transcript"
-        ]
-        if transcript_records:
-            return transcript_records
-    return records
+def _eligible_source_records(
+    records: list[dict[str, Any]], project_id: str, snapshot: SourceSnapshot,
+    request: RetrieveRequest, window_seconds: float | None, published_ids: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, str], int]:
+    evidence_search = request.purpose == "evidence_search"
+    from app.services.evidence_window import requires_verbal_timing
+
+    timing_required = not evidence_search and requires_verbal_timing(request.query)
+    source_by_content: dict[tuple[str, str, str], SourceEvidence] = {}
+    eligible = []
+    lexical_texts = {}
+    invalid_sources = 0
+    for row in records:
+        kind = row.get("source_type")
+        if (
+            (request.platform is not None and row.get("platform") != request.platform)
+            or (request.slot is not None and row.get("slot") != request.slot)
+            or (request.source_type is not None and kind != request.source_type)
+            or (request._source_types_by_slot and kind != request._source_types_by_slot.get(row.get("slot")))
+            or (not evidence_search and kind not in ANALYTICAL_SOURCES)
+        ):
+            continue
+        if not snapshot.owns(row, project_id) or not row.get("chunk_id") or not row.get("citation_label"):
+            invalid_sources += 1
+            continue
+        if kind == "metadata":
+            # Only the verified current manifest can supply assembled metric
+            # passages. The Assistant already has canonical structured facts.
+            if row.get("qdrant_point_id") in published_ids and valid_timing(
+                kind, row.get("start_time"), row.get("end_time"), None,
+            ):
+                eligible.append(row)
+            else:
+                invalid_sources += 1
+            continue
+        if window_seconds is not None or timing_required:
+            if kind not in VERBAL_SOURCES:
+                if not evidence_search:
+                    continue
+            else:
+                start, end = row.get("start_time"), row.get("end_time")
+                if start is None or end is None or not valid_timing(kind, start, end, window_seconds):
+                    continue
+        key = (row["content_id"], row["slot"], row["platform"])
+        if key not in source_by_content and key in snapshot.contents:
+            source_by_content[key] = SourceEvidence(snapshot.contents[key])
+        source = source_by_content.get(key)
+        text = source.lexical_text(row) if source is not None else None
+        if text is None:
+            invalid_sources += 1
+            continue
+        eligible.append(row)
+        lexical_texts[row["chunk_id"]] = text
+    return eligible, lexical_texts, invalid_sources
 
 
 def _semantic_source_filter(
@@ -360,6 +483,8 @@ def _semantic_results(
     platform: str | None,
     slot: str | None,
     source_type: str | None,
+    compatibility: IndexCompatibility,
+    point_ids: list[str],
 ) -> list[dict[str, Any]]:
     candidate_limit = min(max(top_k * 3, 12), 36)
     searches: list[tuple[str, str | None]] = [(query, slot)]
@@ -375,15 +500,27 @@ def _semantic_results(
         searches.append((f"{query} strengths weaknesses hook caption CTA", slot))
 
     results: list[dict[str, Any]] = []
+    # One authorized retrieval plan uses one embedding space and preprocessing
+    # policy. Content filters change the search, not its input vector.
+    vectors: dict[str, list[float]] = {}
     for search_query, search_slot in searches:
+        if search_query not in vectors:
+            try:
+                vectors[search_query] = embed_query(search_query)
+            except EmbeddingInputError as exc:
+                raise RetrievalValidationError(
+                    f"Search query exceeds the embedding input budget. Shorten the question. {exc}"
+                ) from exc
         results.extend(
             search_project_chunks(
                 project_id=project_id,
-                query_vector=embed_query(search_query),
+                query_vector=vectors[search_query],
                 top_k=candidate_limit,
                 platform=platform,
                 slot=search_slot,
                 source_type=source_type,
+                compatibility=compatibility,
+                point_ids=point_ids,
             )
         )
     return results

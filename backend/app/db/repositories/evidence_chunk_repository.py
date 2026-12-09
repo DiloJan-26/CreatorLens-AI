@@ -15,19 +15,6 @@ class EvidenceChunkRepository:
         self.session = session
 
     def replace(self, project_id: str, chunks: list[RagChunk]) -> None:
-        reusable_point_ids = {
-            (
-                chunk.slot,
-                chunk.platform,
-                chunk.source_type,
-                chunk.chunk_index,
-                chunk.embedding_hash,
-            ): chunk.qdrant_point_id
-            for chunk in self.session.scalars(
-                select(EvidenceChunk).where(EvidenceChunk.project_id == project_id)
-            ).all()
-            if chunk.embedding_hash and chunk.qdrant_point_id
-        }
         self.session.execute(
             delete(EvidenceChunk).where(EvidenceChunk.project_id == project_id)
         )
@@ -54,18 +41,7 @@ class EvidenceChunkRepository:
                     embedding_model_name=chunk.embedding_model_name,
                     embedding_model_version=chunk.embedding_model_version,
                     citation_label=chunk.citation_label,
-                    qdrant_point_id=(
-                        chunk.qdrant_point_id
-                        or reusable_point_ids.get(
-                            (
-                                chunk.slot,
-                                chunk.platform,
-                                chunk.source_type,
-                                chunk.chunk_index,
-                                chunk.embedding_hash,
-                            )
-                        )
-                    ),
+                    qdrant_point_id=chunk.qdrant_point_id,
                     created_at=timestamp,
                 )
                 for chunk in chunks
@@ -92,7 +68,7 @@ class EvidenceChunkRepository:
         if platform is not None:
             statement = statement.where(EvidenceChunk.platform == platform)
         chunks = self.session.scalars(
-            statement.order_by(slot_order, platform_order, EvidenceChunk.chunk_index)
+            statement.order_by(slot_order, platform_order, EvidenceChunk.chunk_index, EvidenceChunk.id)
         ).all()
         return [self.to_record(chunk) for chunk in chunks]
 

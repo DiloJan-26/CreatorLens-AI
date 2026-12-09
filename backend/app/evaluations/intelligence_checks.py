@@ -92,13 +92,16 @@ def execute_case(case,fixture):
         if damage=='type':raw['source_type']=record['source_type']='metadata'
         result=dict(accepted=validate_retrieved_source(RetrievedChunk(**raw),None if damage=='orphan' else record,PROJECT,context) is None)
         if i.get('ranking'):
-            from app.rag.hybrid_search import build_hybrid_candidates
+            from app.rag.hybrid_search import build_hybrid_candidates, eligible_candidates
             from app.rag.reranker import rerank_candidates
             from app.schemas.retrieval import RetrievalMode
             from app.evaluations.intelligence_fixtures import ROOT
             reference=json.loads((ROOT/'fixtures/retrieval_references_v2.json').read_text(encoding='utf-8'))
             collection=[dict(record,chunk_id=d['id'],text=d['text'],chunk_index=n) for n,d in enumerate(reference['documents'])]
-            ranked=rerank_candidates(build_hybrid_candidates(reference['query'],collection,[]),mode=RetrievalMode.HOOK_FOCUSED,top_k=2,balance_slots=False)
+            candidates = build_hybrid_candidates(reference['query'], collection, [])
+            grounded = {row['chunk_id']: row['text'] for row in collection}
+            candidates = eligible_candidates(candidates, reference['query'], grounded, vector_only=False)
+            ranked = rerank_candidates(candidates, mode=RetrievalMode.HOOK_FOCUSED, top_k=2)
             ids=[r.candidate.chunk_id for r in ranked];relevant=set(reference['relevant_ids'])
             hits=len(set(ids)&relevant)
             result.update(ranked_ids=ids,precision_at_k=hits/len(ids) if ids else 0,recall_at_k=hits/len(relevant),identity_correctness=sum(r.candidate.content_id=='eval-content_1' for r in ranked)/len(ranked) if ranked else 0)
@@ -120,7 +123,15 @@ def execute_case(case,fixture):
             payload=baseline.model_dump(mode='json')
             if i.get('probe'):
                 # Candidate wording is separately authored in JSONL; expected validity is not read from production output.
-                payload=ComparisonAnswer(winner='content_2',confidence=.85,objective='reach',key_reasons=[i['claim']],evidence=evidence_items([next(c for c in citations if c.source_type==('metadata' if any(word in i['claim'].lower() for word in ('views','reach')) else 'opening'))])).model_dump(mode='json')
+                claim = i["claim"]
+                refs = ([c for c in citations if c.source_type == "metadata"]
+                        if any(word in claim.lower() for word in ("views", "reach"))
+                        else [next(c for c in citations if c.slot == "content_1" and c.source_type == "opening")])
+                payload = ComparisonAnswer(
+                    winner="content_2", confidence=.85, objective="reach",
+                    explanation=[{"text": claim, "citation_labels": [c.citation_label for c in refs]}],
+                    evidence=evidence_items(refs),
+                ).model_dump(mode="json")
             elif i.get('claim'):payload['evidence'][0]['claim']=i['claim']
             if damage=='winner':payload['winner']='content_1'
             if damage=='objective':payload['objective']='balanced'
@@ -133,7 +144,7 @@ def execute_case(case,fixture):
             parsed=parse_structured_output('not json' if damage=='malformed' else json.dumps(payload),payload['answer_type'],citations=citations,canonical_context=context,question=question,intent=classify_question(question))
             output=parsed.answer;rejected=parsed.used_fallback
             if i.get('probe'):
-                accepted=any(i['claim'] in t for t in getattr(output,'key_reasons',[]) if t.startswith('Evidence-limited interpretation:'))
+                accepted=any(point.text == i['claim'] for point in output.explanation)
                 label=i['label_valid'];key='true_accept' if label and accepted else 'false_reject' if label else 'false_accept' if accepted else 'true_reject'
                 metrics['grounding_classification']={'cell':key,'label_valid':label,'candidate_accepted':accepted,'mode':'mocked_model','reference_basis':case.reference_basis}
                 return dict(candidate_accepted=accepted,rejected=rejected,warnings=parsed.warnings,answer=output.model_dump(mode='json')),metrics

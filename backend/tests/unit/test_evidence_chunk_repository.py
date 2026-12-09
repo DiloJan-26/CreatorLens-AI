@@ -55,4 +55,34 @@ def test_evidence_chunk_repository_replaces_and_updates_chunks(
 
     repository.replace(project_id, [chunk])
 
+    assert repository.list(project_id)[0]["qdrant_point_id"] is None
+
+    verified = chunk.model_copy(update={"qdrant_point_id": point_id})
+    repository.replace(project_id, [verified])
     assert repository.list(project_id)[0]["qdrant_point_id"] == point_id
+
+
+def test_sql_publication_rejects_replaced_drafts(db_session, monkeypatch):
+    from contextlib import contextmanager
+    from app.db.repositories import storage_repository
+
+    @contextmanager
+    def transaction():
+        yield db_session
+
+    monkeypatch.setattr(storage_repository, "database_session", transaction)
+    project_id = _create_project(db_session)
+    draft = RagChunk(chunk_id=str(uuid4()), project_id=project_id, platform="youtube",
+                     source_type="metadata", chunk_index=0, text="Example",
+                     content_hash="fixture", citation_label="Metadata")
+    repository = EvidenceChunkRepository(db_session)
+    repository.replace(project_id, [draft])
+    initial = repository.list(project_id)
+    replacement = draft.model_copy(update={"text": "Replacement"})
+    repository.replace(project_id, [replacement])
+    proposed = draft.model_copy(update={"qdrant_point_id": str(uuid4())})
+    assert not storage_repository.publish_rag_index(project_id, [proposed], initial)
+    current = repository.list(project_id)
+    assert current[0]["qdrant_point_id"] is None
+    assert storage_repository.publish_rag_index(project_id, [proposed], current)
+    assert repository.list(project_id) == [proposed.model_dump()]
