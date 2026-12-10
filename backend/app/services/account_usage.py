@@ -42,14 +42,42 @@ def reserve(session,principal,project_id,idempotency_key):
     return reservation,True
 
 
-def latest_reservation(session,project_id):
-    return session.scalar(select(AnalysisReservation).where(AnalysisReservation.project_id==project_id).order_by(AnalysisReservation.created_at.desc()).limit(1))
+def latest_reservation(session, project_id, *, populate_existing=False):
+    return session.scalar(
+        select(AnalysisReservation).where(AnalysisReservation.project_id == project_id)
+        .order_by(AnalysisReservation.created_at.desc()).limit(1)
+        .execution_options(populate_existing=populate_existing)
+    )
+
+
+def lock_entitlement(session, user_id, *, skip_locked=False):
+    return session.get(
+        UserEntitlement, user_id, with_for_update={"skip_locked": skip_locked},
+        populate_existing=True,
+    )
+
+
+def lock_job_reservation(session, job, user_id, *, reservation_id=None):
+    """Resolve the exact reservation after locking the entitlement and job."""
+    reservations = session.scalars(
+        select(AnalysisReservation).where(
+            AnalysisReservation.job_id == job.id,
+            AnalysisReservation.project_id == job.project_id,
+            AnalysisReservation.user_id == user_id,
+        ).limit(2).with_for_update().execution_options(populate_existing=True)
+    ).all()
+    if len(reservations) != 1:
+        return None
+    reservation = reservations[0]
+    if reservation_id is not None and reservation.id != reservation_id:
+        return None
+    return reservation
 
 
 def settle(session,reservation_id,target,*,completion_mode=None,verified_no_active_work=False):
     reservation=session.get(AnalysisReservation,reservation_id)
     if reservation is None: raise HTTPException(404,"Reservation not found.")
-    entitlement=session.scalar(select(UserEntitlement).where(UserEntitlement.user_id==reservation.user_id).with_for_update())
+    entitlement=lock_entitlement(session, reservation.user_id)
     session.refresh(reservation)
     if reservation.state not in ACTIVE_STATES: return reservation
     if target == "needs_reconciliation":
@@ -73,19 +101,32 @@ def settle(session,reservation_id,target,*,completion_mode=None,verified_no_acti
 
 def complete_owned_analysis(session,principal,project_id,metrics_only):
     project=owned_project(session,project_id,principal)
-    reservation=latest_reservation(session,project_id)
+    if lock_entitlement(session, principal.user_id) is None:
+        raise HTTPException(403, "No entitlement.")
+    reservation=latest_reservation(session, project_id, populate_existing=True)
     if not reservation or reservation.user_id != principal.user_id: raise HTTPException(404,"Reservation not found.")
-    if reservation.state not in {"reserved","processing","completed"}:
-        raise HTTPException(409,"Unresolved or closed analysis cannot be completed.")
     if reservation.job_id:
-        from app.db.models.ingestion_job import IngestionJob
-        job=session.get(IngestionJob,reservation.job_id)
+        from app.db.repositories.job_repository import JobRepository
+        job=JobRepository(session).get_for_update(reservation.job_id)
         if not job or job.project_id!=project_id or job.status not in {"READY","PARTIAL_READY"}:
             raise HTTPException(409,"Wait for the admitted ingestion job to finish before completing this analysis.")
+        reservation=lock_job_reservation(session, job, principal.user_id, reservation_id=reservation.id)
+        if reservation is None:
+            raise HTTPException(409, "Analysis reservation no longer matches the completed job.")
+    else:
+        session.refresh(reservation, with_for_update=True)
+    session.refresh(project)
+    return complete_reserved_analysis(session, project, reservation, metrics_only)
+
+
+def complete_reserved_analysis(session, project, reservation, metrics_only):
+    """Validate evidence and settle the caller's locked, authorized reservation."""
+    if reservation.state not in {"reserved","processing","completed"}:
+        raise HTTPException(409,"Unresolved or closed analysis cannot be completed.")
     # Only terminal ingestion plus validated persisted evidence can complete.
     from app.db.models.content_item import ContentItem
     from app.db.repositories.metadata_repository import MetadataRepository
-    items=session.scalars(select(ContentItem).where(ContentItem.project_id==project_id)).all()
+    items=session.scalars(select(ContentItem).where(ContentItem.project_id==project.id)).all()
     if project.status.lower() not in {"ready","partial_ready"} or len(items)!=2 or {item.slot for item in items}!={"content_1","content_2"} or any(item.extraction_status not in {"ready","partial"} for item in items):
         raise HTTPException(409,"Both content items must have usable evidence after ingestion.")
     from math import isfinite

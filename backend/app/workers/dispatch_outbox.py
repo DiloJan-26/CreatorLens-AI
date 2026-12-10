@@ -18,6 +18,8 @@ def dispatch(only_id=None,limit=None):
     with database_session() as session:
         from app.services.usage_reconciliation import mark_uncertain_operations
         mark_uncertain_operations(session)
+    # Commit reconciliation before acquiring publish locks or contacting Redis.
+    with database_session() as session:
         query=select(DispatchOutbox).where(DispatchOutbox.state.in_(["pending","sent"]),DispatchOutbox.attempts<settings.outbox_max_attempts)
         if only_id:query=query.where(DispatchOutbox.id==only_id)
         rows=session.scalars(query.order_by(DispatchOutbox.created_at).limit(limit).with_for_update(skip_locked=True)).all()

@@ -13,8 +13,11 @@ from app.core.access import current_principal,owned_project
 from app.db.session import database_session
 from app.db.models.account import AppUser,AnalysisReservation,DispatchOutbox
 from app.db.models.ingestion_job import IngestionJob
+from app.db.models.project import Project
 from app.db.models.semantic_snapshot import SemanticSnapshot
-from app.services.account_usage import latest_reservation
+from app.db.repositories.job_repository import JobRepository, report_terminal_job
+from app.schemas.ingestion import TERMINAL_JOB_STATUSES
+from app.services.account_usage import lock_entitlement, lock_job_reservation
 from app.services.provider_admission import admit,finish,operation_scope
 
 
@@ -32,10 +35,16 @@ def owned_task(kind):
             with database_session() as session:
                 resource=session.get(SemanticSnapshot if kind=="semantic" else IngestionJob,identifier)
                 if resource is None:raise Reject("Unknown persisted work.",requeue=False)
-                reservation=latest_reservation(session,resource.project_id)
-                user=session.get(AppUser,reservation.user_id) if reservation else None
-                allowed_states={"reserved","processing","completed"} if kind=="index" else {"reserved","processing"}
-                if not user or user.status!="active" or reservation.state not in allowed_states:
+                project = session.get(Project, resource.project_id)
+                user_id = project.owner_user_id if project else None
+                if not user_id or lock_entitlement(session, user_id) is None:
+                    raise Reject("Work is no longer authorized; reconcile its reservation.", requeue=False)
+                resource = JobRepository(session).get_for_update(identifier)
+                if resource is None or resource.project_id != project.id:
+                    raise Reject("Stale job identity.", requeue=False)
+                reservation = lock_job_reservation(session, resource, user_id)
+                user = session.get(AppUser, user_id, populate_existing=True)
+                if not user or user.status != "active" or reservation is None:
                     raise Reject("Work is no longer authorized; reconcile its reservation.",requeue=False)
                 principal=Principal(user.id,str(uuid4()),0)
                 owned_project(session,resource.project_id,principal)
@@ -48,9 +57,11 @@ def owned_task(kind):
                     if resource.status!="pending":return {"status":"deduplicated"}
                     operation=admit(session,principal,resource.project_id,"semantic",slot=resource.slot,snapshot_id=identifier)
                 else:
-                    if reservation.job_id!=identifier:raise Reject("Stale job identity.",requeue=False)
-                    if str(resource.status).upper() in {"READY","PARTIAL_READY","FAILED"}:return {"status":resource.status}
-                    if reservation.state=="completed":raise Reject("Completed analysis cannot restart indexing.",requeue=False)
+                    if resource.status in TERMINAL_JOB_STATUSES:
+                        report_terminal_job(resource, duplicate=True)
+                        return {"status":resource.status}
+                    if reservation.state not in {"reserved", "processing"}:
+                        raise Reject("Work is no longer authorized; reconcile its reservation.", requeue=False)
                     if kind=="extraction":
                         outbox=session.scalar(select(DispatchOutbox).where(DispatchOutbox.id==identifier).with_for_update())
                         if not outbox or outbox.reservation_id!=reservation.id or outbox.task_name!="creatorlens.ingest_project" or outbox.argument!=identifier:

@@ -87,3 +87,43 @@ def test_repository_saves_retry_and_failure_context(db_session: Session) -> None
     assert failed.error_message == "Provider remained unavailable."
     assert failed.completed_at is not None
 
+
+@pytest.mark.parametrize("terminal", [
+    IngestionJobStatus.READY, IngestionJobStatus.PARTIAL_READY, IngestionJobStatus.FAILED,
+])
+def test_terminal_job_metadata_is_immutable(db_session, terminal):
+    repo = JobRepository(db_session)
+    job = repo.create(_create_project(db_session))
+    repo.set_task_id(job.id, "first-task")
+    for stage in (
+        IngestionJobStatus.EXTRACTING_METADATA, IngestionJobStatus.EXTRACTING_TRANSCRIPT,
+        IngestionJobStatus.CHUNKING, IngestionJobStatus.EMBEDDING, IngestionJobStatus.INDEXING,
+    ):
+        repo.transition(job.id, stage)
+    repo.record_retry(job.id, retry_count=2, error_code="TRANSIENT", error_message="Transient error.")
+    if terminal == IngestionJobStatus.FAILED:
+        repo.fail(job.id, error_code="ORIGINAL_FAILURE", error_message="Original failure.")
+    else:
+        repo.transition(job.id, terminal)
+    original = repo.to_record(job)
+
+    assert repo.transition(job.id, terminal) is job
+    assert repo.fail(job.id, error_code="LATE_FAILURE", error_message="Late failure.") is job
+    assert repo.record_retry(job.id, retry_count=9, error_code="LATE_RETRY", error_message="Late retry.") is job
+    assert repo.set_task_id(job.id, "late-task") is job
+    with pytest.raises(InvalidIngestionJobTransitionError):
+        repo.restart_for_retry(job.id, IngestionJobStatus.EMBEDDING)
+    other_result = IngestionJobStatus.FAILED if terminal != IngestionJobStatus.FAILED else IngestionJobStatus.READY
+    with pytest.raises(InvalidIngestionJobTransitionError):
+        repo.transition(job.id, other_result)
+    db_session.expire_all()
+    assert repo.to_record(repo.get(job.id)) == original
+
+
+def test_retry_cannot_write_a_terminal_result(db_session):
+    repo = JobRepository(db_session)
+    job = repo.create(_create_project(db_session))
+    with pytest.raises(InvalidIngestionJobTransitionError):
+        repo.restart_for_retry(job.id, IngestionJobStatus.READY)
+    assert job.status == "PENDING"
+

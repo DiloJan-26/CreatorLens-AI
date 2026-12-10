@@ -73,7 +73,7 @@ def index_project_task(self, job_id: str) -> dict[str, str]:
 
     try:
         if not start_or_restart_job(job_id, IngestionJobStatus.EMBEDDING):
-            return {"job_id": job_id, "status": current.value}
+            return {"job_id": job_id, "status": job_context(job_id)[1].value}
 
         logger.info(
             "Worker embedding/indexing started job_id=%s project_id=%s",
@@ -108,7 +108,7 @@ def index_project_task(self, job_id: str) -> dict[str, str]:
         )
         return {"job_id": job_id, "status": final_status.value}
     except Exception as exc:
-        retry_or_fail_job(
+        terminal_status = retry_or_fail_job(
             self,
             job_id=job_id,
             project_id=project_id,
@@ -116,5 +116,5 @@ def index_project_task(self, job_id: str) -> dict[str, str]:
             error_code="INDEXING_FAILED",
             fallback_message="Background evidence indexing failed.",
         )
-        raise AssertionError("retry_or_fail_job must raise")
+        return {"job_id": job_id, "status": terminal_status.value}
 

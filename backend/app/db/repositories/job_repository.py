@@ -1,10 +1,13 @@
 from datetime import UTC, datetime
+import logging
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
+from app.core.failures import Failure
+from app.core.logging import report_failure
 from app.db.models.ingestion_job import IngestionJob
 from app.db.repositories._utils import utc_now
 from app.schemas.ingestion import (
@@ -12,6 +15,18 @@ from app.schemas.ingestion import (
     TERMINAL_JOB_STATUSES,
     can_transition_job,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def report_terminal_job(job: IngestionJob, duplicate: bool = False) -> None:
+    code = "DUPLICATE_TERMINAL_OPERATION" if duplicate else "TERMINAL_JOB_CONFLICT"
+    report_failure(
+        logger, "ingestion.terminal_write_ignored",
+        Failure(code, "ingestion", "job_transition", "The job already has a terminal result."),
+        level=logging.INFO if duplicate else logging.WARNING,
+        job_id=job.id, project_id=job.project_id, job_status=job.status,
+    )
 
 
 class IngestionJobNotFoundError(LookupError):
@@ -52,6 +67,11 @@ class JobRepository:
     def get(self, job_id: str) -> IngestionJob | None:
         return self.session.get(IngestionJob, job_id)
 
+    def get_for_update(self, job_id: str) -> IngestionJob | None:
+        return self.session.get(
+            IngestionJob, job_id, with_for_update=True, populate_existing=True,
+        )
+
     def get_for_project(
         self,
         *,
@@ -87,6 +107,9 @@ class JobRepository:
 
     def set_task_id(self, job_id: str, celery_task_id: str) -> IngestionJob:
         job = self._require(job_id)
+        if IngestionJobStatus(job.status) in TERMINAL_JOB_STATUSES:
+            report_terminal_job(job)
+            return job
         job.celery_task_id = celery_task_id
         job.updated_at = utc_now()
         self.session.flush()
@@ -99,6 +122,10 @@ class JobRepository:
     ) -> IngestionJob:
         job = self._require(job_id)
         current = IngestionJobStatus(job.status)
+        if current in TERMINAL_JOB_STATUSES:
+            report_terminal_job(job, duplicate=current == target)
+            if current == target:
+                return job
         if not can_transition_job(current, target):
             raise InvalidIngestionJobTransitionError(
                 f"Cannot transition ingestion job from {current.value} "
@@ -125,9 +152,12 @@ class JobRepository:
     ) -> IngestionJob:
         job = self._require(job_id)
         if IngestionJobStatus(job.status) in TERMINAL_JOB_STATUSES:
+            report_terminal_job(job)
             raise InvalidIngestionJobTransitionError(
                 "A terminal ingestion job cannot be restarted."
             )
+        if target in TERMINAL_JOB_STATUSES:
+            raise InvalidIngestionJobTransitionError("A retry must restart a nonterminal stage.")
         job.status = target.value
         job.updated_at = utc_now()
         job.error_code = None
@@ -144,6 +174,9 @@ class JobRepository:
         error_message: str,
     ) -> IngestionJob:
         job = self._require(job_id)
+        if IngestionJobStatus(job.status) in TERMINAL_JOB_STATUSES:
+            report_terminal_job(job)
+            return job
         job.retry_count = max(job.retry_count, retry_count)
         job.error_code = error_code[:64]
         job.error_message = error_message[:500]
@@ -159,6 +192,9 @@ class JobRepository:
         error_message: str,
     ) -> IngestionJob:
         job = self._require(job_id)
+        if IngestionJobStatus(job.status) in TERMINAL_JOB_STATUSES:
+            report_terminal_job(job, duplicate=job.status == IngestionJobStatus.FAILED)
+            return job
         timestamp = utc_now()
         job.status = IngestionJobStatus.FAILED.value
         job.error_code = error_code[:64]
@@ -187,7 +223,7 @@ class JobRepository:
         }
 
     def _require(self, job_id: str) -> IngestionJob:
-        job = self.get(job_id)
+        job = self.get_for_update(job_id)
         if job is None:
             raise IngestionJobNotFoundError("Ingestion job not found.")
         return job
