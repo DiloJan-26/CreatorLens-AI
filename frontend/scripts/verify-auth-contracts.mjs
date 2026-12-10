@@ -56,6 +56,32 @@ await api.streamChatResponse("owned-project",{session_id:"owned-session",message
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:"Session expired"}),{status:401});await assert.rejects(()=>api.getAccount(),error=>error.status===401);assert(events.includes("creatorlens_session_expired"));
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:{code:"analysis_limit_reached",message:"Free analysis limit reached"}}),{status:403});await assert.rejects(()=>api.getAccount(),error=>error.message==="Free analysis limit reached");assert(events.includes("creatorlens_quota_exhausted"));
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:"Try later"}),{status:429,headers:{"Retry-After":"42"}});await assert.rejects(()=>api.getAccount(),error=>error.status===429&&error.retryAfter==="42");
+const activeEventCount=events.length;
+globalThis.fetch=async()=>new Response(JSON.stringify({
+  detail:"Sign-in verification is temporarily unavailable.",
+  code:"AUTH_VERIFICATION_UNAVAILABLE",reference:"request-1",
+}),{status:503,headers:{"Retry-After":"60"}});
+await assert.rejects(()=>api.getAccount(),error=>error.status===503&&error.retryAfter==="60"&&
+  error.code==="AUTH_VERIFICATION_UNAVAILABLE"&&error.reference==="request-1");
+assert.equal(events.length,activeEventCount);
+globalThis.fetch=async()=>new Response(JSON.stringify({
+  detail:[{loc:["body","message"],msg:"Field is required."}],code:"INVALID_REQUEST",
+}),{status:422});
+await assert.rejects(()=>api.getAccount(),error=>error.message==="Field is required."&&error.code==="INVALID_REQUEST");
+const input={session_id:"owned-session",message:"explain"};
+let terminal,partial="",errors=[],sent=0;
+const handlers={onDone:()=>{terminal=true;},onToken:text=>{partial+=text;},onError:error=>errors.push(error)};
+globalThis.fetch=async()=>{sent++;return new Response(
+  'event: token\ndata: {"text":"partial"}\n\nevent: done\ndata: {"session_id":"owned-session"}\n',
+);};
+await api.streamChatResponse("owned-project",input,handlers);
+assert.equal(terminal,undefined);assert.equal(partial,"partial");assert.equal(sent,1);
+assert.equal(errors.at(-1).code,"STREAM_INTERRUPTED");
+globalThis.fetch=async()=>new Response(
+  'event: error\ndata: {"message":"Try later","code":"RATE_LIMITED","status":429,"retry_after":"42","reference":"request-2"}\n\n',
+);
+await api.streamChatResponse("owned-project",input,handlers);
+assert.equal(errors.at(-1).status,429);assert.equal(errors.at(-1).retryAfter,"42");assert.equal(errors.at(-1).reference,"request-2");
 const {GoogleSignIn}=load(path.join(root,"components/GoogleSignIn.tsx"));const login=renderToStaticMarkup(React.createElement(GoogleSignIn));assert(login.includes("Continue with Google")&&!login.includes('type="password"'));
 const {FreeAnalysisLimitDialog}=load(path.join(root,"components/AccountProvider.tsx"));const dialog=renderToStaticMarkup(React.createElement(FreeAnalysisLimitDialog,{open:true,onClose:()=>{}}));assert(dialog.includes("Free analysis limit reached")&&dialog.includes("Your existing analyses remain available.")&&dialog.includes("Subscription plans are coming soon.")&&!dialog.includes("checkout"));
 const callback=load(path.join(root,"app/auth/callback/route.ts"));let response=await callback.GET({nextUrl:new URL("http://localhost:3000/auth/callback?code=fixture-code&next=https://attacker.invalid")});assert.equal(response.location,"http://localhost:3000/workspace");assert.equal(response.headers["Cache-Control"],"private, no-store");

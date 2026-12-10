@@ -9,6 +9,7 @@ import { PlatformIcon } from "./PlatformIcon";
 
 import { StructuredAnswerCard } from "@/components/StructuredAnswerCard";
 import { getChatHistory, streamChatResponse } from "@/lib/api";
+import { ApiError } from "@/lib/auth-transport";
 import {
   clearChatSessionId,
   getChatDraft,
@@ -206,8 +207,8 @@ export function CreatorChatPanel({
               }),
             );
           },
-          onError: (message) => {
-            setError(message);
+          onError: (error) => {
+            setError(getErrorMessage(error));
           },
         },
       );
@@ -614,6 +615,9 @@ function chatHistoryMessage(message: StoredChatMessage): ChatMessage {
 }
 
 function getErrorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.reference) {
+    return error.message + " (Reference " + error.reference + ")";
+  }
   if (error instanceof Error) {
     return error.message;
   }

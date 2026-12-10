@@ -1,5 +1,9 @@
 """Reload authoritative ownership before work; no JWT/user ID in task payloads."""
 from functools import wraps
+import logging
+
+from app.core.failures import Failure, classify_failure
+from app.core.logging import report_failure
 from uuid import uuid4
 from sqlalchemy import select
 from celery.exceptions import Reject
@@ -12,6 +16,9 @@ from app.db.models.ingestion_job import IngestionJob
 from app.db.models.semantic_snapshot import SemanticSnapshot
 from app.services.account_usage import latest_reservation
 from app.services.provider_admission import admit,finish,operation_scope
+
+
+logger = logging.getLogger(__name__)
 
 
 def owned_task(kind):
@@ -51,7 +58,15 @@ def owned_task(kind):
                         if outbox.state=="claimed":return {"status":"deduplicated"}
                         if outbox.state not in {"pending","sent"}:return {"status":"deduplicated"}
                         from app.services.provider_admission import paid_configuration
-                        paid_configuration(get_settings(),"extraction")
+                        try:
+                            paid_configuration(get_settings(),"extraction")
+                        except Exception as exc:
+                            report_failure(logger, "worker.claim_policy_failed", classify_failure(exc, Failure(
+                                "WORKER_PREFLIGHT_FAILED", "worker", "claim_policy",
+                                "The worker could not verify extraction availability.", dispatch="not_sent")),
+                                exc, level=logging.WARNING, project_id=resource.project_id, job_id=identifier,
+                                reservation_id=reservation.id, outbox_id=outbox.id)
+                            raise
                         outbox.state="claimed"
                         from app.services.account_usage import event
                         event(session,user.id,"ingestion_claimed",identifier)

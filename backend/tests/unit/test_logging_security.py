@@ -91,3 +91,11 @@ def isolated_legacy_transport_fixture(monkeypatch):
     # These tests already fake transports/captions and prohibit external sockets.
     # Production legacy-entry rejection is covered by bounded extraction tests.
     monkeypatch.setattr("app.extraction.policy.block_legacy_provider",lambda:None)
+
+
+
+def test_redacts_quoted_header_values_in_rendered_messages():
+    raw = """headers={"Authorization": "Bearer synthetic-bearer", "X-API-Key": "synthetic-key"}"""
+    redacted = redact_sensitive_text(raw)
+    assert "synthetic-bearer" not in redacted and "synthetic-key" not in redacted
+    assert redacted.count("[redacted]") == 2

@@ -9,6 +9,8 @@ from app.extractors.facebook_extractor import extract_facebook_content
 from app.extractors.instagram_extractor import extract_instagram_video
 from app.extractors.youtube_extractor import extract_youtube_video
 from app.core.config import get_settings
+from app.core.failures import Failure
+from app.core.logging import report_failure
 from app.services.evidence_quality import validate_extraction
 from app.models.project import (
     MetadataAvailabilityItem,
@@ -325,42 +327,34 @@ def _extract_and_store_platform(
             slot,
             platform,
         )
-        try:
-            extraction_result = _extract_url(
-                project_id=project_id,
-                slot=slot,
-                platform=platform,
-                url=url,
-            )
-        except Exception:
-            raise
-            extraction_result = VideoExtractionResult(
-                metadata=_failed_video_metadata(
-                    slot=slot,
-                    platform=platform,
-                    url=url,
-                    message=f"{_platform_display_name(platform)} extraction failed.",
-                ),
-                transcript_segments=[],
-            )
+        extraction_result = _extract_url(
+            project_id=project_id,
+            slot=slot,
+            platform=platform,
+            url=url,
+        )
 
     extraction_result = validate_extraction(extraction_result)
     extraction_result.metadata.transcript_evidence["raw_cache_reused"] = cached_result_used
     extraction_result.metadata.transcript_evidence["validated_cache_reused"] = (
         cached_result_used and extraction_result.metadata.transcript_evidence["status"] == "valid")
+    stage = "source_revision_lookup"
     try:
         previous = get_video_by_project_slot(project_id, slot)
         if previous and (previous.get("transcript_evidence") or {}).get("revision") != extraction_result.metadata.transcript_evidence["revision"]:
             # Invalidate SQL evidence before changing transcripts. Remote orphan
             # vectors cannot be returned as current DB-backed evidence.
+            stage = "source_revision_invalidation"
             replace_rag_chunks(project_id=project_id, chunks=[])
         extraction_result.metadata.slot = slot  # type: ignore[assignment]
+        stage = "metadata_persistence"
         video_record = upsert_video_metadata(
             project_id=project_id,
             metadata=extraction_result.metadata,
             slot=slot,
             normalized_url=normalized_url,
         )
+        stage = "transcript_persistence"
         replace_transcript_segments(
             project_id=project_id,
             platform=platform,
@@ -368,6 +362,7 @@ def _extract_and_store_platform(
             segments=extraction_result.transcript_segments,
             slot=slot,
         )
+        stage = "cache_identity_persistence"
         content_hash, metadata_hash, transcript_hash = _cache_hashes(
             extraction_result
         )
@@ -382,15 +377,15 @@ def _extract_and_store_platform(
                 str(video_record["id"]),
                 extraction_cache_hit=cached_result_used,
             )
-        except Exception:
-            logger.warning(
-                "Could not persist extraction cache observation "
-                "project_id=%s slot=%s",
-                project_id,
-                slot,
-                exc_info=True,
-            )
-    except Exception:
+        except Exception as exc:
+            report_failure(logger, "extraction.cache_observation_failed", Failure(
+                "CACHE_TELEMETRY_FAILED", "extraction", "cache_observation",
+                "Optional extraction cache telemetry could not be recorded."),
+                exc, level=logging.WARNING, project_id=project_id, slot=slot, platform=platform)
+    except Exception as exc:
+        report_failure(logger, "extraction.persistence_failed", Failure(
+            "EXTRACTION_PERSISTENCE_FAILED", "extraction", stage, "The extracted evidence could not be saved."),
+            exc, project_id=project_id, slot=slot, platform=platform)
         return "failed"
 
     return extraction_result.metadata.extraction_status

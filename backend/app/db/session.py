@@ -5,6 +5,10 @@ import logging
 
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.exc import OperationalError, TimeoutError
+
+from app.core.failures import Failure, classify_failure
+from app.core.logging import report_failure
 
 from app.core.config import get_settings
 
@@ -44,14 +48,35 @@ def get_session_factory() -> sessionmaker[Session]:
 
 
 @contextmanager
-def database_session() -> Iterator[Session]:
-    session = get_session_factory()()
+def database_session(*, purpose: str = "transaction") -> Iterator[Session]:
+    try:
+        session = get_session_factory()()
+    except Exception as exc:
+        report_failure(logger, "database.session_failed",
+                       Failure("DATABASE_UNAVAILABLE", "database", purpose, "Database access is unavailable."), exc)
+        raise
+    failed = False
     try:
         yield session
         session.commit()
-    except Exception as exc:
-        session.rollback()
-        logger.error("Database transaction rolled back; exception_type=%s", type(exc).__name__)
+    except BaseException as exc:
+        failed = True
+        if isinstance(exc, Exception):
+            code = "DATABASE_UNAVAILABLE" if isinstance(exc, (OperationalError, TimeoutError)) else "PERSISTENCE_FAILED"
+            failure = classify_failure(exc, Failure(code, "database", purpose, "Database work failed."))
+            report_failure(logger, "database.transaction_aborted", failure, exc,
+                           level=logging.DEBUG if failure.status and failure.status < 500 else logging.ERROR)
+        try:
+            session.rollback()
+        except Exception as cleanup:
+            report_failure(logger, "database.rollback_failed",
+                           Failure("ROLLBACK_FAILED", "database", purpose, "Database rollback failed."), cleanup)
         raise
     finally:
-        session.close()
+        try:
+            session.close()
+        except Exception as cleanup:
+            report_failure(logger, "database.close_failed",
+                           Failure("SESSION_CLOSE_FAILED", "database", purpose, "Database session cleanup failed."), cleanup)
+            if not failed:
+                raise

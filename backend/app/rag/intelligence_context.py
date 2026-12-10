@@ -14,6 +14,10 @@ from app.services.hash_service import hash_payload
 CONTEXT_POLICY='creator-intelligence-context-1.0.0'
 
 
+class IntelligenceProjectNotFoundError(LookupError):
+    pass
+
+
 def snapshot_fingerprint(project):
     return hash_payload({'project_id':project.get('id') or project.get('project_id'), 'contents':project.get('content_items',[])})
 
@@ -24,7 +28,8 @@ def build_intelligence_context(project_id, question, objective=None, *, policy="
     selected=resolve_comparison_objective(question,objective)
     for _attempt in range(2):
         project=deepcopy(get_project_detail_record(project_id))
-        if project is None:raise ValueError('Project not found.')
+        if project is None:
+            raise IntelligenceProjectNotFoundError('Project not found.')
         if str(project.get('id') or project.get('project_id') or project_id)!=project_id:
             raise ValueError('Project identity mismatch.')
         fingerprint=snapshot_fingerprint(project)

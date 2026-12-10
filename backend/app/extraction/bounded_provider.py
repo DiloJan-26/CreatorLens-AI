@@ -2,11 +2,15 @@
 from app.core.config import setting_value
 import json
 import math
+import logging
+from dataclasses import replace
 import re
 from decimal import Decimal, InvalidOperation
 import time
 import httpx
 from app.core.config import get_settings
+from app.core.failures import Failure, classify_failure
+from app.core.logging import report_failure
 from app.extraction import accounting
 from app.extraction.dispatch_limit import enforce_provider_rate
 from app.extraction.policy import configuration, input_url, checked_duration, POLICY_VERSION, SUPPORTED_PLATFORMS, ExtractionSafetyError
@@ -17,6 +21,7 @@ from app.services.supadata_transcript_service import _segments_from_payload
 
 BASE_URL = "https://api.supadata.ai/v1/"
 METADATA_MAPPING_VERSION = "supadata-metadata-3"
+logger = logging.getLogger(__name__)
 
 
 def public_count(value):
@@ -38,10 +43,17 @@ class SafePreSendFailure(ExtractionSafetyError):
 
 def request(project_id, slot, url, platform, operation):
     settings = get_settings()
-    configuration(settings)
-    url = input_url(url, platform, settings)
-    enforce_provider_rate(settings)
-    identifier = accounting.begin_current(project_id, slot, url, platform, operation)
+    try:
+        configuration(settings)
+        url = input_url(url, platform, settings)
+        enforce_provider_rate(settings)
+        identifier = accounting.begin_current(project_id, slot, url, platform, operation)
+    except Exception as exc:
+        failure = classify_failure(exc, Failure("EXTRACTION_ADMISSION_FAILED", "extraction",
+                                               "provider_admission", "Extraction could not start."))
+        exc.failure = replace(failure, operation=operation, slot=slot, provider="supadata",
+                              dispatch="not_sent", response_received=False)
+        raise
     endpoint = "metadata" if operation == "metadata" else "transcript"
     params = {"url": url}
     if operation == "native_transcript":
@@ -52,6 +64,8 @@ def request(project_id, slot, url, platform, operation):
         if preferred:
             params["lang"] = preferred
     started = time.monotonic()
+    provider_status = None
+    stage = "provider_transport"
     try:
         # No SDK retries, redirects, cookies, remote media fetch or environment proxy.
         with httpx.Client(timeout=httpx.Timeout(settings.extraction_timeout_seconds),
@@ -59,8 +73,20 @@ def request(project_id, slot, url, platform, operation):
                           trust_env=False) as client:
             with client.stream("GET", BASE_URL + endpoint, params=params,
                                headers={"x-api-key": settings.supadata_api_key, "Accept-Encoding": "identity"}) as response:
+                provider_status = response.status_code
+                stage = "provider_response"
                 if response.status_code in {400, 401, 402, 403, 404, 429}:
+                    stage = "provider_settlement"
                     accounting.finish_current(identifier, "unavailable", response_status=response.status_code, latency_ms=round((time.monotonic()-started)*1000))
+                    code = ("PROVIDER_ACCESS_DENIED" if provider_status in {401, 403}
+                            else "PROVIDER_QUOTA_REJECTED" if provider_status in {402, 429}
+                            else "PROVIDER_REJECTED")
+                    report_failure(logger, "extraction.provider_rejected", Failure(
+                        code, "extraction", "provider_response", "The evidence provider rejected the request.",
+                        dispatch="sent", response_received=True, outcome="rejected", retryable=False,
+                        provider="supadata", provider_status=provider_status, slot=slot,
+                        operation=operation, provider_operation_id=identifier), level=logging.WARNING,
+                        project_id=project_id)
                     return None
                 if response.status_code not in {200, 206} or response.headers.get("content-encoding", "identity") != "identity":
                     raise ExtractionSafetyError("Unexpected provider response; reconciliation required.")
@@ -80,17 +106,56 @@ def request(project_id, slot, url, platform, operation):
                     try:
                         duration = checked_duration((payload.get("media") or {}).get("duration"), settings)
                     except ExtractionSafetyError:
+                        stage = "provider_settlement"
                         accounting.finish_current(identifier, "unavailable", response_status=response.status_code, latency_ms=round((time.monotonic()-started)*1000))
+                        stage = "provider_response"
                         raise
+                stage = "provider_settlement"
                 if not accounting.finish_current(identifier, "completed", response_status=response.status_code, verified_duration=duration, latency_ms=round((time.monotonic()-started)*1000)):
                     raise ExtractionSafetyError("Late provider response requires reconciliation before evidence reuse.")
                 return payload
-    except httpx.PoolTimeout:
+    except httpx.PoolTimeout as exc:
         accounting.finish_current(identifier, "safe_failure", latency_ms=round((time.monotonic()-started)*1000))
-        raise SafePreSendFailure("Local request pool unavailable before send.") from None
-    except BaseException:
-        accounting.finish_current(identifier, "needs_reconciliation", latency_ms=round((time.monotonic()-started)*1000))
-        raise ExtractionSafetyError("Provider outcome requires reconciliation; no automatic paid retry.") from None
+        error = SafePreSendFailure("Local request pool unavailable before send.")
+        error.failure = Failure("PROVIDER_PRE_SEND_FAILED", "extraction", "provider_transport", str(error),
+                                dispatch="not_sent", response_received=False, retryable=True,
+                                operation=operation, slot=slot, provider="supadata",
+                                provider_operation_id=identifier)
+        raise error from exc
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            code = "PROVIDER_INTERRUPTED"
+        elif stage == "provider_settlement":
+            code = "PROVIDER_SETTLEMENT_FAILED"
+        elif isinstance(exc, httpx.TimeoutException):
+            code = "PROVIDER_TIMEOUT"
+        elif isinstance(exc, httpx.TransportError):
+            code = "PROVIDER_TRANSPORT_FAILED"
+        else:
+            code = "PROVIDER_RESPONSE_INVALID"
+        failure = Failure(
+            code, "extraction", stage, "Provider outcome requires reconciliation; no automatic paid retry.",
+            dispatch="sent" if provider_status is not None else "unknown",
+            response_received=provider_status is not None, outcome="unknown",
+            retryable=False, reconciliation=True, operation=operation, slot=slot, provider="supadata",
+            provider_operation_id=identifier, provider_status=provider_status,
+        )
+        # Record the cause before the reconciliation transaction can fail.
+        report_failure(logger, "extraction.primary_failure", failure, exc,
+                       level=logging.WARNING, project_id=project_id)
+        try:
+            accounting.finish_current(identifier, "needs_reconciliation", latency_ms=round((time.monotonic()-started)*1000))
+        except BaseException as settlement_error:
+            report_failure(logger, "extraction.reconciliation_write_failed", replace(
+                failure, code="PROVIDER_SETTLEMENT_FAILED", stage="reconciliation_write",
+                public_message="The reconciliation write did not complete.",
+            ), settlement_error, project_id=project_id)
+            raise
+        if not isinstance(exc, Exception):
+            raise
+        error = ExtractionSafetyError(failure.public_message)
+        error.failure = failure
+        raise error from exc
 
 
 def extract(project_id, slot, platform, url):

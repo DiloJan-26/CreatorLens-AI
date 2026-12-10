@@ -544,3 +544,221 @@ def test_native_metadata_preserves_returned_counts_dates_and_provenance(owned,mo
     assert provenance["metric_availability"]["comments"]==status
     assert provenance["metadata_mapping_version"]==provider.METADATA_MAPPING_VERSION
     assert len(calls)==2  # metadata plus native captions; no extra enrichment request.
+
+
+
+@pytest.mark.parametrize(("denial", "expected"), [
+    ("budget", "EXTRACTION_BUDGET_EXHAUSTED"),
+    ("capacity", "EXTRACTION_CONCURRENCY_LIMIT"),
+    ("rate", "RATE_LIMITED"),
+    ("redis", "ADMISSION_UNAVAILABLE"),
+])
+def test_metadata_receipt_survives_transcript_admission_failure(
+        db_session, owned, monkeypatch, caplog, denial, expected):
+    from app.core.request_limits import enforce_rate
+    from app.services import project_service
+    from app.workers import ingestion_tasks, job_runtime, owned_execution
+
+    principal, project, reservation, job, config = owned
+    outbox = db_session.get(DispatchOutbox, job.id)
+    outbox.state = "sent"
+    monkeypatch.setattr(policy, "observed_price", lambda *args: None)
+
+    @contextmanager
+    def database():
+        yield db_session
+        db_session.flush()
+
+    monkeypatch.setattr(owned_execution, "database_session", database)
+    monkeypatch.setattr(job_runtime, "database_session", database)
+    monkeypatch.setattr(project_service, "get_project_record", ProjectRepository(db_session).get)
+    monkeypatch.setattr(project_service, "update_project_status", ProjectRepository(db_session).update_status)
+    monkeypatch.setattr(project_service, "_cached_extraction_result", lambda _: None)
+
+    if denial == "capacity":
+        other = Principal(str(uuid4()), str(uuid4()), 1)
+        provision(db_session, other)
+        token = current_principal.set(other)
+        try:
+            competitor = ProjectRepository(db_session).create(
+                project_id=str(uuid4()), content_1_url=URL, content_2_url=OTHER,
+                content_1_platform="youtube", content_2_platform="youtube", status="created")
+        finally:
+            current_principal.reset(token)
+        other_id = competitor["project_id"]
+        other_reservation, _ = reserve(db_session, other, other_id, "existing")
+        db_session.add(ProviderOperation(
+            id=str(uuid4()), reservation_id=other_reservation.id, project_id=other_id,
+            user_id=other.user_id, kind="extraction", slot="content_1", attempt=1,
+            state="running", ceiling_usd=Decimal(".01"), operation_key=str(uuid4()),
+            billing_pool=None, reserved_quantity=1, provider_details={},
+        ))
+        db_session.flush()
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.url.path.endswith("/metadata")
+        if denial == "capacity":
+            config.extraction_max_concurrent_operations = 1
+        if denial == "budget":
+            config.user_budget_usd = ".01"
+        return httpx.Response(200, json=metadata())
+
+    class RateStore:
+        def eval(self, *_args):
+            if not calls:
+                return 1, 60
+            if denial == "redis":
+                raise RuntimeError("synthetic-private-redis-error")
+            return (2 if denial == "rate" else 1), 60
+
+    monkeypatch.setattr(accounting, "enforce_rate",
+                        lambda *args: enforce_rate(*args, connection=RateStore()))
+    fake_transport(monkeypatch, handler)
+    with pytest.raises(job_runtime.WorkerTaskFailedError):
+        ingestion_tasks.ingest_project_task.run(job.id)
+
+    operations = db_session.scalars(select(ProviderOperation).where(
+        ProviderOperation.reservation_id == reservation.id)).all()
+    assert calls == ["/v1/metadata"]
+    assert len(operations) == 1 and operations[0].state == "completed"
+    assert operations[0].provider_details["response_status"] == 200
+    assert operations[0].provider_details["cost_status"] == "pricing_unavailable"
+    assert operations[0].provider_details["estimated_cost_usd"] is None
+    assert db_session.get(DispatchOutbox, "index:" + job.id) is None
+    assert job.status == "FAILED" and job.error_code == expected
+    assert "no automatic paid retry" in job.error_message
+    assert reservation.state == "needs_reconciliation"
+    assert balance(db_session, principal.user_id)["reserved"] == 1
+    event = next(record for record in caplog.records if record.msg == "worker.operation_failed")
+    assert event.failure.code == expected and event.failure.dispatch == "not_sent"
+    assert event.failure.response_received is False
+    assert event.failure.stage in {"rate_admission", "provider_admission"}
+    assert event.failure.operation == "native_transcript" and event.failure.slot == "content_1"
+    assert event.diagnostic_fields["job_id"] == job.id
+    assert "synthetic-private-redis-error" not in job.error_message
+
+
+
+def test_process_interrupt_is_preserved_after_existing_conservative_settlement(db_session, owned, monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        raise KeyboardInterrupt()
+
+    fake_transport(monkeypatch, handler)
+    with pytest.raises(KeyboardInterrupt):
+        provider.request(owned[1], "content_1", URL, "youtube", "metadata")
+    operation = db_session.scalar(select(ProviderOperation))
+    assert calls == ["/v1/metadata"]
+    assert operation.state == "needs_reconciliation"
+    assert owned[2].state == "needs_reconciliation"
+
+
+@pytest.mark.parametrize("settlement_fails", [False, True], ids=["single-failure", "double-failure"])
+def test_transport_failure_diagnostics_survive_reconciliation_write(
+    db_session, owned, monkeypatch, caplog, settlement_fails,
+):
+    from app.core.logging import SafeEventFormatter, diagnostic_scope
+    from app.db.models.account import UsageEvent
+
+    principal, project_id, reservation, job, config = owned
+    reservation.state = "processing"
+    db_session.flush()
+    primary = httpx.ReadTimeout("synthetic-private-transport-content")
+    secondary = RuntimeError("synthetic-private-settlement-content")
+    calls = []
+    settlement_attempts = []
+    original_event = accounting.event
+    original_finish = accounting.finish_current
+
+    @contextmanager
+    def database():
+        with db_session.begin_nested():
+            yield db_session
+
+    def event(session, user_id, kind, reference_id, *args, **kwargs):
+        if settlement_fails and kind == "extraction_needs_reconciliation":
+            # Exercise the actual state writes, then fail their transaction.
+            session.flush()
+            raise secondary
+        return original_event(session, user_id, kind, reference_id, *args, **kwargs)
+
+    def finish(*args, **kwargs):
+        diagnostics_before_write = [record.msg for record in caplog.records]
+        settlement_attempts.append((args, kwargs, diagnostics_before_write))
+        return original_finish(*args, **kwargs)
+
+    def transport(request):
+        calls.append(request.url.path)
+        raise primary
+
+    monkeypatch.setattr(accounting, "database_session", database)
+    monkeypatch.setattr(accounting, "event", event)
+    monkeypatch.setattr(accounting, "finish_current", finish)
+    fake_transport(monkeypatch, transport)
+
+    expected = RuntimeError if settlement_fails else policy.ExtractionSafetyError
+    formatter = SafeEventFormatter("worker", (config.supadata_api_key,))
+    with diagnostic_scope(job_id=job.id, project_id=project_id):
+        with pytest.raises(expected) as result:
+            provider.extract(project_id, "content_1", "youtube", URL)
+        records = [
+            json.loads(formatter.format(record)) for record in caplog.records
+            if record.name == provider.__name__ and getattr(record, "diagnostic_event", None)
+        ]
+
+    operation = db_session.scalar(select(ProviderOperation))
+    assert calls == ["/v1/metadata"]
+    assert len(settlement_attempts) == 1
+    args, kwargs, prior_events = settlement_attempts[0]
+    assert args == (operation.id, "needs_reconciliation")
+    assert set(kwargs) == {"latency_ms"} and kwargs["latency_ms"] >= 0
+    persisted_review = db_session.scalar(select(UsageEvent.id).where(
+        UsageEvent.kind == "extraction_needs_reconciliation",
+        UsageEvent.reference_id == operation.id,
+    ))
+
+    if settlement_fails:
+        assert result.value is secondary and result.value.__context__ is primary
+        assert operation.state == "running" and reservation.state == "processing"
+        assert operation.provider_details["settlement"] == "reserved"
+        assert persisted_review is None
+    else:
+        assert result.value.__cause__ is primary
+        assert operation.state == reservation.state == "needs_reconciliation"
+        assert operation.provider_details["cost_status"] == "unknown_outcome_reserved"
+        assert persisted_review is not None
+
+    assert operation.reserved_quantity == 1 and operation.ceiling_usd == Decimal(".01")
+    assert balance(db_session, principal.user_id)["reserved"] == 1
+    for budget_id in ("global", principal.user_id):
+        assert db_session.get(BudgetAccount, budget_id).reserved_usd == Decimal(".01")
+    with pytest.raises(HTTPException) as replay:
+        provider.extract(project_id, "content_1", "youtube", URL)
+    assert replay.value.status_code == 409
+    assert calls == ["/v1/metadata"] and len(settlement_attempts) == 1
+
+    assert "extraction.primary_failure" in prior_events
+    assert [record["event"] for record in records] == (
+        ["extraction.primary_failure", "extraction.reconciliation_write_failed"]
+        if settlement_fails else ["extraction.primary_failure"]
+    )
+    for record in records:
+        assert record["provider_operation_id"] == operation.id
+        assert record["job_id"] == job.id and record["reservation_id"] == reservation.id
+        assert record["dispatch"] == record["outcome"] == "unknown"
+        assert record["response_received"] is False and record["retryable"] is False
+    assert records[0]["code"] == "PROVIDER_TIMEOUT"
+    assert records[0]["stage"] == "provider_transport"
+    assert records[0]["exceptions"][0]["exception_type"] == "ReadTimeout"
+    if settlement_fails:
+        assert records[1]["code"] == "PROVIDER_SETTLEMENT_FAILED"
+        assert records[1]["stage"] == "reconciliation_write"
+        assert records[1]["exceptions"][0]["exception_type"] == "RuntimeError"
+    rendered = json.dumps(records)
+    for private in (str(primary), str(secondary), config.supadata_api_key, URL):
+        assert private not in rendered

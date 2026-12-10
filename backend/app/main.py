@@ -3,6 +3,10 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from app.core.http_errors import RequestDiagnostics, http_error, validation_error
+from app.core.logging import configure_web_logging
 
 from app.api.semantic import router as semantic_router
 from app.api.chat import router as chat_router
@@ -149,6 +153,7 @@ OPENAPI_TAGS = [
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_web_logging()
     get_settings().require_service_configuration()
     init_db()
     yield
@@ -167,9 +172,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_exception_handler(RequestValidationError, validation_error)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def handle_http_exception(_request, exc):
+    return http_error(exc)
+
+
 # All routers remain gated; outer CORS makes denial responses readable to configured frontends.
 from app.core.authentication_middleware import AuthenticationMiddleware
 app.add_middleware(AuthenticationMiddleware)
+app.add_middleware(RequestDiagnostics)
 
 app.add_middleware(
     CORSMiddleware,

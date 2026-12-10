@@ -1,6 +1,8 @@
 from app.workers.owned_execution import owned_task
 import logging
 
+from app.core.logging import diagnostic_scope
+
 from app.schemas.ingestion import IngestionJobStatus
 from app.services.project_service import extract_project_videos
 from app.workers.celery_app import celery_app
@@ -52,7 +54,9 @@ def ingest_project_task(self, job_id: str) -> dict[str, str]:
             job_id,
             project_id,
         )
-        extract_project_videos(project_id)
+        with diagnostic_scope(job_id=job_id, project_id=project_id,
+                              task_id=getattr(self.request, "id", None)):
+            extract_project_videos(project_id)
         transition_job(job_id, IngestionJobStatus.EXTRACTING_TRANSCRIPT)
         transition_job(job_id, IngestionJobStatus.CHUNKING)
 

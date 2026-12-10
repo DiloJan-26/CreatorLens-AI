@@ -1,6 +1,6 @@
 import logging
-import re
-from typing import Any
+from app.core.failures import Failure, classify_failure
+from app.core.logging import report_failure
 
 from celery import Task
 
@@ -96,46 +96,39 @@ def retry_or_fail_job(
     error_code: str,
     fallback_message: str,
 ) -> None:
-    settings = get_settings()
-    safe_message = safe_worker_error(exc, fallback=fallback_message)
+    stage = "indexing" if error_code == "INDEXING_FAILED" else "ingestion"
+    failure = classify_failure(exc, Failure(error_code, "worker", stage, fallback_message))
+    safe_message = safe_worker_error(exc, fallback=failure.public_message)
+    report_failure(logger, "worker.operation_failed", failure, exc, job_id=job_id, project_id=project_id,
+                   task_id=getattr(getattr(task, "request", None), "id", None),
+                   level=logging.WARNING if failure.status and failure.status < 500 else logging.ERROR)
     from app.services.account_usage import latest_reservation,settle
-    with database_session() as session:
-        reservation=latest_reservation(session,project_id)
-        from app.extraction.policy import ExtractionSafetyError
-        from app.db.models.account import ProviderOperation
-        from sqlalchemy import select
-        uncertain = reservation and session.scalar(select(ProviderOperation.id).where(ProviderOperation.reservation_id==reservation.id,ProviderOperation.state.in_(["admitted","running","needs_reconciliation"])))
-        if reservation and isinstance(exc,ExtractionSafetyError) and not uncertain:
-            JobRepository(session).fail(job_id,error_code="EXTRACTION_UNAVAILABLE",error_message="Bounded extraction did not provide usable evidence; no provider work remains active.")
-            ProjectRepository(session).update_status(project_id,"failed")
-            settle(session,reservation.id,"failed",verified_no_active_work=True)
-        elif reservation: settle(session,reservation.id,"needs_reconciliation")
-        if not reservation or reservation.state!="failed":
-            JobRepository(session).fail(job_id,error_code="NEEDS_RECONCILIATION",error_message="Provider/worker outcome requires review; no automatic paid retry.")
-    message="Bounded extraction unavailable; analysis credit released." if reservation and reservation.state=="failed" else "Provider/worker outcome requires reconciliation."
+    try:
+        with database_session() as session:
+            reservation=latest_reservation(session,project_id)
+            from app.extraction.policy import ExtractionSafetyError
+            from app.db.models.account import ProviderOperation
+            from sqlalchemy import select
+            uncertain = reservation and session.scalar(select(ProviderOperation.id).where(ProviderOperation.reservation_id==reservation.id,ProviderOperation.state.in_(["admitted","running","needs_reconciliation"])))
+            if reservation and isinstance(exc,ExtractionSafetyError) and not uncertain:
+                known_code = failure.code if failure.code != error_code else "EXTRACTION_UNAVAILABLE"
+                known_message = (safe_message if known_code != "EXTRACTION_UNAVAILABLE"
+                                 else "Bounded extraction did not provide usable evidence; no provider work remains active.")
+                JobRepository(session).fail(job_id, error_code=known_code, error_message=known_message)
+                ProjectRepository(session).update_status(project_id,"failed")
+                settle(session,reservation.id,"failed",verified_no_active_work=True)
+            elif reservation: settle(session,reservation.id,"needs_reconciliation")
+            if not reservation or reservation.state!="failed":
+                JobRepository(session).fail(job_id,error_code=failure.code, error_message=f"{safe_message} Analysis requires review; no automatic paid retry.")
+    except Exception as recording_error:
+        report_failure(logger, "worker.failure_recording_failed", Failure(
+            "FAILURE_RECORDING_FAILED", "worker", stage, "Job failure could not be recorded."),
+            recording_error, job_id=job_id, project_id=project_id)
+        raise WorkerTaskFailedError(safe_message) from None
+    message="Bounded extraction unavailable; analysis credit released." if reservation and reservation.state=="failed" else f"{safe_message} Analysis requires review; no automatic paid retry."
     raise WorkerTaskFailedError(message) from None
 
 
 def safe_worker_error(exc: Exception, *, fallback: str) -> str:
-    settings = get_settings()
-    raw_message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
-    message = raw_message or fallback
-    secret_values: tuple[Any, ...] = (
-        settings.redis_url,
-        settings.celery_broker_url_override,
-        settings.celery_result_backend_override,
-        settings.database_url,
-        settings.gemini_api_key,
-        settings.qdrant_api_key,
-        settings.qdrant_url,
-        settings.youtube_api_key,
-        settings.apify_api_token,
-        settings.deepgram_api_key,
-    )
-    for secret in secret_values:
-        if secret and str(secret) in message:
-            message = message.replace(str(secret), "[redacted]")
-    message = re.sub(r"https?://\S+", "[external-url]", message)
-    message = re.sub(r"rediss?://\S+", "[redis-url]", message)
-    return message[:500]
-
+    # Public text comes from the originating classification, never from raw upstream errors.
+    return fallback

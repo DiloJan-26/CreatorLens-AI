@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest
 from importlib.metadata import version
@@ -10,6 +11,7 @@ from fastembed.common.preprocessor_utils import load_tokenizer
 from tokenizers import Tokenizer
 
 from app.core.config import get_settings
+from app.core.failures import Failure
 from app.services.hash_service import hash_payload
 
 
@@ -24,6 +26,18 @@ class EmbeddingInputError(ValueError):
 
 class EmbeddingOutputError(RuntimeError):
     """FastEmbed returned unusable vectors or a mismatched batch."""
+
+    failure = Failure("EMBEDDING_OUTPUT_INVALID", "embedding", "output_validation",
+                      "Embedding inference returned invalid vectors.")
+
+
+@contextmanager
+def _embedding_stage(code, stage, message):
+    try:
+        yield
+    except Exception as exc:
+        exc.failure = Failure(code, "embedding", stage, message)
+        raise
 
 
 @dataclass(frozen=True)
@@ -62,12 +76,16 @@ def _get_runtime() -> _EmbeddingRuntime:
         if _runtime is None or _runtime.name != name:
             # Resolves exactly the FastEmbed snapshot used by inference. Lazy loading
             # lets chunk-only callers tokenize without allocating an ONNX session.
-            model = TextEmbedding(model_name=name, lazy_load=True)
-            backend = model.model
-            tokenizer, _ = load_tokenizer(Path(backend._model_dir))
-            max_tokens = tokenizer.truncation["max_length"]
-            tokenizer.no_truncation()
-            tokenizer.no_padding()
+            with _embedding_stage("EMBEDDING_INITIALIZATION_FAILED", "model_assets",
+                                  "Embedding model assets could not be initialized."):
+                model = TextEmbedding(model_name=name, lazy_load=True)
+                backend = model.model
+            with _embedding_stage("EMBEDDING_INITIALIZATION_FAILED", "tokenizer",
+                                  "The embedding tokenizer could not be initialized."):
+                tokenizer, _ = load_tokenizer(Path(backend._model_dir))
+                max_tokens = tokenizer.truncation["max_length"]
+                tokenizer.no_truncation()
+                tokenizer.no_padding()
             # The counting tokenizer is private to this runtime and never changed
             # after publication. FastEmbed owns its separate inference tokenizer.
             _runtime = _EmbeddingRuntime(
@@ -80,7 +98,9 @@ def _get_runtime() -> _EmbeddingRuntime:
 def _inference_model(runtime: _EmbeddingRuntime) -> TextEmbedding:
     with _runtime_lock:
         if not runtime.inference_ready:
-            runtime.model.model.load_onnx_model()
+            with _embedding_stage("EMBEDDING_INITIALIZATION_FAILED", "onnx",
+                                  "The embedding inference runtime could not be initialized."):
+                runtime.model.model.load_onnx_model()
             runtime.inference_ready = True
         return runtime.model
 
@@ -148,7 +168,8 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
 
     runtime = _get_runtime()
     prepared = _prepare_inputs(texts, runtime.budget)
-    embeddings = _inference_model(runtime).embed(prepared, batch_size=EMBEDDING_BATCH_SIZE)
+    model = _inference_model(runtime)
+    embeddings = _inference_vectors(model, prepared)
     vectors: list[list[float]] = []
     for embedding in embeddings:
         if len(vectors) == len(prepared):
@@ -163,6 +184,11 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     if len(vectors) != len(prepared):
         raise EmbeddingOutputError("Embedding output count does not match input count.")
     return vectors
+
+
+def _inference_vectors(model, prepared):
+    with _embedding_stage("EMBEDDING_INFERENCE_FAILED", "inference", "Embedding inference failed."):
+        yield from model.embed(prepared, batch_size=EMBEDDING_BATCH_SIZE)
 
 
 def embed_query(text: str) -> list[float]:

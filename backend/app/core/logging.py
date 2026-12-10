@@ -1,8 +1,16 @@
+import json
 import logging
 import re
+import traceback
 from collections.abc import Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
 
 from app.core.config import Settings, get_settings
+from app.core.failures import Failure
 
 
 _SENSITIVE_QUERY_PARAMETER = re.compile(
@@ -14,11 +22,62 @@ _CREDENTIAL_URL = re.compile(
     r"([^/@\s]+)@"
 )
 _AUTHORIZATION_VALUE = re.compile(
-    r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic)\s+)([^\s,;]+)"
+    r"""(?i)\b(authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)([^\s,;"']+)"""
 )
 _API_KEY_HEADER_VALUE = re.compile(
-    r"(?i)\b(x-goog-api-key\s*[:=]\s*)([^\s,;]+)"
+    r"""(?i)\b((?:x-goog-api-key|x-api-key|apikey)["']?\s*[:=]\s*["']?)([^\s,;"']+)"""
 )
+
+
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+_FIELDS = frozenset({
+    "request_id", "project_id", "job_id", "reservation_id", "task_id", "outbox_id",
+    "provider_operation_id", "retrieval_run_id", "llm_run_id", "chat_session_id",
+    "slot", "platform", "provider", "operation", "attempt", "duration_ms",
+    "provider_status", "response_received", "dispatch", "outcome", "cost_status",
+})
+_context = ContextVar("diagnostic_context", default={})
+
+
+@contextmanager
+def diagnostic_scope(**fields):
+    token = _context.set({**_context.get(), **fields})
+    try:
+        yield
+    finally:
+        _context.reset(token)
+
+
+def bind_diagnostics(**fields):
+    current = _context.get()
+    if current:
+        _context.set({**current, **fields})
+
+
+def diagnostic_reference():
+    return _context.get().get("request_id")
+
+
+def _exception_locations(exc):
+    chain = []
+    seen = set()
+    while exc is not None and id(exc) not in seen and len(chain) < 4:
+        seen.add(id(exc))
+        frames = traceback.extract_tb(exc.__traceback__, limit=-8)
+        chain.append({"exception_type": type(exc).__name__, "stack": [
+            f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames
+        ]})
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return chain
+
+
+def report_failure(logger, event, failure: Failure, exc=None, *, level=logging.ERROR, **fields):
+    # A failing handler or formatter must not mask the application exception.
+    try:
+        logger.log(level, event, extra={"diagnostic_event": event, "failure": failure,
+                   "diagnostic_fields": fields, "diagnostic_exceptions": _exception_locations(exc)})
+    except Exception:
+        pass
 
 
 def redact_sensitive_text(text: str, *, secret_values: Iterable[str] = ()) -> str:
@@ -31,6 +90,7 @@ def redact_sensitive_text(text: str, *, secret_values: Iterable[str] = ()) -> st
     redacted = _SENSITIVE_QUERY_PARAMETER.sub(r"\1[redacted]", redacted)
     redacted = _CREDENTIAL_URL.sub(r"\1[redacted]@", redacted)
     redacted = _AUTHORIZATION_VALUE.sub(r"\1[redacted]", redacted)
+    redacted = _JWT.sub('[redacted-jwt]', redacted)
     return _API_KEY_HEADER_VALUE.sub(r"\1[redacted]", redacted)
 
 
@@ -50,20 +110,74 @@ class SecretRedactionFilter(logging.Filter):
         return True
 
 
-def configure_secret_safe_worker_logging(logger: logging.Logger) -> None:
-    """Apply worker-specific log hardening after Celery creates its handlers."""
-    secret_filter = SecretRedactionFilter(_configured_secret_values(get_settings()))
-    for handler in logger.handlers:
-        if not any(
-            isinstance(existing_filter, SecretRedactionFilter)
-            for existing_filter in handler.filters
-        ):
-            handler.addFilter(secret_filter)
+class SafeEventFormatter(logging.Formatter):
+    """Render allowlisted diagnostics and stack locations through one redaction pass."""
 
-    # HTTPX's INFO message contains the complete request URL. External request
-    # outcomes remain available through application-level errors and retries.
+    def __init__(self, role, secret_values):
+        super().__init__()
+        self.role = role
+        self.secret_values = secret_values
+
+    def format(self, record):
+        event = getattr(record, "diagnostic_event", None)
+        failure = getattr(record, "failure", None)
+        context = {**_context.get(), **getattr(record, "diagnostic_fields", {})}
+        payload = {
+            "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "severity": record.levelname,
+            "role": self.role,
+            "logger": record.name,
+            "event": event or "log_message",
+            **{key: value for key, value in context.items() if key in _FIELDS
+               and isinstance(value, (str, int, bool))},
+        }
+        if isinstance(failure, Failure):
+            payload.update({key: value for key, value in asdict(failure).items()
+                            if value is not None and key != "public_message"})
+            payload["description"] = failure.public_message
+        elif record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+            payload.update(event="http.access", method=record.args[1], http_status=record.args[4])
+        elif not record.exc_info:
+            payload["message"] = record.getMessage()[:1000]
+        exceptions = getattr(record, "diagnostic_exceptions", None)
+        if record.exc_info:
+            exceptions = _exception_locations(record.exc_info[1])
+        if exceptions:
+            payload["exceptions"] = exceptions
+        # Apply regexes to individual strings before JSON escaping, then emit valid JSON.
+        def sanitize(value):
+            if isinstance(value, str):
+                return redact_sensitive_text(value, secret_values=self.secret_values)
+            if isinstance(value, dict):
+                return {key: sanitize(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [sanitize(item) for item in value]
+            return value
+        return json.dumps(sanitize(payload), ensure_ascii=True)
+
+
+def configure_service_logging(role, *loggers):
+    secrets = _configured_secret_values(get_settings())
+    for logger in loggers:
+        for handler in logger.handlers:
+            if not isinstance(handler.formatter, SafeEventFormatter):
+                handler.setFormatter(SafeEventFormatter(role, secrets))
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def configure_secret_safe_worker_logging(logger):
+    configure_service_logging("worker", logger)
+
+
+def configure_web_logging():
+    root = logging.getLogger()
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+    configure_service_logging("web", root, logging.getLogger("uvicorn"),
+                              logging.getLogger("uvicorn.error"), logging.getLogger("uvicorn.access"))
 
 
 def _configured_secret_values(settings: Settings) -> tuple[str, ...]:
@@ -79,5 +193,7 @@ def _configured_secret_values(settings: Settings) -> tuple[str, ...]:
         settings.supadata_api_key,
         settings.apify_api_token,
         settings.deepgram_api_key,
+        settings.langsmith_api_key,
+        settings.engineering_access_key.get_secret_value() if settings.engineering_access_key else None,
     )
     return tuple(value for value in values if value)

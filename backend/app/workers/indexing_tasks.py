@@ -1,6 +1,8 @@
 from app.workers.owned_execution import owned_task
 import logging
 
+from app.core.logging import diagnostic_scope
+
 from app.rag.indexing_service import index_project
 from app.schemas.ingestion import IngestionJobStatus
 from app.services.storage_compat_service import (
@@ -78,7 +80,9 @@ def index_project_task(self, job_id: str) -> dict[str, str]:
             job_id,
             project_id,
         )
-        index_result = index_project(project_id)
+        with diagnostic_scope(job_id=job_id, project_id=project_id,
+                              task_id=getattr(self.request, "id", None)):
+            index_result = index_project(project_id)
         transition_job(job_id, IngestionJobStatus.INDEXING)
         if index_result.status != "indexed":
             raise EvidenceIndexingError(

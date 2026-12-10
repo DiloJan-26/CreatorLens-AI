@@ -264,7 +264,7 @@ type StreamChatHandlers = {
   onTrace?: (trace: ChatTrace) => void;
   onStructuredAnswer?: (payload: StructuredAnswerPayload) => void;
   onDone?: () => void;
-  onError?: (message: string) => void;
+  onError?: (error: ApiError) => void;
 };
 
 type ParsedSseEvent = {
@@ -290,7 +290,7 @@ export async function streamChatResponse(
   );
 
   if (!response.ok) {
-    throw new ApiError(response.status,await getErrorMessage(response),response.headers.get("Retry-After"));
+    throw await parseApiError(response);
   }
 
   if (!response.body) {
@@ -300,29 +300,31 @@ export async function streamChatResponse(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let terminal = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (terminal) continue;
 
-    if (done) {
-      break;
+      const parsed = parseSseBuffer(buffer + decoder.decode(value, { stream: true }));
+      buffer = parsed.remaining;
+      for (const event of parsed.events) {
+        handleStreamEvent(event, handlers);
+        terminal = event.event === "done" || event.event === "error";
+        if (terminal) break;
+      }
     }
-
-    buffer += decoder.decode(value, { stream: true });
-    const parsed = parseSseBuffer(buffer);
-    buffer = parsed.remaining;
-
-    for (const event of parsed.events) {
-      handleStreamEvent(event, handlers);
-    }
+  } catch (error) {
+    if (!terminal) throw error;
+  } finally {
+    reader.releaseLock();
   }
 
-  buffer += decoder.decode();
-
-  if (buffer.trim()) {
-    for (const event of parseSseBuffer(`${buffer}\n\n`).events) {
-      handleStreamEvent(event, handlers);
-    }
+  if (!terminal) {
+    handlers.onError?.(new ApiError(0, "The response ended before completion. Review the partial answer or retry.",
+                                   null, "STREAM_INTERRUPTED"));
   }
 }
 
@@ -337,25 +339,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         (path.startsWith("/api/evaluations/") || path.startsWith("/api/metrics/cost"))) {
       window.dispatchEvent(new Event("creatorlens_engineering_denied"));
     }
-    throw new ApiError(response.status,await getErrorMessage(response),response.headers.get("Retry-After"));
+    throw await parseApiError(response);
   }
 
   return (await response.json()) as T;
 }
 
-async function getErrorMessage(response: Response): Promise<string> {
-  try {
-    const data = (await response.json()) as unknown;
-    const detail = extractDetail(data);
+async function parseApiError(response: Response): Promise<ApiError> {
+  const data: unknown = await response.json().catch(() => null);
+  return new ApiError(
+    response.status,
+    extractDetail(data) ?? `Service returned HTTP ${response.status}`,
+    response.headers.get("Retry-After"),
+    diagnosticValue(objectValue(data, "detail"), "code") ?? diagnosticValue(data, "code"),
+    diagnosticValue(data, "reference"),
+  );
+}
 
-    if (detail) {
-      return detail;
-    }
-  } catch {
-    // Fall through to a generic HTTP message.
-  }
-
-  return `Service returned HTTP ${response.status}`;
+function diagnosticValue(data: unknown, key: string): string | null {
+  const value = objectValue(data, key);
+  return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value) ? value : null;
 }
 
 function extractDetail(data: unknown): string | null {
@@ -366,8 +369,6 @@ function extractDetail(data: unknown): string | null {
   if ("message" in data && typeof data.message === "string") {
     return data.message;
   }
-
-  if ("detail" in data && data.detail && typeof data.detail === "object") return extractDetail(data.detail);
 
   if ("detail" in data && typeof data.detail === "string") {
     return data.detail;
@@ -392,6 +393,7 @@ function extractDetail(data: unknown): string | null {
     return messages.length > 0 ? messages.join(" ") : null;
   }
 
+  if ("detail" in data && data.detail && typeof data.detail === "object") return extractDetail(data.detail);
   return null;
 }
 
@@ -492,21 +494,28 @@ function handleStreamEvent(
   if (event.event === "done") {
     const sessionId = objectValue(data, "session_id");
 
-    if (typeof sessionId === "string" && sessionId) {
-      handlers.onSession?.(sessionId);
+    const status = objectValue(data, "status");
+    const hasSession = typeof sessionId === "string" && sessionId.length > 0;
+    if (status === "complete" || (status === undefined && hasSession)) {
+      if (hasSession) handlers.onSession?.(sessionId);
+      handlers.onDone?.();
+    } else {
+      handlers.onError?.(new ApiError(0, "The response ended before completion.", null, "STREAM_INTERRUPTED"));
     }
-
-    handlers.onDone?.();
     return;
   }
 
   if (event.event === "error") {
     const message = objectValue(data, "message");
-    handlers.onError?.(
-      typeof message === "string" && message
-        ? message
-        : "Could not stream chat response.",
-    );
+    const status = objectValue(data, "status");
+    const retry = objectValue(data, "retry_after");
+    handlers.onError?.(new ApiError(
+      typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 0,
+      typeof message === "string" && message ? message : "Could not stream chat response.",
+      typeof retry === "string" && /^\d{1,9}$/.test(retry) ? retry : null,
+      diagnosticValue(data, "code"),
+      diagnosticValue(data, "reference"),
+    ));
   }
 }
 

@@ -5,7 +5,8 @@ from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid4
 from sqlalchemy import select, func
-from fastapi import HTTPException
+from app.core.failures import OperationalHTTPError
+from app.core.logging import bind_diagnostics
 from app.core.access import owned_project, require_principal
 from app.core.config import get_settings
 from app.core.request_limits import enforce_rate
@@ -15,58 +16,65 @@ from app.services.account_usage import latest_reservation, event
 from app.extraction.policy import configuration, input_url, source_key, SLOTS, POLICY_VERSION, SUPPORTED_PLATFORMS, ExtractionSafetyError
 
 
+
+def extraction_denial(status, message, code):
+    return OperationalHTTPError(status, message, code=code, subsystem="extraction",
+                                stage="provider_admission", dispatch="not_sent",
+                                response_received=False)
+
+
 def admit(session, principal, project_id, slot, url, platform, operation, *, settings=None, rate=True):
     if platform not in SUPPORTED_PLATFORMS:
-        raise HTTPException(403,"Unsupported extraction platform.")
+        raise extraction_denial(403, "Unsupported extraction platform.", "UNSUPPORTED_OPERATION")
     settings = settings or get_settings()
     configuration(settings)
     if slot not in SLOTS or operation not in {"metadata", "native_transcript"}:
-        raise HTTPException(403, "Unsupported bounded extraction operation.")
+        raise extraction_denial(403, "Unsupported bounded extraction operation.", "UNSUPPORTED_OPERATION")
     normalized = input_url(url, platform, settings)
     if rate:
         enforce_rate(settings, principal.user_id, "paid")
     project = owned_project(session, project_id, principal)
     expected = getattr(project, slot + "_url")
     if input_url(expected, getattr(project, slot + "_platform"), settings) != normalized:
-        raise HTTPException(409, "Extraction source does not match the admitted content slot.")
+        raise extraction_denial(409, "Extraction source does not match the admitted content slot.", "EXTRACTION_SOURCE_MISMATCH")
     budgets = [session.scalar(select(BudgetAccount).where(BudgetAccount.id == key).with_for_update()) for key in ("global", principal.user_id)]
     entitlement = session.scalar(select(UserEntitlement).where(UserEntitlement.user_id == principal.user_id).with_for_update())
     user = session.get(AppUser, principal.user_id, populate_existing=True)
     reservation = latest_reservation(session, project_id)
     if not user or user.status != "active" or not entitlement or not reservation or reservation.user_id != principal.user_id or reservation.state not in {"reserved", "processing"}:
-        raise HTTPException(409, "Active owned analysis admission required.")
+        raise extraction_denial(409, "Active owned analysis admission required.", "INVALID_RESERVATION")
     # A task must have claimed this exact durable outbox; an API call cannot borrow its reservation.
     outbox = session.get(DispatchOutbox, reservation.job_id) if reservation.job_id else None
     if not outbox or outbox.state != "claimed" or outbox.reservation_id != reservation.id:
-        raise HTTPException(409, "Only authoritative claimed ingestion work can invoke extraction.")
+        raise extraction_denial(409, "Only authoritative claimed ingestion work can invoke extraction.", "INVALID_WORKER_CLAIM")
     kind = "extraction_metadata" if operation == "metadata" else "extraction"
     previous = session.scalars(select(ProviderOperation).where(ProviderOperation.reservation_id == reservation.id, ProviderOperation.kind == kind, ProviderOperation.slot == slot).order_by(ProviderOperation.attempt)).all()
     maximum = setting_value(settings,'extraction_metadata_attempts_per_slot') if operation == "metadata" else setting_value(settings,'extraction_transcript_attempts_per_slot')
     if len(previous) >= maximum or previous and previous[-1].state != "safe_failure":
-        raise HTTPException(409, "Slot attempt bound reached or prior outcome is not safely retryable.")
+        raise extraction_denial(409, "Slot attempt bound reached or prior outcome is not safely retryable.", "EXTRACTION_ATTEMPT_LIMIT")
     if operation == "native_transcript":
         preflight = session.scalar(select(ProviderOperation).where(ProviderOperation.reservation_id == reservation.id, ProviderOperation.kind == "extraction_metadata", ProviderOperation.slot == slot, ProviderOperation.state == "completed"))
         if not preflight or (preflight.provider_details or {}).get("source_key") != source_key(principal.user_id, normalized):
-            raise HTTPException(409, "Completed metadata duration preflight required before transcription.")
+            raise extraction_denial(409, "Completed metadata duration preflight required before transcription.", "METADATA_PREFLIGHT_REQUIRED")
         from app.extraction.policy import checked_duration
         checked_duration((preflight.provider_details or {}).get("verified_duration_seconds"), settings)
     in_flight = session.scalar(select(func.count()).select_from(ProviderOperation).where(ProviderOperation.kind.in_(["extraction", "extraction_metadata"]), ProviderOperation.state.in_(["admitted", "running", "needs_reconciliation"])))
     if in_flight >= settings.extraction_max_concurrent_operations:
-        raise HTTPException(409, "Approved extraction concurrency bound reached.")
+        raise extraction_denial(409, "Approved extraction concurrency bound reached.", "EXTRACTION_CONCURRENCY_LIMIT")
     key = source_key(principal.user_id, normalized)
     # Recreating a project cannot erase unknown/failed billing or buy free retries.
     historical = session.scalars(select(ProviderOperation).where(ProviderOperation.user_id == principal.user_id, ProviderOperation.reservation_id != reservation.id, ProviderOperation.provider_details["source_key"].as_string() == key)).all()
     if any(op.state != "safe_failure" and session.get(AnalysisReservation, op.reservation_id).state != "completed" for op in historical):
-        raise HTTPException(409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.")
+        raise extraction_denial(409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.", "HISTORICAL_EXTRACTION_REVIEW")
     # Provider account allowance is enforced by Supadata. Keep durable attempts
     # and conservative USD reservations; do not invent a prepaid credit balance.
     from app.extraction.policy import observed_price
     price = observed_price(settings, operation)
     ceiling = Decimal(settings.provider_operation_ceiling_usd)
     if price and Decimal(price["allocated_unit_usd"]) > ceiling:
-        raise HTTPException(403,"Known extraction price exceeds the configured operation ceiling.")
+        raise extraction_denial(403, "Known extraction price exceeds the configured operation ceiling.", "EXTRACTION_PRICE_CEILING")
     if any(b is None for b in budgets) or budgets[0].reserved_usd + ceiling > Decimal(settings.global_budget_usd) or budgets[1].reserved_usd + ceiling > Decimal(settings.user_budget_usd):
-        raise HTTPException(403, "Estimated USD spending allowance exhausted.")
+        raise extraction_denial(403, "Estimated USD spending allowance exhausted.", "EXTRACTION_BUDGET_EXHAUSTED")
     for budget in budgets:
         budget.reserved_usd += ceiling
     attempt = len(previous) + 1
@@ -99,6 +107,7 @@ def claim(session, operation_id, principal):
         raise ExtractionSafetyError("Provider work is revoked, duplicate or requires reconciliation.")
     row.state = "running"
     event(session, row.user_id, "extraction_started", row.id)
+    bind_diagnostics(job_id=reservation.job_id, reservation_id=row.reservation_id)
     return dict(row.provider_details)
 
 

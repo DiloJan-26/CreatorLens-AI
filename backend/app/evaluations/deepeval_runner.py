@@ -20,6 +20,9 @@ def evaluate_with_deepeval(
     metric_scores: dict[str, float],
 ) -> dict[str, EvaluationCheckResult]:
     os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "true")
+    # This deterministic adapter needs only a test-case container. Importing
+    # DeepEval must not populate this process with local application settings.
+    os.environ["DEEPEVAL_DISABLE_DOTENV"] = "1"
     from deepeval.test_case import LLMTestCase
 
     test_case = LLMTestCase(

@@ -2,6 +2,7 @@
 from uuid import uuid4
 from app.core.access import require_principal,owned_project
 from app.core.config import get_settings
+from app.core.logging import bind_diagnostics
 from app.extraction.policy import input_url, SUPPORTED_PLATFORMS, ExtractionSafetyError
 from app.core.request_limits import enforce_rate
 from app.db.session import database_session
@@ -33,6 +34,7 @@ def start(project_id,key):
             JobRepository(session).set_task_id(job.id,job.id)
             session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"))
         job_id=reservation.job_id
+        bind_diagnostics(project_id=project_id, job_id=job_id, reservation_id=reservation.id)
         existing_job=JobRepository(session).get(job_id) if job_id else None
         job_status=IngestionJobStatus(existing_job.status) if existing_job else IngestionJobStatus.PENDING
     if not job_id:raise RuntimeError("Accepted analysis has no durable job identity.")

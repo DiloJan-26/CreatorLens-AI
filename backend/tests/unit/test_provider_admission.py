@@ -91,7 +91,7 @@ def test_atomic_rate_limits_and_outage():
     assert error.value.status_code==503
 
 
-def test_durable_outbox_survives_broker_failure(db_session,monkeypatch):
+def test_durable_outbox_survives_broker_failure(db_session,monkeypatch,caplog):
     a,p,r,s=setup(db_session,monkeypatch)
     row=DispatchOutbox(id=str(uuid4()),reservation_id=r.id,task_name="creatorlens.ingest_project",argument="job",state="pending",attempts=0)
     db_session.add(row);db_session.flush()
@@ -103,6 +103,9 @@ def test_durable_outbox_survives_broker_failure(db_session,monkeypatch):
     monkeypatch.setattr(celery_app,"send_task",lambda *args,**kwargs:(_ for _ in ()).throw(ConnectionError()))
     assert relay.dispatch()==0
     assert row.state=="pending" and row.attempts==1
+    failure = next(record for record in caplog.records if record.msg == "outbox.publication_unconfirmed")
+    assert failure.failure.code == "DISPATCH_UNCONFIRMED" and failure.failure.dispatch == "unknown"
+    assert failure.diagnostic_fields["attempt"] == 1
     calls=[]
     monkeypatch.setattr(celery_app,"send_task",lambda *args,**kwargs:calls.append(kwargs))
     assert relay.dispatch()==1 and row.state=="sent"

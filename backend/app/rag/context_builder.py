@@ -102,7 +102,7 @@ def build_rag_context(
     *,
     session_id: str | None = None,
 ) -> RagContext:
-    from app.rag.intelligence_context import build_intelligence_context, snapshot_fingerprint
+    from app.rag.intelligence_context import IntelligenceProjectNotFoundError, build_intelligence_context, snapshot_fingerprint
     from app.rag.intelligence_context import recommendation_items
     from app.rag.conversation_resolution import resolve_conversational_request, scoped_history
     from app.rag.query_router import bind_descriptive_targets, plan_operation
@@ -111,10 +111,10 @@ def build_rag_context(
     if not query:raise RagContextValidationError("Message must not be empty.")
     history = scoped_history(recent_messages or [], project_id, session_id)
     request = resolve_conversational_request(query, history)
-    try:intelligence=build_intelligence_context(project_id,request.authority_query,objective)
-    except ValueError as exc:
-        if str(exc)=="Project not found.":raise RagContextProjectNotFoundError(str(exc)) from exc
-        raise RagContextValidationError(str(exc)) from exc
+    try:
+        intelligence = build_intelligence_context(project_id, request.authority_query, objective)
+    except IntelligenceProjectNotFoundError as exc:
+        raise RagContextProjectNotFoundError("Project not found.") from exc
     if intelligence["status"] == "ready":
         observed = intelligence["summary"].get("intelligence")
         if observed:

@@ -113,6 +113,7 @@ def test_provider_failure_safe_classification_and_accounting(diagnostic,monkeypa
     run=session.scalar(select(LlmRun));assert run.provider_invocation_count==1
     assert run.status=='FAILED' and run.telemetry['outcome']=='diagnostic_failed'
     assert run.telemetry['failure_category']==('unexpected_response' if mode=='unexpected' else 'timeout' if mode=='timeout' else 'provider_limit' if mode=='quota' else 'provider_access' if mode=='access' else 'provider_error')
+    assert run.telemetry["provider_response_received"] is (mode in {"empty", "unexpected"})
     op=session.scalar(select(ProviderOperation))
     assert op.state==("completed" if mode=="unexpected" else "needs_reconciliation")
     if mode!="unexpected":assert check(client,project).json()["status"]=="blocked" and len(calls)==1

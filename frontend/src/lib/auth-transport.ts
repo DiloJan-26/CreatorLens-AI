@@ -1,6 +1,16 @@
 import { browserAuth } from "./supabase/browser";
 import { clearAccountWorkspace } from "./app-session";
-export class ApiError extends Error { constructor(public status:number,message:string,public retryAfter:string|null=null){super(message);} }
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+    public retryAfter: string | null = null,
+    public code: string | null = null,
+    public reference: string | null = null,
+  ) {
+    super(message);
+  }
+}
 export async function authorizedHeaders(init?:HeadersInit) {
   const headers=new Headers(init);
   {

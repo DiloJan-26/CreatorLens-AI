@@ -1,6 +1,8 @@
 import logging
 
 from app.core.config import get_settings
+from app.core.failures import Failure, classify_failure
+from app.core.logging import report_failure
 from app.models.rag import IndexProjectResponse, RagChunk
 from app.rag.chunk_builder import build_project_chunks
 from app.rag.index_compatibility import (
@@ -33,14 +35,18 @@ def index_project(project_id: str) -> IndexProjectResponse:
         return _failed_response(project_id, [], "Qdrant is not configured.")
 
     chunks: list[RagChunk] = []
+    stage = "source_snapshot"
     try:
         previous = get_rag_chunks(project_id)
         source_snapshot = read_source_snapshot(project_id)
+        stage = "embedding_compatibility"
         compatibility = IndexCompatibility.current()
+        stage = "chunk_construction"
         drafts = build_project_chunks(project_id)
         if not drafts:
             return _failed_response(project_id, [], "No extracted content data found to index.")
         texts = [chunk.text for chunk in drafts]
+        stage = "embedding_input"
         validate_embedding_inputs(texts)
 
         for chunk in drafts:
@@ -62,14 +68,18 @@ def index_project(project_id: str) -> IndexProjectResponse:
             return _failed_response(project_id, chunks, "Evidence chunks contain duplicate identities.")
         records = [chunk.model_dump() for chunk in chunks]
 
+        stage = "collection_validation"
         ensure_qdrant_collection(compatibility.dimension)
         # Current-generation points may already exist after a crash before SQL publication.
+        stage = "vector_readback"
         verified = read_compatible_vectors(records, compatibility)
         reused_all = len(verified) == len(records)
         if not reused_all:
             missing = [chunk for chunk in chunks if chunk.qdrant_point_id not in verified]
+            stage = "cached_vector_readback"
             cached = _cached_vectors(project_id, previous, compatibility)
             to_embed = [chunk for chunk in missing if _cache_key(chunk.model_dump()) not in cached]
+            stage = "embedding_inference"
             generated = embed_texts([chunk.text for chunk in to_embed]) if to_embed else []
             if len(generated) != len(to_embed) or not all(valid_vector(v, compatibility.dimension) for v in generated):
                 return _failed_response(project_id, chunks, "Embedding service returned no usable vectors.")
@@ -79,29 +89,44 @@ def index_project(project_id: str) -> IndexProjectResponse:
                 else cached[_cache_key(chunk.model_dump())]
                 for chunk in missing
             ]
+            stage = "vector_upsert"
             upsert_chunk_vectors(missing, vectors)
+            stage = "vector_readback"
             verified.update(read_compatible_vectors([chunk.model_dump() for chunk in missing], compatibility))
             if len(verified) != len(records):
+                _log_index_failure(project_id, "INDEX_VERIFICATION_FAILED", "vector_readback")
                 return _failed_response(project_id, chunks, "Vector write was incomplete or incompatible. Retry indexing.")
             reused_all = not to_embed
 
+        stage = "source_freshness"
         if read_source_snapshot(project_id) != source_snapshot:
+            _log_index_failure(project_id, "INDEX_SOURCE_CHANGED", "source_freshness")
             return _failed_response(project_id, chunks, "Source evidence changed during indexing. Retry indexing.")
+        stage = "sql_publication"
         published = previous != records and publish_rag_index(project_id, chunks, previous)
         if not published:
             # An identical concurrent rebuild (or a cache hit) can already be current.
             if {row["chunk_id"]: row for row in get_rag_chunks(project_id)} != {
                 row["chunk_id"]: row for row in records
             }:
+                _log_index_failure(project_id, "INDEX_PUBLICATION_CONFLICT", "sql_publication")
                 return _failed_response(project_id, chunks, "The index changed during publication. Retry indexing.")
         if read_source_snapshot(project_id) != source_snapshot:
+            _log_index_failure(project_id, "INDEX_SOURCE_CHANGED", "post_publication_freshness")
             return _failed_response(project_id, chunks, "Source evidence changed during publication. Retry indexing.")
 
     except (EmbeddingInputError, QdrantCollectionError, QdrantConfigurationError) as exc:
+        code = ("EMBEDDING_INPUT_INVALID" if isinstance(exc, EmbeddingInputError)
+                else "INDEX_INCOMPATIBLE" if isinstance(exc, QdrantCollectionError)
+                else "VECTOR_STORE_UNAVAILABLE")
+        _log_index_failure(project_id, code, stage, exc)
         return _failed_response(project_id, chunks, str(exc))
     except Exception as exc:
-        logger.warning("Could not build or verify the index project_id=%s exception_type=%s",
-                       project_id, type(exc).__name__)
+        code = {"collection_validation": "VECTOR_STORE_UNAVAILABLE",
+                "vector_readback": "INDEX_VERIFICATION_FAILED",
+                "vector_upsert": "INDEX_UPSERT_FAILED",
+                "sql_publication": "INDEX_PUBLICATION_FAILED"}.get(stage, "INDEXING_FAILED")
+        _log_index_failure(project_id, code, stage, exc)
         return _failed_response(project_id, chunks, "Could not build or verify the evidence index. Retry indexing.")
 
     # Leave unreferenced generations untouched so failed or concurrent builds cannot
@@ -111,6 +136,13 @@ def index_project(project_id: str) -> IndexProjectResponse:
         project_id=project_id, chunks=chunks,
         message="Compatible embedding vectors reused." if reused_all else "Project evidence indexed and verified.",
     )
+
+
+def _log_index_failure(project_id, code, stage, exc=None):
+    failure = Failure(code, "indexing", stage, "Evidence index processing failed.")
+    if exc is not None:
+        failure = classify_failure(exc, failure)
+    report_failure(logger, "indexing.failed", failure, exc, level=logging.WARNING, project_id=project_id)
 
 
 def _cache_key(record: ChunkRecord) -> tuple[object, ...]:

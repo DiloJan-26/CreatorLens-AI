@@ -17,7 +17,7 @@ def decode(event):
     return lines[0].removeprefix('event: ').strip(),json.loads(lines[1].removeprefix('data: '))
 
 
-@pytest.mark.parametrize('mode',['deterministic','generated','malformed','blocked','truncated','invalid_contract','missing_explanation','unsupported_explanation','wrong_citation','timeout','rate_limited','changed','input_rejected','admission_rejected'])
+@pytest.mark.parametrize('mode',['deterministic','generated','malformed','blocked','truncated','invalid_contract','missing_explanation','unsupported_explanation','wrong_citation','timeout','rate_limited','changed','input_rejected','admission_rejected','settlement_failed','citation_write_failed','cleanup_failed'])
 def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mode):
     project=configure(monkeypatch,semantic('content_1',{'verbal_hook_clarity':'partial'}),semantic('content_2'))
     monkeypatch.setattr(context_builder,'retrieve_project_chunks',lambda **kwargs:RetrieveResponse(project_id=PROJECT,query='Explain the opening',total_results=0,results=[]))
@@ -34,7 +34,11 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
             raise HTTPException(429,'Synthetic limit')
         return "mocked-stream-admission"  # Explicit synthetic admission; no provider/database call.
     monkeypatch.setattr(provider_admission,'admit_current',admit)
-    monkeypatch.setattr(provider_admission,'finish',lambda *args,**kwargs:counts['settlements'].append(kwargs))
+    def finish(*args, **kwargs):
+        counts['settlements'].append(kwargs)
+        if mode == 'settlement_failed':
+            raise RuntimeError("synthetic settlement details")
+    monkeypatch.setattr(provider_admission, 'finish', finish)
     if mode=='input_rejected':
         def reject_input(*args):
             from fastapi import HTTPException
@@ -48,13 +52,21 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
     monkeypatch.setattr(chat_service,'get_recent_messages',lambda **kwargs:[])
     monkeypatch.setattr(chat_service,'get_project_runtime_signals',lambda project_id:SimpleNamespace(cache_hit=None,cache_miss=None,transcript_provider=None,transcript_fallback_used=None,embedding_reused=None))
     monkeypatch.setattr(chat_service,'start_llm_run',lambda **kwargs:counts['provider'].append(kwargs) or 'run')
-    monkeypatch.setattr(chat_service,'annotate_operation',lambda *args,**kwargs:counts['annotations'].append(kwargs))
+    def annotate(*args, **kwargs):
+        counts['annotations'].append(kwargs)
+        if mode == 'cleanup_failed' and 'end_to_end_latency_ms' in kwargs:
+            raise RuntimeError("synthetic telemetry details")
+    monkeypatch.setattr(chat_service, 'annotate_operation', annotate)
     monkeypatch.setattr(chat_service,'complete_llm_run',lambda *args,**kwargs:counts['complete'].append(kwargs))
     def fail(run_id,*,error_code,usage=None,retrieval_latency_ms=None,llm_latency_ms=None,langsmith_trace_id=None,provider_invocation_count=None):
         counts['failed'].append(dict(error_code=error_code,usage=usage,provider_invocation_count=provider_invocation_count,retrieval_latency_ms=retrieval_latency_ms,llm_latency_ms=llm_latency_ms,langsmith_trace_id=langsmith_trace_id))
     monkeypatch.setattr(chat_service,'fail_llm_run',fail)
     monkeypatch.setattr(chat_service,'record_cost_event',lambda **kwargs:counts['cost'].append(kwargs))
-    monkeypatch.setattr(chat_service,'save_chat_citations',lambda **kwargs:counts['citations'].extend(kwargs['citations']))
+    def save_citations(**kwargs):
+        if mode == 'citation_write_failed':
+            raise RuntimeError("synthetic citation details")
+        counts['citations'].extend(kwargs['citations'])
+    monkeypatch.setattr(chat_service, 'save_chat_citations', save_citations)
     class MockLlm:
         async def ainvoke(self,messages):
             counts['invoke']+=1
@@ -102,6 +114,15 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
         assert not any(name=='structured_answer' for name,data in events)
         if mode=='input_rejected':assert counts['settlements'][0]['known_not_invoked'] is True
         else:assert not counts['settlements']
+        return
+    if mode in {'settlement_failed', 'citation_write_failed'}:
+        assert counts['invoke'] == counts['admissions'] == len(counts['settlements']) == 1
+        assert counts['settlements'][0] == {'known_response': True, 'known_not_invoked': False}
+        expected_code = 'PROVIDER_SETTLEMENT_FAILED' if mode == 'settlement_failed' else 'PERSISTENCE_FAILED'
+        assert [data['code'] for name, data in events if name == 'error'] == [expected_code]
+        assert not any(name == 'done' for name, _ in events)
+        assert any(name == 'structured_answer' for name, _ in events)
+        assert 'synthetic' not in events[-1][1]['message']
         return
     assert not any(name=='error' for name,data in events)
     structured=[data for name,data in events if name=='structured_answer']
