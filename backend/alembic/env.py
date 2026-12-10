@@ -10,8 +10,9 @@ import app.db.models  # noqa: F401
 
 
 config = context.config
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# CommandLine sets cmd. Programmatic migrations use their caller's logging.
+if config.config_file_name is not None and getattr(config.cmd_opts, "cmd", None) is not None:
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
