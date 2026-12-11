@@ -35,7 +35,7 @@ _FIELDS = frozenset({
     "provider_operation_id", "retrieval_run_id", "llm_run_id", "chat_session_id",
     "slot", "platform", "provider", "operation", "attempt", "duration_ms",
     "provider_status", "response_received", "dispatch", "outcome", "cost_status",
-    "execution_phase", "execution_generation",
+    "execution_phase", "execution_generation", "provider_exposure",
 })
 _context = ContextVar("diagnostic_context", default={})
 

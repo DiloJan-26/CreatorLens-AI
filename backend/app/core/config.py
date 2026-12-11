@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     celery_publish_max_retries: int = Field(default=2, alias="CELERY_PUBLISH_MAX_RETRIES", ge=0, le=5)
     outbox_batch_size: int = Field(default=20, alias="OUTBOX_BATCH_SIZE", ge=1, le=1000)
     outbox_max_attempts: int = Field(default=5, alias="OUTBOX_MAX_ATTEMPTS", ge=1, le=100)
+    outbox_retry_base_seconds: int = Field(default=2, alias="OUTBOX_RETRY_BASE_SECONDS", ge=1, le=30)
+    indexing_recovery_max_attempts: int = Field(default=2, alias="INDEXING_RECOVERY_MAX_ATTEMPTS", ge=0, le=10)
     reconciliation_after_seconds: int = Field(default=600, alias="RECONCILIATION_AFTER_SECONDS", ge=600, le=604800)
     reconciliation_batch_size: int = Field(default=100, alias="RECONCILIATION_BATCH_SIZE", ge=1, le=1000)
     youtube_metadata_timeout_seconds: int = Field(default=15, alias="YOUTUBE_METADATA_TIMEOUT_SECONDS", ge=1, le=120)

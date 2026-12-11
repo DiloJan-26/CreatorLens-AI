@@ -99,10 +99,12 @@ class ProviderOperation(Base):
 
 class DispatchOutbox(Base):
     __tablename__ = "dispatch_outbox"
+    __table_args__ = (Index("ix_dispatch_outbox_due", "state", "next_attempt_at", "created_at"),)
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     reservation_id: Mapped[str] = mapped_column(ForeignKey("analysis_reservations.id"), nullable=False)
     task_name: Mapped[str] = mapped_column(String(64), nullable=False)
     argument: Mapped[str] = mapped_column(String(64), nullable=False)
     state: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)

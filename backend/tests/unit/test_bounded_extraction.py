@@ -419,7 +419,7 @@ def test_additive_migration_renders_postgresql_sql_and_one_head():
     from alembic.operations import Operations
     root=Path(__file__).parents[2]
     config=Config(str(root/"alembic.ini"));config.set_main_option("script_location",str(root/"alembic"))
-    assert ScriptDirectory.from_config(config).get_heads()==["20261211_0016"]
+    assert ScriptDirectory.from_config(config).get_heads()==["20261211_0017"]
     spec=importlib.util.spec_from_file_location("extraction_revision",root/"alembic/versions/20261114_0013_extraction_accounting.py")
     revision=importlib.util.module_from_spec(spec);spec.loader.exec_module(revision)
     output=StringIO()
@@ -718,7 +718,7 @@ def test_transport_failure_diagnostics_survive_reconciliation_write(
     monkeypatch.setattr(accounting, "finish_current", finish)
     fake_transport(monkeypatch, transport)
 
-    expected = RuntimeError if settlement_fails else policy.ExtractionSafetyError
+    expected = provider.ProviderReconciliationWriteFailed if settlement_fails else policy.ExtractionSafetyError
     formatter = SafeEventFormatter("worker", (config.supadata_api_key,))
     with diagnostic_scope(job_id=job.id, project_id=project_id):
         with pytest.raises(expected) as result:
@@ -740,7 +740,10 @@ def test_transport_failure_diagnostics_survive_reconciliation_write(
     ))
 
     if settlement_fails:
-        assert result.value is secondary and result.value.__context__ is primary
+        assert result.value.__cause__ is primary and result.value.settlement_error is secondary
+        assert result.value.failure.code == "PROVIDER_TIMEOUT"
+        assert result.value.settlement_failure.code == "PROVIDER_SETTLEMENT_FAILED"
+        assert result.value.failure.provider_operation_id == result.value.settlement_failure.provider_operation_id == operation.id
         assert operation.state == "running" and reservation.state == "processing"
         assert operation.provider_details["settlement"] == "reserved"
         assert persisted_review is None
@@ -779,3 +782,23 @@ def test_transport_failure_diagnostics_survive_reconciliation_write(
     rendered = json.dumps(records)
     for private in (str(primary), str(secondary), config.supadata_api_key, URL):
         assert private not in rendered
+
+    if settlement_fails:
+        from app.services import execution_recovery
+        from app.workers import job_runtime
+
+        monkeypatch.setattr(job_runtime, "database_session", database)
+        monkeypatch.setattr(execution_recovery, "database_session", database)
+        with pytest.raises(job_runtime.WorkerTaskFailedError) as error:
+            job_runtime.retry_or_fail_job(SimpleNamespace(), job_id=job.id, project_id=project_id,
+                                          exc=result.value, error_code="INGESTION_FAILED", fallback_message="Extraction failed.")
+        assert error.value.operation_error is result.value
+        assert error.value.failure.code == job.error_code == "PROVIDER_TIMEOUT"
+        assert error.value.__suppress_context__
+        assert operation.state == "running" and reservation.state == "needs_reconciliation"
+        recovery = execution_recovery.recover_job(job.id)
+        assert (recovery.action, recovery.reconciliation_required, recovery.provider_exposure) == (
+            "unchanged", True, "unresolved",
+        )
+        assert balance(db_session, principal.user_id)["reserved"] == 1
+        assert all(private not in str(error.value) for private in (str(primary), str(secondary), config.supadata_api_key, URL))

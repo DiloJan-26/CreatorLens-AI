@@ -15,6 +15,7 @@ from app.db.repositories.job_repository import (
 )
 from app.db.repositories.project_repository import ProjectRepository
 from app.db.session import database_session
+from app.extraction.bounded_provider import ProviderReconciliationWriteFailed
 from app.extraction.policy import ExtractionSafetyError
 from app.schemas.ingestion import (
     IngestionJobStatus,
@@ -24,7 +25,7 @@ from app.services.account_usage import (
     complete_reserved_analysis, lock_entitlement, lock_job_reservation, settle,
 )
 from app.services.execution_authority import (
-    ExecutionRejected, check_live_deadline, current_execution, fence, lock_execution_project, reject, require_execution,
+    ExecutionRejected, _utc, check_live_deadline, current_execution, database_now, fence, lock_execution_project, reject, require_execution,
     validate_locked_execution,
 )
 
@@ -34,6 +35,13 @@ logger = logging.getLogger(__name__)
 
 class WorkerTaskFailedError(RuntimeError):
     """Safe exception surfaced to Celery after job failure is persisted."""
+
+    def __init__(self, message, *, operation_error=None, recording_error=None):
+        super().__init__(message)
+        self.operation_error = operation_error
+        self.recording_error = recording_error
+        if operation_error is not None:
+            self.failure = operation_error.failure
 
 
 class ReservationIdentityError(HTTPException):
@@ -161,6 +169,7 @@ def retry_or_fail_job(
                    task_id=getattr(getattr(task, "request", None), "id", None),
                    level=logging.WARNING if failure.status and failure.status < 500 else logging.ERROR)
     message = f"{safe_message} Analysis requires review; no automatic paid retry."
+    operation_error = exc if isinstance(exc, ProviderReconciliationWriteFailed) else None
     reservation_id = None
     try:
         with database_session() as session:
@@ -173,11 +182,17 @@ def retry_or_fail_job(
             reservation_id = reservation.id
             if reservation.state not in ACTIVE_STATES:
                 _identity_conflict(job_id, project_id, reservation.id)
-            uncertain = session.scalar(select(ProviderOperation.id).where(
+            if error_code == "INDEXING_FAILED" and current_execution.get() is not None:
+                require_execution("index_interruption", "index")
+                JobRepository(session).record_retry(
+                    job_id, retry_count=job.retry_count, error_code=failure.code, error_message=safe_message,
+                )
+                job.lease_expires_at = min(database_now(session), _utc(job.execution_deadline_at))
+                message = f"{safe_message} Indexing requires local recovery."
+            elif isinstance(exc, ExtractionSafetyError) and not session.scalar(select(ProviderOperation.id).where(
                 ProviderOperation.reservation_id == reservation.id,
                 ProviderOperation.state.in_(["admitted", "running", "needs_reconciliation"]),
-            ))
-            if isinstance(exc, ExtractionSafetyError) and not uncertain:
+            )):
                 known_code = failure.code if failure.code != error_code else "EXTRACTION_UNAVAILABLE"
                 known_message = (safe_message if known_code != "EXTRACTION_UNAVAILABLE"
                                  else "Bounded extraction did not provide usable evidence; no provider work remains active.")
@@ -188,15 +203,16 @@ def retry_or_fail_job(
             else:
                 JobRepository(session).fail(job_id, error_code=failure.code, error_message=message)
                 settle(session, reservation.id, "needs_reconciliation")
-            job.lease_expires_at = None
+            if job.status in TERMINAL_JOB_STATUSES:
+                job.lease_expires_at = None
     except (ReservationIdentityError, ExecutionRejected):
-        raise WorkerTaskFailedError(safe_message) from None
+        raise WorkerTaskFailedError(safe_message, operation_error=operation_error) from None
     except Exception as recording_error:
         report_failure(logger, "worker.failure_recording_failed", Failure(
             "FAILURE_RECORDING_FAILED", "worker", stage, "Job failure could not be recorded."),
             recording_error, job_id=job_id, project_id=project_id, reservation_id=reservation_id)
-        raise WorkerTaskFailedError(safe_message) from None
-    raise WorkerTaskFailedError(message) from None
+        raise WorkerTaskFailedError(safe_message, operation_error=operation_error, recording_error=recording_error) from None
+    raise WorkerTaskFailedError(message, operation_error=operation_error) from None
 
 
 def safe_worker_error(exc: Exception, *, fallback: str) -> str:

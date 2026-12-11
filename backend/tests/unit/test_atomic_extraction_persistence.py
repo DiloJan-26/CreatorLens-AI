@@ -471,3 +471,18 @@ def test_stored_cache_compatibility_and_receipt(db_session, owned, local_boundar
     receipt = db_session.get(ExtractionReceipt, (job.id, "content_1"))
     assert receipt.reused_cache == (change == "none") and receipt.reservation_id == reservation.id
     assert storage.get_video_by_project_slot(project, "content_1")["id"] != old["id"]
+    if change == "none":
+        from app.services import execution_recovery
+
+        monkeypatch.setattr(execution_recovery, "database_session", storage.database_session)
+        fingerprint = receipt.source_fingerprint
+        persist_slot(project, "content_2")
+        owned_execution.queue_index(reservation.id, job.id)
+        identifier = f"index:{job.id}"
+        first = authority.claim_phase(db_session, job, reservation, "index", config, identifier)
+        job.lease_expires_at = authority.database_now(db_session)
+        db_session.flush()
+        assert execution_recovery.recover_job(job.id, settings=config).action == "index_requeued"
+        recovered = authority.claim_phase(db_session, job, reservation, "index", config, identifier)
+        assert recovered.generation == first.generation + 1 and recovered.extraction_generation == receipt.execution_generation
+        assert receipt.reused_cache and receipt.source_fingerprint == fingerprint and calls == []

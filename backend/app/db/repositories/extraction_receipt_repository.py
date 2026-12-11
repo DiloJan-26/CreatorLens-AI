@@ -48,7 +48,7 @@ def source_fingerprint(session, item, snapshot) -> str | None:
 
 def verify_receipt(session, claim, project, slot, boundary):
     receipt = session.get(ExtractionReceipt, (claim.job_id, slot), populate_existing=True)
-    generation = claim.generation if claim.phase == "extraction" else claim.generation - 1
+    generation = claim.generation if claim.phase == "extraction" else claim.extraction_generation
     if receipt is None:
         reject("EXTRACTION_RECEIPT_MISSING", boundary, claim, slot=slot)
     if (receipt.reservation_id, receipt.execution_generation) != (claim.reservation_id, generation):

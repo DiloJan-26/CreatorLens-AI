@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 import time
 import httpx
 from app.core.config import get_settings
-from app.core.failures import Failure, classify_failure
+from app.core.failures import Failure, OperationFailure, classify_failure
 from app.core.logging import report_failure
 from app.extraction import accounting
 from app.extraction.dispatch_limit import enforce_provider_rate
@@ -43,6 +43,15 @@ class SafePreSendFailure(ExtractionSafetyError):
 
 class ConfirmedProviderRejection(ExtractionSafetyError):
     """The provider refused the request and its response was durably recorded."""
+
+
+class ProviderReconciliationWriteFailed(OperationFailure):
+    """The provider outcome and the failed attempt to persist review both matter."""
+
+    def __init__(self, failure, settlement_failure, settlement_error):
+        super().__init__(failure)
+        self.settlement_failure = settlement_failure
+        self.settlement_error = settlement_error
 
 
 def request(project_id, slot, url, platform, operation):
@@ -164,11 +173,17 @@ def request(project_id, slot, url, platform, operation):
         try:
             accounting.finish_current(identifier, "needs_reconciliation", latency_ms=round((time.monotonic()-started)*1000))
         except BaseException as settlement_error:
-            report_failure(logger, "extraction.reconciliation_write_failed", replace(
+            settlement_failure = replace(
                 failure, code="PROVIDER_SETTLEMENT_FAILED", stage="reconciliation_write",
                 public_message="The reconciliation write did not complete.",
-            ), settlement_error, project_id=project_id)
-            raise
+            )
+            report_failure(logger, "extraction.reconciliation_write_failed", settlement_failure,
+                           settlement_error, project_id=project_id)
+            if not isinstance(settlement_error, Exception):
+                raise
+            if not isinstance(exc, Exception):
+                raise exc from None
+            raise ProviderReconciliationWriteFailed(failure, settlement_failure, settlement_error) from exc
         if not isinstance(exc, Exception):
             raise
         error = ExtractionSafetyError(failure.public_message)

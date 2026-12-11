@@ -127,6 +127,7 @@ def queue_index(reservation, job_id):
             if job.status == IngestionJobStatus.EXTRACTING_METADATA:
                 repository.transition(job_id, IngestionJobStatus.EXTRACTING_TRANSCRIPT)
             repository.transition(job_id, IngestionJobStatus.CHUNKING)
+            job.extraction_generation = execution.generation
             stage = "handoff_outbox_persistence"
             session.add(DispatchOutbox(id=identifier, reservation_id=reservation, task_name="creatorlens.index_project",
                                        argument=job_id, state="pending"))

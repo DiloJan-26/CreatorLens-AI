@@ -116,7 +116,8 @@ def complete_owned_analysis(session,principal,project_id,metrics_only):
         if job.execution_deadline_at is not None and reservation.state in {"reserved", "processing"}:
             from app.db.repositories.extraction_receipt_repository import verify_completion
             from app.services.execution_authority import ExecutionClaim, lock_execution_project
-            claim = ExecutionClaim(job.id, project_id, reservation.id, principal.user_id, "index", job.execution_generation)
+            claim = ExecutionClaim(job.id, project_id, reservation.id, principal.user_id, "index",
+                                   job.execution_generation, job.extraction_generation)
             project = lock_execution_project(session, claim, "analysis_completion")
             verify_completion(session, claim, job, project, job.status)
     else:

@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 def test_execution_migration_adds_authority_without_attributing_legacy_records():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
-    assert scripts.get_heads() == ["20261211_0016"]
+    assert scripts.get_heads() == ["20261211_0017"]
     revision = scripts.get_revision("20261210_0015")
     assert revision.down_revision == "20261115_0014"
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -52,7 +52,7 @@ def test_execution_migration_adds_authority_without_attributing_legacy_records()
 
 def test_receipt_migration_preserves_historical_evidence_without_backfill():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
-    revision = scripts.get_revision("head")
+    revision = scripts.get_revision("20261211_0016")
     assert (revision.revision, revision.down_revision) == ("20261211_0016", "20261210_0015")
     sql = StringIO()
     postgres = MigrationContext.configure(dialect_name="postgresql", opts={"as_sql": True, "output_buffer": sql})
@@ -92,4 +92,41 @@ def test_receipt_migration_preserves_historical_evidence_without_backfill():
         assert connection.execute(text("SELECT * FROM ingestion_jobs")).one() == ("historic-job", "READY")
         assert connection.execute(text("SELECT id FROM metadata_snapshots")).scalar_one() == "snapshot"
         assert connection.execute(text("SELECT id FROM analysis_reservations")).scalar_one() == "reservation"
+    engine.dispose()
+
+
+def test_recovery_migration_preserves_financial_and_execution_history():
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
+    revision = scripts.get_revision("head")
+    assert (revision.revision, revision.down_revision) == ("20261211_0017", "20261211_0016")
+    sql = StringIO()
+    postgres = MigrationContext.configure(dialect_name="postgresql", opts={"as_sql": True, "output_buffer": sql})
+    with Operations.context(postgres):
+        revision.module.upgrade()
+        revision.module.downgrade()
+    assert "CREATE INDEX ix_dispatch_outbox_due" in sql.getvalue()
+    assert "DROP COLUMN next_attempt_at" in sql.getvalue()
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE ingestion_jobs (id TEXT PRIMARY KEY, status TEXT, execution_generation BIGINT)"))
+        connection.execute(text("CREATE TABLE dispatch_outbox (id TEXT PRIMARY KEY, state TEXT, attempts INT, created_at DATETIME)"))
+        connection.execute(text("CREATE TABLE extraction_receipts (job_id TEXT PRIMARY KEY, execution_generation BIGINT)"))
+        connection.execute(text("CREATE TABLE analysis_reservations (id TEXT PRIMARY KEY, state TEXT)"))
+        connection.execute(text("INSERT INTO ingestion_jobs VALUES ('old', 'READY', 2)"))
+        connection.execute(text("INSERT INTO dispatch_outbox VALUES ('old', 'claimed', 2, CURRENT_TIMESTAMP)"))
+        connection.execute(text("INSERT INTO extraction_receipts VALUES ('old', 1)"))
+        connection.execute(text("INSERT INTO analysis_reservations VALUES ('old', 'completed')"))
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.upgrade()
+        assert connection.execute(text("SELECT extraction_generation FROM ingestion_jobs")).scalar_one() is None
+        assert connection.execute(text("SELECT next_attempt_at, attempts FROM dispatch_outbox")).one() == (None, 2)
+        with pytest.raises(IntegrityError), connection.begin_nested():
+            connection.execute(text("UPDATE ingestion_jobs SET extraction_generation=3"))
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.downgrade()
+        assert connection.execute(text("SELECT * FROM ingestion_jobs")).one() == ("old", "READY", 2)
+        assert connection.execute(text("SELECT state, attempts FROM dispatch_outbox")).one() == ("claimed", 2)
+        assert connection.execute(text("SELECT * FROM extraction_receipts")).one() == ("old", 1)
+        assert connection.execute(text("SELECT * FROM analysis_reservations")).one() == ("old", "completed")
     engine.dispose()

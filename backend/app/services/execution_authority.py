@@ -25,6 +25,7 @@ from app.services.account_usage import event, lock_entitlement, lock_job_reserva
 
 
 Phase = Literal["extraction", "index"]
+DISPATCHABLE_OUTBOX_STATES = ("pending", "publishing", "sent", "uncertain")
 STAGES = {
     "extraction": {Status.EXTRACTING_METADATA, Status.EXTRACTING_TRANSCRIPT, Status.CHUNKING},
     "index": {Status.EMBEDDING, Status.INDEXING},
@@ -40,6 +41,7 @@ class ExecutionClaim:
     user_id: str
     phase: Phase
     generation: int
+    extraction_generation: int | None = None
 
     @property
     def outbox_id(self) -> str:
@@ -135,7 +137,7 @@ def claim_phase(session, job, reservation, phase: Phase, settings, delivery_id: 
         reject("EXECUTION_OUTBOX_MISMATCH", boundary, claim)
     if outbox.state == "claimed":
         reject("DUPLICATE_EXECUTION_CLAIM", boundary, claim)
-    if outbox.state not in {"pending", "sent"}:
+    if outbox.state not in DISPATCHABLE_OUTBOX_STATES:
         reject("EXECUTION_OUTBOX_MISMATCH", boundary, claim)
     if job.execution_deadline_at is None:
         reject("LEGACY_EXECUTION_UNVERIFIED", boundary, claim)
@@ -146,15 +148,19 @@ def claim_phase(session, job, reservation, phase: Phase, settings, delivery_id: 
         paid_configuration(settings, "extraction")
         target, duration = Status.EXTRACTING_METADATA, "ingestion_extraction_lease_seconds"
     else:
+        lineage = job.extraction_generation or job.execution_generation
         extraction = ExecutionClaim(job.id, job.project_id, reservation.id, reservation.user_id,
-                                    "extraction", job.execution_generation)
+                                    "extraction", lineage)
         ingested = matching_outbox(session, extraction)
         if (job.status != Status.CHUNKING or job.execution_generation < 1 or job.lease_expires_at is not None
                 or not ingested or ingested.state != "claimed" or reservation.state != "processing"):
             reject("EXECUTION_PHASE_MISMATCH", boundary, claim)
         from app.db.repositories.extraction_receipt_repository import verify_receipts
+        claim = ExecutionClaim(job.id, job.project_id, reservation.id, reservation.user_id,
+                               phase, claim.generation, lineage)
         project = lock_execution_project(session, claim, boundary)
         verify_receipts(session, claim, project, boundary)
+        job.extraction_generation = lineage
         target, duration = Status.EMBEDDING, "ingestion_index_lease_seconds"
     now = database_now(session)
     if phase == "extraction" and now >= _utc(job.lease_expires_at):
@@ -167,6 +173,7 @@ def claim_phase(session, job, reservation, phase: Phase, settings, delivery_id: 
     job.lease_expires_at = min(deadline, now + timedelta(seconds=setting_value(settings, duration)))
     reservation.state = "processing"
     outbox.state = "claimed"
+    outbox.next_attempt_at = None
     event(session, claim.user_id, "ingestion_claimed" if phase == "extraction" else "index_claimed", outbox.id)
     return claim
 
@@ -176,6 +183,18 @@ def lock_execution_project(session, claim: ExecutionClaim, boundary: str) -> Pro
     if project is None or project.owner_user_id != claim.user_id:
         reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim)
     return project
+
+
+def lock_job_scope(session, job_id):
+    """Lock an exact job/reservation for a relay or recovery with no user token."""
+    job = session.get(IngestionJob, job_id)
+    project = session.get(Project, job.project_id) if job else None
+    if not project or not project.owner_user_id or lock_entitlement(session, project.owner_user_id) is None:
+        return None, None
+    job = JobRepository(session).get_for_update(job_id)
+    if job is None or job.project_id != project.id:
+        return None, None
+    return job, lock_job_reservation(session, job, project.owner_user_id)
 
 
 def lock_execution_job(session, claim: ExecutionClaim, boundary: str) -> IngestionJob:
@@ -191,6 +210,8 @@ def lock_execution_job(session, claim: ExecutionClaim, boundary: str) -> Ingesti
 def validate_locked_execution(session, claim: ExecutionClaim, job: IngestionJob, boundary: str, *, allow_review=False):
     if job.execution_generation != claim.generation:
         reject("STALE_EXECUTION", boundary, claim)
+    if claim.phase == "index" and job.extraction_generation != claim.extraction_generation:
+        reject("EXTRACTION_RECEIPT_EXECUTION_MISMATCH", boundary, claim)
     if (job.status not in STAGES[claim.phase] or job.lease_expires_at is None
             or job.execution_deadline_at is None or claim.generation < 1):
         reject("EXECUTION_PHASE_MISMATCH", boundary, claim)
@@ -249,6 +270,12 @@ def invalidate_execution(session, claim: ExecutionClaim, *, expired_only: bool =
         if until is None or database_now(session) < _utc(until):
             return False
     code = ("QUEUE_EXPIRED" if job.status == Status.PENDING else "EXECUTION_EXPIRED") if expired_only else "STALE_EXECUTION"
+    end_execution(session, job, claim, code)
+    return True
+
+
+def end_execution(session, job, claim, code):
+    """Close a revalidated, locked nonterminal job while preserving financial state."""
     JobRepository(session).fail(job.id, error_code=code, error_message="Execution ended. Financial review is independent.")
     job.execution_generation += 1
     job.lease_expires_at = None
@@ -257,4 +284,3 @@ def invalidate_execution(session, claim: ExecutionClaim, *, expired_only: bool =
         level=logging.INFO, job_id=claim.job_id, project_id=claim.project_id, reservation_id=claim.reservation_id,
         outbox_id=claim.outbox_id, execution_phase=claim.phase, execution_generation=claim.generation,
     )
-    return True

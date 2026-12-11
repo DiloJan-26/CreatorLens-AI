@@ -46,8 +46,12 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             ), {"job": historical_job, "project": historical})
             connection.commit();command.upgrade(config,"head")
             assert tuple(connection.execute(text("SELECT granted,consumed,reserved FROM user_entitlements WHERE user_id=:id"),{"id":legacy_user}).one())==(5,2,0)
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261211_0016"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261211_0017"
             assert connection.execute(text("SELECT COUNT(*) FROM extraction_receipts")).scalar_one() == 0
+            assert connection.execute(text(
+                "SELECT extraction_generation FROM ingestion_jobs WHERE id=:job"
+            ), {"job": historical_job}).scalar_one() is None
+            assert "next_attempt_at" in {col["name"] for col in inspect(connection).get_columns("dispatch_outbox")}
             assert connection.execute(text(
                 "SELECT index_publication_digest FROM ingestion_jobs WHERE id=:job"
             ), {"job": historical_job}).scalar_one() is None
@@ -56,6 +60,7 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
                 "FROM ingestion_jobs WHERE id=:job"
             ), {"job": historical_job}).one() == ("READY", 2, 0, None, None)
             connection.commit();command.downgrade(config,"20261115_0014")
+            assert "next_attempt_at" not in {col["name"] for col in inspect(connection).get_columns("dispatch_outbox")}
             assert not inspect(connection).has_table("extraction_receipts")
             assert "index_publication_digest" not in {column["name"] for column in inspect(connection).get_columns("ingestion_jobs")}
             assert "execution_generation" not in {column["name"] for column in inspect(connection).get_columns("ingestion_jobs")}

@@ -93,7 +93,12 @@ def test_atomic_rate_limits_and_outage():
 
 def test_durable_outbox_survives_broker_failure(db_session,monkeypatch,caplog):
     a,p,r,s=setup(db_session,monkeypatch)
-    row=DispatchOutbox(id=str(uuid4()),reservation_id=r.id,task_name="creatorlens.ingest_project",argument="job",state="pending",attempts=0)
+    from app.db.repositories.job_repository import JobRepository
+    from app.services.execution_authority import initialize_deadlines
+    job = JobRepository(db_session).create(p)
+    initialize_deadlines(db_session, job, s)
+    r.job_id = job.id
+    row=DispatchOutbox(id=job.id,reservation_id=r.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending",attempts=0)
     db_session.add(row);db_session.flush()
     import app.workers.dispatch_outbox as relay
     from app.workers.celery_app import celery_app
@@ -102,14 +107,18 @@ def test_durable_outbox_survives_broker_failure(db_session,monkeypatch,caplog):
     monkeypatch.setattr(relay,"database_session",database)
     monkeypatch.setattr(celery_app,"send_task",lambda *args,**kwargs:(_ for _ in ()).throw(ConnectionError()))
     assert relay.dispatch()==0
-    assert row.state=="pending" and row.attempts==1
+    assert row.state=="uncertain" and row.attempts==1
     failure = next(record for record in caplog.records if record.msg == "outbox.publication_unconfirmed")
     assert failure.failure.code == "DISPATCH_UNCONFIRMED" and failure.failure.dispatch == "unknown"
     assert failure.diagnostic_fields["attempt"] == 1
     calls=[]
     monkeypatch.setattr(celery_app,"send_task",lambda *args,**kwargs:calls.append(kwargs))
+    assert relay.dispatch()==0 and calls==[]
+    from app.services.execution_authority import _utc
+    eligible = _utc(row.next_attempt_at)
+    monkeypatch.setattr(relay, "database_now", lambda _: eligible)
     assert relay.dispatch()==1 and row.state=="sent"
-    assert calls[0]["task_id"]==row.id and calls[0]["args"]==["job"]
+    assert calls[0]["task_id"]==row.id and calls[0]["args"]==[job.id] and calls[0]["retry"] is False
 
 
 def test_worker_reloads_owner_account_and_reservation(db_session,monkeypatch):

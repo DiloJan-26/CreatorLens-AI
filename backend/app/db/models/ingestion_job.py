@@ -16,6 +16,10 @@ class IngestionJob(Base):
     __table_args__ = (
         CheckConstraint("execution_generation >= 0", name="ingestion_execution_generation_nonnegative"),
         CheckConstraint(
+            "extraction_generation IS NULL OR (extraction_generation > 0 AND extraction_generation <= execution_generation)",
+            name="extraction_generation_within_execution",
+        ),
+        CheckConstraint(
             "lease_expires_at IS NULL OR (execution_deadline_at IS NOT NULL AND lease_expires_at <= execution_deadline_at)",
             name="ingestion_lease_within_deadline",
         ),
@@ -52,6 +56,7 @@ class IngestionJob(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     execution_generation: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    extraction_generation: Mapped[int | None] = mapped_column(BigInteger)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     execution_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     index_publication_digest: Mapped[str | None] = mapped_column(String(64))

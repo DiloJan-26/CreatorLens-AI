@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from threading import Barrier
 
@@ -24,6 +25,8 @@ from app.db.models.extraction_receipt import ExtractionReceipt
 from app.schemas.ingestion import IngestionJobStatus as Status
 from app.services.account_usage import reserve
 from app.services import execution_authority as authority
+from app.services import execution_recovery as recovery
+from app.workers import dispatch_outbox as relay
 from app.workers import job_runtime, owned_execution
 from tests.extraction_receipt_fixtures import owned_chunk, persist_slot
 from tests.unit.test_account_entitlements import account, project
@@ -135,7 +138,7 @@ def verify_execution_races(engine, monkeypatch):
             return authority.invalidate_execution(session, claim)
 
     with monkeypatch.context() as patch:
-        for module in (owned_execution, storage, job_runtime):
+        for module in (owned_execution, storage, job_runtime, recovery, relay):
             patch.setattr(module, "database_session", database)
         patch.setattr(owned_execution, "get_settings", lambda: config)
         patch.setattr("app.workers.dispatch_outbox.dispatch", lambda **_: 1)
@@ -314,3 +317,90 @@ def verify_execution_races(engine, monkeypatch):
                 assert (job.status, reservation.state, entitlement.consumed, entitlement.reserved, project_row.status) == (
                     "FAILED", "processing", 0, 1, "created",
                 )
+
+        principal, pending = prepare()
+        attempts = race(
+            lambda: relay._reserve_attempt(pending.outbox_id, config),
+            lambda: relay._reserve_attempt(pending.outbox_id, config),
+        )
+        winners = [attempt for attempt in attempts if attempt is not None]
+        assert len(winners) == 1 and winners[0].number == 1
+        abandoned = winners[0]
+        with database() as session:
+            row = session.get(DispatchOutbox, pending.outbox_id)
+            row.next_attempt_at = authority.database_now(session) - timedelta(microseconds=1)
+        attempts = race(
+            lambda: relay._reserve_attempt(pending.outbox_id, config),
+            lambda: relay._reserve_attempt(pending.outbox_id, config),
+        )
+        winners = [attempt for attempt in attempts if attempt is not None]
+        assert len(winners) == 1 and winners[0].number == 2
+        attempt = winners[0]
+        relay._record_attempt(abandoned, "uncertain", config)
+        assert race(lambda: relay._record_attempt(attempt, "sent", config), lambda: revoke(pending)) == [None, True]
+        assert relay._reserve_attempt(pending.outbox_id, config) is None
+        with database() as session:
+            job = session.get(IngestionJob, pending.job_id)
+            outbox = session.get(DispatchOutbox, pending.outbox_id)
+            reservation = session.get(AnalysisReservation, pending.reservation_id)
+            assert (job.status, job.execution_generation, outbox.state, outbox.attempts, reservation.state) == (
+                "FAILED", 1, "closed", 2, "reserved",
+            )
+            assert session.scalar(select(ProviderOperation.id).where(
+                ProviderOperation.reservation_id == reservation.id,
+            )) is None
+
+        principal, identity = prepare()
+        handoff(principal, worker("extraction", identity))
+        interrupted = worker("index", identity)
+        original = owned_chunk(interrupted)
+        assert run(principal, interrupted, lambda: storage.publish_rag_index(identity.project_id, [original], []))
+        with database() as session:
+            job = session.get(IngestionJob, identity.job_id)
+            job.lease_expires_at = authority.database_now(session) - timedelta(microseconds=1)
+
+        results = race(
+            lambda: recovery.recover_job(identity.job_id, settings=config),
+            lambda: recovery.recover_job(identity.job_id, settings=config),
+        )
+        assert sorted(result.action for result in results) == ["index_requeued", "unchanged"]
+        recovered = worker("index", identity)
+        assert (recovered.generation, recovered.extraction_generation) == (interrupted.generation + 1, 1)
+        assert storage.get_rag_chunks(identity.project_id) == [original.model_dump()]
+        candidate = owned_chunk(recovered)
+        results = race(
+            lambda: run(principal, interrupted, lambda: storage.publish_rag_index(
+                identity.project_id, [original], [original.model_dump()],
+            )),
+            lambda: run(principal, recovered, lambda: storage.publish_rag_index(
+                identity.project_id, [candidate], [original.model_dump()],
+            )),
+        )
+        assert results == [False, True]
+        assert storage.get_rag_chunks(identity.project_id) == [candidate.model_dump()]
+        run(principal, recovered, lambda: job_runtime.transition_job(recovered.job_id, Status.INDEXING))
+        with database() as session:
+            job = session.get(IngestionJob, recovered.job_id)
+            job.lease_expires_at = authority.database_now(session) - timedelta(microseconds=1)
+        config.indexing_recovery_max_attempts = 1
+        def late_completion():
+            try:
+                run(principal, recovered, lambda: job_runtime.complete_indexed_job(
+                    recovered.job_id, recovered.project_id, Status.PARTIAL_READY,
+                ))
+            except HTTPException as exc:
+                assert exc.status_code == 409
+                return False
+            return True
+
+        closed, late = race(lambda: recovery.recover_job(identity.job_id, settings=config), late_completion)
+        assert closed.reason == "INDEX_RECOVERY_EXHAUSTED" and late is False
+        with database() as session:
+            job = session.get(IngestionJob, identity.job_id)
+            reservation = session.get(AnalysisReservation, identity.reservation_id)
+            entitlement = session.get(UserEntitlement, principal.user_id)
+            assert (job.status, job.retry_count, reservation.state, entitlement.reserved, entitlement.consumed) == (
+                "FAILED", 1, "processing", 1, 0,
+            )
+            assert session.get(ExtractionReceipt, (job.id, "content_1")).execution_generation == 1
+        assert storage.get_rag_chunks(identity.project_id) == [candidate.model_dump()]
