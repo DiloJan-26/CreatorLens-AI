@@ -15,6 +15,7 @@ from app.rag.index_compatibility import manifest_point_ids, point_payload, publi
 from app.schemas.ingestion import IngestionJobStatus as Status
 from app.services import execution_authority as authority
 from app.workers import job_runtime, owned_execution
+from tests.integration.execution_race_cases import assert_claim_invalidation_outcome
 from tests.unit.test_bounded_extraction import admit, owned, unclaimed  # noqa: F401
 
 
@@ -30,6 +31,48 @@ def local_boundaries(db_session, monkeypatch):
     for module in (storage, owned_execution, job_runtime, authority):
         monkeypatch.setattr(module, "database_session", database)
     monkeypatch.setattr("app.workers.dispatch_outbox.dispatch", lambda **_: 1)
+
+
+@pytest.mark.parametrize("first", ["invalidation", "claim"])
+def test_claim_and_invalidation_committed_orderings(db_session, unclaimed, local_boundaries, monkeypatch, first):
+    principal, project, reservation, job, config = unclaimed
+    identity = authority.ExecutionClaim(job.id, project, reservation.id, principal.user_id, "extraction", 0)
+    db_session.commit()
+    deadline = job.execution_deadline_at
+    now = authority.database_now(db_session)
+    monkeypatch.setattr(authority, "database_now", lambda _: now)
+    config.ingestion_extraction_lease_seconds = 120
+    monkeypatch.setattr(owned_execution, "get_settings", lambda: config)
+    callbacks = []
+
+    @owned_execution.owned_task("extraction")
+    def worker(_):
+        claim = authority.current_execution.get()
+        callbacks.append(claim)
+        return claim
+
+    def revoke():
+        result = authority.invalidate_execution(db_session, identity)
+        db_session.commit()
+        return result
+
+    if first == "invalidation":
+        invalidated = revoke()
+        started = worker(identity.job_id)
+        assert invalidated is True
+    else:
+        started = worker(identity.job_id)
+        db_session.commit()
+        invalidated = revoke()
+        assert invalidated is False
+        assert worker(identity.job_id) == {"status": "deduplicated"}
+    assert revoke() is False
+    db_session.expire_all()
+    stored = assert_claim_invalidation_outcome(db_session, identity, deadline, started, invalidated, callbacks)
+    if first == "claim":
+        assert authority._utc(stored.lease_expires_at) == min(
+            authority._utc(deadline), now + timedelta(seconds=120),
+        )
 
 
 def test_queue_exact_expiry_cannot_claim(db_session, unclaimed, monkeypatch, local_boundaries):

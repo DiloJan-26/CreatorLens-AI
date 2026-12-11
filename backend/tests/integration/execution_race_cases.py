@@ -11,7 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.access import current_principal
-from app.db.models.account import AnalysisReservation, BudgetAccount, DispatchOutbox, ProviderOperation, UserEntitlement
+from app.db.models.account import (
+    AnalysisReservation, BudgetAccount, DispatchOutbox, ProviderOperation, UsageEvent, UserEntitlement,
+)
 from app.db.models.ingestion_job import IngestionJob
 from app.db.models.project import Project
 from app.db.repositories import storage_repository as storage
@@ -25,6 +27,44 @@ from app.services import execution_authority as authority
 from app.workers import job_runtime, owned_execution
 from tests.unit.test_account_entitlements import account, project
 from tests.unit.test_bounded_extraction import URL, OTHER, settings
+
+
+def assert_claim_invalidation_outcome(session, identity, deadline, started, invalidated, callbacks):
+    job = session.get(IngestionJob, identity.job_id)
+    outbox = session.get(DispatchOutbox, identity.outbox_id)
+    reservation = session.get(AnalysisReservation, identity.reservation_id)
+    entitlement = session.get(UserEntitlement, identity.user_id)
+    assert type(invalidated) is bool
+    assert job.execution_generation == 1 and job.execution_deadline_at == deadline
+    assert (outbox.argument, outbox.reservation_id, outbox.task_name) == (
+        identity.job_id, identity.reservation_id, "creatorlens.ingest_project",
+    )
+    assert (reservation.job_id, reservation.project_id, reservation.user_id) == (
+        identity.job_id, identity.project_id, identity.user_id,
+    )
+    assert (entitlement.consumed, entitlement.reserved) == (0, 1)
+    assert session.get(BudgetAccount, identity.user_id).reserved_usd == 0
+    assert session.scalar(select(ProviderOperation.id).where(
+        ProviderOperation.reservation_id == identity.reservation_id,
+    )) is None
+    claim_events = session.scalars(select(UsageEvent).where(
+        UsageEvent.kind == "ingestion_claimed", UsageEvent.reference_id == identity.outbox_id,
+    )).all()
+
+    if invalidated is True:
+        assert started == {"status": "FAILED"}
+        assert callbacks == [] and claim_events == []
+        assert (job.status, outbox.state, reservation.state) == ("FAILED", "pending", "reserved")
+        assert job.lease_expires_at is None
+        assert job.error_code == "STALE_EXECUTION" and job.completed_at is not None
+    else:
+        expected = replace(identity, generation=1)
+        assert started == expected and callbacks == [expected]
+        assert len(claim_events) == 1 and claim_events[0].user_id == identity.user_id
+        assert (job.status, outbox.state, reservation.state) == ("EXTRACTING_METADATA", "claimed", "processing")
+        assert job.lease_expires_at is not None and job.lease_expires_at <= deadline
+        assert job.completed_at is None and job.error_code is None
+    return job
 
 
 def verify_execution_races(engine, monkeypatch):
@@ -57,7 +97,7 @@ def verify_execution_races(engine, monkeypatch):
         finally:
             current_principal.reset(token)
 
-    def race(left, right):
+    def race(left, right, *, normalize_rejections=True):
         barrier = Barrier(2)
 
         def compete(action):
@@ -65,6 +105,8 @@ def verify_execution_races(engine, monkeypatch):
             try:
                 return action()
             except (Reject, authority.ExecutionRejected):
+                if not normalize_rejections:
+                    raise
                 return False
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -106,19 +148,38 @@ def verify_execution_races(engine, monkeypatch):
             if phase == "extraction":
                 handoff(principal, claim)
 
-        _, identity = prepare()
-        started, invalidated = race(lambda: worker("extraction", identity), lambda: revoke(identity))
-        with database() as session:
-            job = session.get(IngestionJob, identity.job_id)
-            outbox = session.get(DispatchOutbox, identity.outbox_id)
-            reservation = session.get(AnalysisReservation, identity.reservation_id)
-            assert job.execution_generation == 1
-            if invalidated:
-                assert started is False
-                assert (job.status, outbox.state, reservation.state) == ("FAILED", "pending", "reserved")
+        for first in ("concurrent", "invalidation", "claim"):
+            _, identity = prepare()
+            with database() as session:
+                deadline = session.get(IngestionJob, identity.job_id).execution_deadline_at
+            callbacks = []
+
+            @owned_execution.owned_task("extraction")
+            def claim_and_record(_):
+                claim = authority.current_execution.get()
+                callbacks.append(claim)
+                return claim
+
+            if first == "concurrent":
+                started, invalidated = race(
+                    lambda: claim_and_record(identity.job_id), lambda: revoke(identity),
+                    normalize_rejections=False,
+                )
+            elif first == "invalidation":
+                invalidated = revoke(identity)
+                started = claim_and_record(identity.job_id)
+                assert invalidated is True
             else:
-                assert isinstance(started, authority.ExecutionClaim)
-                assert (job.status, outbox.state, reservation.state) == ("EXTRACTING_METADATA", "claimed", "processing")
+                started = claim_and_record(identity.job_id)
+                invalidated = revoke(identity)
+                assert invalidated is False
+            if invalidated is False:
+                assert claim_and_record(identity.job_id) == {"status": "deduplicated"}
+            assert revoke(identity) is False
+            with database() as session:
+                job = assert_claim_invalidation_outcome(session, identity, deadline, started, invalidated, callbacks)
+                if invalidated is False:
+                    assert authority.database_now(session) < job.lease_expires_at
 
         for boundary in ("provider", "source"):
             principal, identity = prepare()
