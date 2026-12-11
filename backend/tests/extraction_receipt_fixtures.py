@@ -1,5 +1,7 @@
 """Synthetic evidence accepted through the same SQL boundary as worker extraction."""
 
+from uuid import NAMESPACE_URL, UUID, uuid5
+
 from app.db.repositories import storage_repository as storage
 from app.models.rag import OwnedIndexChunk
 from app.models.video import TranscriptSegment, VideoExtractionResult, VideoMetadata
@@ -26,10 +28,12 @@ def persist_slot(project_id, slot="content_1", *, title="Fixture evidence", capt
 
 def owned_chunk(claim, slot="content_1"):
     source = storage.get_video_by_project_slot(claim.project_id, slot)
+    chunk_id = str(uuid5(NAMESPACE_URL, f"creatorlens-receipt-fixture:{claim.job_id}:{slot}"))
+    publication_id = claim.publication_id
     return OwnedIndexChunk(
-        chunk_id=f"{claim.job_id}-{slot[-1]}", project_id=claim.project_id, content_id=source["id"], slot=slot,
+        chunk_id=chunk_id, project_id=claim.project_id, content_id=source["id"], slot=slot,
         platform=source["platform"], source_type="metadata", chunk_index=0, text="Fixture evidence",
         content_hash=source["content_hash"],
         evidence_revision=source["transcript_evidence"]["revision"], citation_label="Fixture",
-        qdrant_point_id=f"{claim.publication_id}-{slot[-1]}", publication_id=claim.publication_id,
+        qdrant_point_id=str(uuid5(UUID(publication_id), chunk_id)), publication_id=publication_id,
     )

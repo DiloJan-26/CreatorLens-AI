@@ -2,11 +2,13 @@
 
 from dataclasses import replace
 from datetime import timedelta
+from uuid import UUID
 
 import pytest
 from celery.exceptions import Reject
 
 from app.db.models.account import BudgetAccount, DispatchOutbox, ProviderOperation
+from app.db.models.evidence_chunk import EvidenceChunk
 from app.db.repositories import storage_repository as storage
 from app.extraction import accounting
 from app.models.rag import OwnedIndexChunk
@@ -18,6 +20,18 @@ from app.workers import job_runtime, owned_execution
 from tests.extraction_receipt_fixtures import owned_chunk, persist_slot
 from tests.integration.execution_race_cases import assert_claim_invalidation_outcome
 from tests.unit.test_bounded_extraction import admit, owned, unclaimed  # noqa: F401
+
+
+def _assert_publication_identifiers(records):
+    fields = {"chunk_id": "id", "qdrant_point_id": "qdrant_point_id", "publication_id": "publication_id"}
+    columns = EvidenceChunk.__table__.columns
+    assert {field: {len(row[field]) for row in records} for field in fields} == {
+        field: {columns[column].type.length} for field, column in fields.items()
+    }
+    for field in fields:
+        assert all(str(UUID(row[field], version=5)) == row[field] for row in records)
+    for field in ("chunk_id", "qdrant_point_id"):
+        assert len({row[field] for row in records}) == len(records)
 
 
 @pytest.fixture
@@ -206,13 +220,28 @@ def test_sql_index_publication_requires_current_generation(db_session, owned, lo
     _, project, reservation, job, _ = owned
     move_to_index(db_session, job, reservation)
     current = authority.claim_phase(db_session, job, reservation, "index", owned[-1], f"index:{job.id}")
-    chunk = owned_chunk(current)
+    slots = ("content_1", "content_2")
+    chunks = [owned_chunk(current, slot) for slot in slots]
+    records = [chunk.model_dump() for chunk in chunks]
+    _assert_publication_identifiers(records)
+    assert [owned_chunk(current, slot) for slot in slots] == chunks
+    stale = replace(current, generation=current.generation - 1)
+    stale_chunks = [owned_chunk(stale, slot) for slot in slots]
+    assert [chunk.chunk_id for chunk in stale_chunks] == [chunk.chunk_id for chunk in chunks]
+    assert {chunk.qdrant_point_id for chunk in stale_chunks}.isdisjoint(chunk.qdrant_point_id for chunk in chunks)
     with authority.execution_scope(current):
-        assert storage.publish_rag_index(project, [chunk], [])
-    with authority.execution_scope(replace(current, generation=current.generation - 1)):
-        with pytest.raises(authority.ExecutionRejected):
-            storage.publish_rag_index(project, [], storage.get_rag_chunks(project))
-    assert storage.get_rag_chunks(project) == [chunk.model_dump()]
+        assert storage.publish_rag_index(project, chunks, [])
+        digest = job.index_publication_digest
+        assert digest and storage.get_rag_chunks(project) == records
+        unverified = chunks[0].model_copy(update={"qdrant_point_id": None})
+        with pytest.raises(authority.ExecutionRejected) as incomplete:
+            storage.publish_rag_index(project, [unverified, chunks[1]], records)
+        assert incomplete.value.failure.code == "EXECUTION_PUBLICATION_MISMATCH"
+        assert storage.get_rag_chunks(project) == records and job.index_publication_digest == digest
+    with authority.execution_scope(stale), pytest.raises(authority.ExecutionRejected) as rejected:
+        storage.publish_rag_index(project, stale_chunks, records)
+    assert rejected.value.failure.code == "STALE_EXECUTION"
+    assert storage.get_rag_chunks(project) == records and job.index_publication_digest == digest
 
 
 def test_index_lease_is_rechecked_after_project_lock(db_session, owned, local_boundaries, monkeypatch):
@@ -236,8 +265,8 @@ def test_late_vector_upsert_cannot_overwrite_newer_publication(offline_vector_in
     state = offline_vector_index
     assert indexing_service.index_project(state.project_id).status == "indexed"
     legacy = state.sql[:]
-    stale = authority.ExecutionClaim("old-job", state.project_id, "old-r", "owner", "index", 1)
-    current = authority.ExecutionClaim("new-job", state.project_id, "new-r", "owner", "index", 1)
+    current = authority.ExecutionClaim("fixture-job", state.project_id, "fixture-r", "owner", "index", 3)
+    stale = replace(current, generation=current.generation - 1)
 
     def publication(execution):
         chunks = [OwnedIndexChunk(**record, publication_id=execution.publication_id) for record in legacy]
@@ -248,6 +277,7 @@ def test_late_vector_upsert_cannot_overwrite_newer_publication(offline_vector_in
 
     current_chunks = publication(current)
     stale_chunks = publication(stale)
+    assert publication(current) == current_chunks
     assert {chunk.qdrant_point_id for chunk in current_chunks}.isdisjoint(chunk.qdrant_point_id for chunk in stale_chunks)
     qdrant_service.upsert_chunk_vectors(current_chunks, [[0.6, 0.8]] * len(current_chunks))
     state.sql[:] = [chunk.model_dump() for chunk in current_chunks]
@@ -272,6 +302,7 @@ def test_index_service_stages_owned_publication_and_preserves_legacy_links(offli
     claim = authority.ExecutionClaim("fixture-job", state.project_id, "fixture-r", "owner", "index", 2)
     with authority.execution_scope(claim):
         assert indexing_service.index_project(state.project_id).status == "indexed"
+    _assert_publication_identifiers(state.sql)
     assert {row["publication_id"] for row in state.sql} == {claim.publication_id}
     ids = set(published_point_ids(state.project_id, state.sql, state.snapshot, state.compatibility))
     assert ids and ids.isdisjoint(legacy_ids)
