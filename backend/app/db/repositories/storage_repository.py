@@ -1,21 +1,34 @@
+import logging
 from typing import Any
 
 from sqlalchemy import select
 
+from app.core.failures import Failure, OperationFailure
+from app.core.logging import report_failure
+from app.db.models.extraction_receipt import ExtractionReceipt
 from app.db.models.project import Project
 from app.db.models.content_item import ContentItem
 
 from app.db.repositories.chat_repository import ChatRepository
 from app.db.repositories.content_item_repository import ContentItemRepository
 from app.db.repositories.evidence_chunk_repository import EvidenceChunkRepository
+from app.db.repositories.extraction_receipt_repository import (
+    SLOTS, source_fingerprint, verified_publication_digest, verify_receipt, verify_receipts,
+)
 from app.db.repositories.metadata_repository import MetadataRepository
 from app.db.repositories.metric_source_repository import MetricSourceRepository
 from app.db.repositories.project_repository import ProjectRepository
 from app.db.repositories.transcript_repository import TranscriptRepository
 from app.db.session import database_session
 from app.models.rag import RagChunk
-from app.models.video import TranscriptSegment, VideoMetadata
-from app.services.execution_authority import check_live_deadline, current_execution, fence_write, reject
+from app.models.video import TranscriptSegment, VideoExtractionResult, VideoMetadata
+from app.services.execution_authority import (
+    ExecutionRejected, check_live_deadline, current_execution, database_now, fence, fence_write,
+    lock_execution_project, reject, require_execution,
+)
+
+
+logger = logging.getLogger(__name__)
 
 
 def init_db() -> None:
@@ -77,23 +90,98 @@ def upsert_video_metadata(
     content_slot = _content_slot(slot or metadata.slot or metadata.platform)
     with database_session() as session:
         fence_write(session, project_id, "metadata_persistence", "extraction")
-        content_repo = ContentItemRepository(session)
-        metadata_repo = MetadataRepository(session)
-        item = content_repo.upsert(
-            project_id=project_id,
-            slot=content_slot,
-            platform=metadata.platform,
-            url=metadata.url,
-            extraction_status=metadata.extraction_status,
-            transcript_available=metadata.transcript_available,
-            transcript_segment_count=metadata.transcript_segment_count,
-            normalized_url=normalized_url,
-        )
-        snapshot = metadata_repo.create_snapshot(
-            content_item=item,
-            metadata=metadata,
-        )
-        return metadata_repo.merge_record(content_repo.base_record(item), snapshot)
+        item, snapshot = _write_metadata(session, project_id, metadata, content_slot, normalized_url)
+        return MetadataRepository.merge_record(ContentItemRepository.base_record(item), snapshot)
+
+
+def _write_metadata(session, project_id, metadata, slot, normalized_url):
+    item = ContentItemRepository(session).upsert(
+        project_id=project_id,
+        slot=slot,
+        platform=metadata.platform,
+        url=metadata.url,
+        extraction_status=metadata.extraction_status,
+        transcript_available=metadata.transcript_available,
+        transcript_segment_count=metadata.transcript_segment_count,
+        normalized_url=normalized_url,
+    )
+    return item, MetadataRepository(session).create_snapshot(content_item=item, metadata=metadata)
+
+
+def persist_extraction_slot(
+    project_id: str,
+    slot: str,
+    result: VideoExtractionResult,
+    *,
+    normalized_url: str | None,
+    content_hash: str,
+    metadata_hash: str,
+    transcript_hash: str,
+    reused_cache: bool,
+) -> tuple[str, str]:
+    """Commit source evidence and its receipt together, after external work has finished."""
+    boundary = "source_snapshot"
+    claim = require_execution(boundary, "extraction")
+    if project_id != claim.project_id or slot not in SLOTS:
+        reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim, slot=slot)
+    metadata = result.metadata
+    stage = "source_lock"
+    try:
+        with database_session() as session:
+            job, _ = fence(session, claim, boundary)
+            project = lock_execution_project(session, claim, boundary)
+            check_live_deadline(session, job, claim, boundary)
+            if (metadata.slot, metadata.url, metadata.platform) != (
+                slot, getattr(project, f"{slot}_url"), getattr(project, f"{slot}_platform"),
+            ):
+                reject("EXTRACTION_SOURCE_IDENTITY_MISMATCH", boundary, claim, slot=slot)
+            if metadata.extraction_status not in {"ready", "partial"}:
+                reject("EXTRACTION_SOURCE_NOT_ACCEPTED", boundary, claim, slot=slot)
+            if session.get(ExtractionReceipt, (job.id, slot)) is not None:
+                item, _ = verify_receipt(session, claim, project, slot, boundary)
+                check_live_deadline(session, job, claim, boundary)
+                return item.id, item.extraction_status
+            content = ContentItemRepository(session)
+            previous = content.get_model_by_slot(project_id, slot)
+            if previous is not None and previous.content_hash != content_hash:
+                stage = "source_revision_invalidation"
+                EvidenceChunkRepository(session).replace(project_id, [])
+            stage = "metadata_persistence"
+            item, snapshot = _write_metadata(session, project_id, metadata, slot, normalized_url)
+            stage = "transcript_persistence"
+            TranscriptRepository(session).replace(
+                project_id=project_id, content_item_id=item.id, slot=slot,
+                platform=item.platform, segments=result.transcript_segments,
+            )
+            stage = "evidence_flags"
+            content.update_transcript_state(item.id, available=bool(result.transcript_segments),
+                                            count=len(result.transcript_segments))
+            stage = "cache_identity_persistence"
+            content.set_cache_identity(item.id, content_hash=content_hash, metadata_hash=metadata_hash,
+                                       transcript_hash=transcript_hash)
+            stage = "receipt_persistence"
+            fingerprint = source_fingerprint(session, item, snapshot)
+            if not fingerprint:
+                raise ValueError("Persisted evidence does not match the accepted transcript.")
+            session.add(ExtractionReceipt(
+                job_id=job.id, slot=slot, reservation_id=claim.reservation_id,
+                snapshot_id=snapshot.id, execution_generation=claim.generation,
+                source_fingerprint=fingerprint, reused_cache=reused_cache, created_at=database_now(session),
+            ))
+            session.flush()
+            check_live_deadline(session, job, claim, boundary)
+            saved = item.id, item.extraction_status
+            stage = "source_commit"
+        return saved
+    except ExecutionRejected:
+        raise
+    except Exception as exc:
+        failure = Failure("EXTRACTION_PERSISTENCE_FAILED", "extraction", stage,
+                          "The extracted evidence could not be saved.", retryable=False, slot=slot)
+        report_failure(logger, "extraction.source_transaction_failed", failure, exc,
+                       project_id=project_id, job_id=claim.job_id, reservation_id=claim.reservation_id,
+                       execution_generation=claim.generation, slot=slot)
+        raise OperationFailure(failure) from exc
 
 
 def get_cached_extraction(normalized_url: str) -> dict[str, Any] | None:
@@ -326,16 +414,32 @@ def publish_rag_index(
             for chunk in chunks
         ):
             reject("EXECUTION_PUBLICATION_MISMATCH", "sql_index_publication", claim)
-        locked_id = session.scalar(
-            select(Project.id).where(Project.id == project_id).with_for_update()
+        project = (
+            lock_execution_project(session, claim, "sql_index_publication") if claim is not None
+            else session.get(Project, project_id, with_for_update=True, populate_existing=True)
         )
         repository = EvidenceChunkRepository(session)
-        if locked_id is None or repository.list(project_id) != expected_records:
+        if project is None or repository.list(project_id) != expected_records:
             return False
         if job is not None:
+            accepted = verify_receipts(session, claim, project, "sql_index_publication")
             check_live_deadline(session, job, claim, "sql_index_publication")
         repository.replace(project_id, chunks)
+        if job is not None:
+            job.index_publication_digest = verified_publication_digest(session, claim, accepted, "sql_index_publication")
+            check_live_deadline(session, job, claim, "sql_index_publication")
         return True
+
+
+def verify_index_extraction(project_id: str) -> None:
+    claim = current_execution.get()
+    if claim is not None:
+        boundary = "index_snapshot"
+        with database_session() as session:
+            job = fence_write(session, project_id, boundary, "index")
+            project = lock_execution_project(session, claim, boundary)
+            verify_receipts(session, claim, project, boundary)
+            check_live_deadline(session, job, claim, boundary)
 
 
 def get_rag_chunks(

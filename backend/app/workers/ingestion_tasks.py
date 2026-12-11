@@ -9,7 +9,6 @@ from app.services.execution_authority import require_execution, reject
 from app.workers.celery_app import celery_app
 from app.workers.job_runtime import (
     retry_or_fail_job,
-    transition_job,
 )
 
 
@@ -35,9 +34,6 @@ def ingest_project_task(self, job_id: str) -> dict[str, str]:
         with diagnostic_scope(job_id=job_id, project_id=project_id,
                               task_id=getattr(self.request, "id", None)):
             extract_project_videos(project_id)
-        transition_job(job_id, IngestionJobStatus.EXTRACTING_TRANSCRIPT)
-        transition_job(job_id, IngestionJobStatus.CHUNKING)
-
         # The index worker builds from persisted sources and publishes only after verification.
         from app.workers.owned_execution import queue_index
         queue_index(execution.reservation_id, job_id)

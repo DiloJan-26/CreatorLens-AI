@@ -9,7 +9,7 @@ from app.extractors.facebook_extractor import extract_facebook_content
 from app.extractors.instagram_extractor import extract_instagram_video
 from app.extractors.youtube_extractor import extract_youtube_video
 from app.core.config import get_settings
-from app.services.execution_authority import ExecutionRejected
+from app.services.execution_authority import ExecutionRejected, current_execution
 from app.core.failures import Failure
 from app.core.logging import report_failure
 from app.services.evidence_quality import validate_extraction
@@ -308,7 +308,12 @@ def _extract_and_store_platform(
     extraction_result = None if refresh_evidence else _cached_extraction_result(normalized_url)
     if extraction_result is not None:
         from app.extraction.bounded_provider import compatible_cache
-        if not compatible_cache(extraction_result, get_settings()):
+        from app.extraction.policy import ExtractionSafetyError
+        try:
+            compatible = compatible_cache(extraction_result, get_settings())
+        except ExtractionSafetyError:
+            compatible = False
+        if not compatible or extraction_result.metadata.platform != platform:
             extraction_result = None
     cached_result_used = extraction_result is not None
 
@@ -339,6 +344,18 @@ def _extract_and_store_platform(
     extraction_result.metadata.transcript_evidence["raw_cache_reused"] = cached_result_used
     extraction_result.metadata.transcript_evidence["validated_cache_reused"] = (
         cached_result_used and extraction_result.metadata.transcript_evidence["status"] == "valid")
+    if current_execution.get() is not None:
+        from app.db.repositories.storage_repository import persist_extraction_slot
+        extraction_result.metadata.slot = slot  # type: ignore[assignment]
+        content_hash, metadata_hash, transcript_hash = _cache_hashes(extraction_result)
+        item_id, extraction_status = persist_extraction_slot(
+            project_id, slot, extraction_result, normalized_url=normalized_url,
+            content_hash=content_hash, metadata_hash=metadata_hash, transcript_hash=transcript_hash,
+            reused_cache=cached_result_used,
+        )
+        _observe_extraction_cache(project_id, slot, platform, item_id, cached_result_used)
+        return extraction_status
+
     stage = "source_revision_lookup"
     try:
         previous = get_video_by_project_slot(project_id, slot)
@@ -373,18 +390,7 @@ def _extract_and_store_platform(
             metadata_hash=metadata_hash,
             transcript_hash=transcript_hash,
         )
-        try:
-            update_content_cache_observation(
-                str(video_record["id"]),
-                extraction_cache_hit=cached_result_used,
-            )
-        except ExecutionRejected:
-            raise
-        except Exception as exc:
-            report_failure(logger, "extraction.cache_observation_failed", Failure(
-                "CACHE_TELEMETRY_FAILED", "extraction", "cache_observation",
-                "Optional extraction cache telemetry could not be recorded."),
-                exc, level=logging.WARNING, project_id=project_id, slot=slot, platform=platform)
+        _observe_extraction_cache(project_id, slot, platform, str(video_record["id"]), cached_result_used)
     except ExecutionRejected:
         raise
     except Exception as exc:
@@ -394,6 +400,18 @@ def _extract_and_store_platform(
         return "failed"
 
     return extraction_result.metadata.extraction_status
+
+
+def _observe_extraction_cache(project_id, slot, platform, item_id, cache_hit):
+    try:
+        update_content_cache_observation(item_id, extraction_cache_hit=cache_hit)
+    except ExecutionRejected:
+        raise
+    except Exception as exc:
+        report_failure(logger, "extraction.cache_observation_failed", Failure(
+            "CACHE_TELEMETRY_FAILED", "extraction", "cache_observation",
+            "Optional extraction cache telemetry could not be recorded."),
+            exc, level=logging.WARNING, project_id=project_id, slot=slot, platform=platform)
 
 
 def _normalized_cache_url(url: str) -> str | None:
@@ -456,6 +474,12 @@ def _cached_extraction_result(
             )
             return None
         result = validate_extraction(result)
+        if current_execution.get() is not None and (
+            cached.get("normalized_url") != normalized_url
+            or _normalized_cache_url(result.metadata.url) != normalized_url
+            or (stored_evidence and stored_evidence.get("revision") != result.metadata.transcript_evidence["revision"])
+        ):
+            return None
         if result.metadata.transcript_evidence["status"] in {"invalid", "unavailable"}:
             return None
         if not captured:

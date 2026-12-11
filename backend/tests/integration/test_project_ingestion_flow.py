@@ -12,11 +12,6 @@ def test_worker_pipeline_reaches_ready_without_runtime_services(monkeypatch) -> 
     project_statuses: list[str] = []
 
     monkeypatch.setattr(ingestion_tasks, "extract_project_videos", lambda *_: None)
-    monkeypatch.setattr(
-        ingestion_tasks,
-        "transition_job",
-        lambda _job_id, state: transitions.append(state),
-    )
     queued: list[tuple[str, str]] = []
     monkeypatch.setattr("app.workers.owned_execution.queue_index", lambda *args: queued.append(args))
 
@@ -25,12 +20,7 @@ def test_worker_pipeline_reaches_ready_without_runtime_services(monkeypatch) -> 
 
     assert extraction_result["status"] == IngestionJobStatus.CHUNKING.value
     assert queued == [("offline-reservation", "job-1")]
-    assert transitions == [
-        IngestionJobStatus.EXTRACTING_TRANSCRIPT,
-        IngestionJobStatus.CHUNKING,
-    ]
-
-    transitions.clear()
+    assert transitions == []
     monkeypatch.setattr(
         indexing_tasks,
         "index_project",

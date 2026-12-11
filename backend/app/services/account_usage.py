@@ -113,6 +113,12 @@ def complete_owned_analysis(session,principal,project_id,metrics_only):
         reservation=lock_job_reservation(session, job, principal.user_id, reservation_id=reservation.id)
         if reservation is None:
             raise HTTPException(409, "Analysis reservation no longer matches the completed job.")
+        if job.execution_deadline_at is not None and reservation.state in {"reserved", "processing"}:
+            from app.db.repositories.extraction_receipt_repository import verify_completion
+            from app.services.execution_authority import ExecutionClaim, lock_execution_project
+            claim = ExecutionClaim(job.id, project_id, reservation.id, principal.user_id, "index", job.execution_generation)
+            project = lock_execution_project(session, claim, "analysis_completion")
+            verify_completion(session, claim, job, project, job.status)
     else:
         session.refresh(reservation, with_for_update=True)
     session.refresh(project)
@@ -130,16 +136,12 @@ def complete_reserved_analysis(session, project, reservation, metrics_only):
     if project.status.lower() not in {"ready","partial_ready"} or len(items)!=2 or {item.slot for item in items}!={"content_1","content_2"} or any(item.extraction_status not in {"ready","partial"} for item in items):
         raise HTTPException(409,"Both content items must have usable evidence after ingestion.")
     from math import isfinite
-    from app.services.evidence_quality import EVIDENCE_POLICY_VERSION
+    from app.services.evidence_quality import has_usable_analysis_evidence
     snapshots={item.id:MetadataRepository(session).latest_for_item(item.id) for item in items}
     for item in items:
         snapshot=snapshots[item.id]
         raw=snapshot.raw_payload if snapshot else {}
-        views=raw.get("views")
-        confirmed_views=not isinstance(views,bool) and isinstance(views,(int,float)) and isfinite(views) and views>=0 and int(views)==views
-        evidence=raw.get("transcript_evidence") or {}
-        validated_transcript=bool(item.transcript_available and item.transcript_segment_count>0 and evidence.get("policy_version")==EVIDENCE_POLICY_VERSION and evidence.get("status") in {"valid","partial"})
-        if not confirmed_views and not validated_transcript:
+        if not has_usable_analysis_evidence(item, raw):
             raise HTTPException(409,"Each content needs usable validated transcript evidence or confirmed public views; a partial status alone cannot complete an analysis.")
     # Full completion now uses deterministic evidence; historical modes remain stored.
     # Retain the explicit metrics-only requirement for older clients.

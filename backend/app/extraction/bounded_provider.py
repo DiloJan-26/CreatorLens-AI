@@ -41,6 +41,10 @@ class SafePreSendFailure(ExtractionSafetyError):
     """Local connection-pool exhaustion before any request reached the provider."""
 
 
+class ConfirmedProviderRejection(ExtractionSafetyError):
+    """The provider refused the request and its response was durably recorded."""
+
+
 def request(project_id, slot, url, platform, operation):
     settings = get_settings()
     try:
@@ -77,17 +81,23 @@ def request(project_id, slot, url, platform, operation):
                 stage = "provider_response"
                 if response.status_code in {400, 401, 402, 403, 404, 429}:
                     stage = "provider_settlement"
-                    accounting.finish_current(identifier, "unavailable", response_status=response.status_code, latency_ms=round((time.monotonic()-started)*1000))
+                    if not accounting.finish_current(identifier, "unavailable", response_status=response.status_code, latency_ms=round((time.monotonic()-started)*1000)):
+                        raise ExtractionSafetyError("Late provider response requires reconciliation before evidence reuse.")
                     code = ("PROVIDER_ACCESS_DENIED" if provider_status in {401, 403}
                             else "PROVIDER_QUOTA_REJECTED" if provider_status in {402, 429}
                             else "PROVIDER_REJECTED")
-                    report_failure(logger, "extraction.provider_rejected", Failure(
+                    failure = Failure(
                         code, "extraction", "provider_response", "The evidence provider rejected the request.",
                         dispatch="sent", response_received=True, outcome="rejected", retryable=False,
                         provider="supadata", provider_status=provider_status, slot=slot,
-                        operation=operation, provider_operation_id=identifier), level=logging.WARNING,
+                        operation=operation, provider_operation_id=identifier)
+                    report_failure(logger, "extraction.provider_rejected", failure, level=logging.WARNING,
                         project_id=project_id)
-                    return None
+                    if operation == "metadata" or provider_status == 404:
+                        return None
+                    error = ConfirmedProviderRejection(failure.public_message)
+                    error.failure = failure
+                    raise error
                 if response.status_code not in {200, 206} or response.headers.get("content-encoding", "identity") != "identity":
                     raise ExtractionSafetyError("Unexpected provider response; reconciliation required.")
                 chunks, size = [], 0
@@ -99,6 +109,12 @@ def request(project_id, slot, url, platform, operation):
                 payload = json.loads(b"".join(chunks))
                 if not isinstance(payload, dict) or payload.get("jobId"):
                     raise ExtractionSafetyError("Unexpected or asynchronous provider outcome; no polling or paid replay.")
+                if operation == "native_transcript":
+                    content = payload.get("content")
+                    if not isinstance(content, (list, str)) or (
+                        isinstance(content, list) and content and not _segments_from_payload(payload)
+                    ):
+                        raise ExtractionSafetyError("Provider returned a malformed caption payload.")
                 duration = None
                 if operation == "metadata":
                     if payload.get("platform") != platform or payload.get("type") != "video" or input_url(payload.get("url"), platform, settings) != url:
@@ -114,6 +130,8 @@ def request(project_id, slot, url, platform, operation):
                 if not accounting.finish_current(identifier, "completed", response_status=response.status_code, verified_duration=duration, latency_ms=round((time.monotonic()-started)*1000)):
                     raise ExtractionSafetyError("Late provider response requires reconciliation before evidence reuse.")
                 return payload
+    except ConfirmedProviderRejection:
+        raise
     except httpx.PoolTimeout as exc:
         accounting.finish_current(identifier, "safe_failure", latency_ms=round((time.monotonic()-started)*1000))
         error = SafePreSendFailure("Local request pool unavailable before send.")

@@ -38,7 +38,8 @@ def index_project(project_id: str) -> IndexProjectResponse:
     chunks: list[RagChunk] = []
     stage = "source_snapshot"
     try:
-        checkpoint(project_id, "index_snapshot", "index")
+        from app.db.repositories.storage_repository import verify_index_extraction
+        verify_index_extraction(project_id)
         previous = get_rag_chunks(project_id)
         source_snapshot = read_source_snapshot(project_id)
         stage = "embedding_compatibility"

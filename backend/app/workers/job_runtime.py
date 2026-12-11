@@ -9,7 +9,7 @@ from app.core.config import get_settings
 from app.core.failures import Failure, classify_failure
 from app.core.logging import report_failure
 from app.db.models.account import ACTIVE_STATES, DispatchOutbox, ProviderOperation
-from app.db.models.project import Project
+from app.db.repositories.extraction_receipt_repository import verify_completion
 from app.db.repositories.job_repository import (
     InvalidIngestionJobTransitionError, JobRepository, report_terminal_job,
 )
@@ -24,7 +24,7 @@ from app.services.account_usage import (
     complete_reserved_analysis, lock_entitlement, lock_job_reservation, settle,
 )
 from app.services.execution_authority import (
-    ExecutionRejected, check_live_deadline, current_execution, fence, reject, require_execution,
+    ExecutionRejected, check_live_deadline, current_execution, fence, lock_execution_project, reject, require_execution,
     validate_locked_execution,
 )
 
@@ -53,7 +53,7 @@ def transition_job(job_id: str, target: IngestionJobStatus) -> None:
     if claim.job_id != job_id:
         reject("EXECUTION_OWNERSHIP_MISMATCH", "job_transition", claim)
     targets = {
-        "extraction": {IngestionJobStatus.EXTRACTING_TRANSCRIPT, IngestionJobStatus.CHUNKING},
+        "extraction": {IngestionJobStatus.EXTRACTING_TRANSCRIPT},
         "index": {IngestionJobStatus.INDEXING},
     }
     if target not in targets[claim.phase]:
@@ -84,7 +84,7 @@ def _locked_reservation(session, job, user_id, boundary, phase=None):
         if (claim.job_id, claim.project_id, claim.user_id) != (job.id, job.project_id, user_id):
             reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim)
         reservation = validate_locked_execution(session, claim, job, boundary, allow_review=boundary == "job_failure")
-        session.scalar(select(Project.id).where(Project.id == job.project_id).with_for_update())
+        lock_execution_project(session, claim, boundary)
         check_live_deadline(session, job, claim, boundary)
         return reservation
     # Historical internal terminal recording only. Worker delivery cannot claim these jobs.
@@ -124,6 +124,10 @@ def complete_indexed_job(job_id: str, project_id: str, target: IngestionJobStatu
             reservation_id = reservation.id
             if reservation.state not in {"reserved", "processing"}:
                 raise HTTPException(409, "Unresolved analysis cannot complete automatically.")
+            claim = current_execution.get()
+            if claim is not None:
+                verify_completion(session, claim, job, project, target)
+                check_live_deadline(session, job, claim, "job_completion")
             JobRepository(session).transition(job_id, target)
             job.lease_expires_at = None
             ProjectRepository(session).update_status(project_id, target.value.lower())

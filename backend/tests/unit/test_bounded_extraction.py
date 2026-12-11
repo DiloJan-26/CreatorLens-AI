@@ -393,11 +393,19 @@ def test_compatible_cache_avoids_provider_requests(db_session,owned,monkeypatch)
     monkeypatch.setattr(service,"get_settings",lambda:owned[-1])
     monkeypatch.setattr(service,"_cached_extraction_result",lambda url:result)
     monkeypatch.setattr(service,"_extract_url",lambda **kwargs:pytest.fail("Cache hit must not invoke a provider."))
-    monkeypatch.setattr(service,"get_video_by_project_slot",lambda *args:None)
-    monkeypatch.setattr(service,"upsert_video_metadata",lambda **kwargs:{"id":"synthetic-content-id"})
-    for name in ("replace_transcript_segments","update_content_cache_identity","update_content_cache_observation"):
-        monkeypatch.setattr(service,name,lambda *args,**kwargs:None)
+    from app.db.models.extraction_receipt import ExtractionReceipt
+    from app.db.repositories import storage_repository as storage
+
+    @contextmanager
+    def database():
+        with db_session.begin_nested():
+            yield db_session
+
+    monkeypatch.setattr(storage, "database_session", database)
+    monkeypatch.setattr(service, "update_content_cache_observation", storage.update_content_cache_observation)
     assert service._extract_and_store_platform(owned[1],"content_1","youtube",URL)=="partial"
+    receipt = db_session.get(ExtractionReceipt, (owned[3].id, "content_1"))
+    assert receipt.reused_cache and receipt.reservation_id == owned[2].id
     assert db_session.scalar(select(func.count()).select_from(ProviderOperation))==0
 
 
@@ -411,7 +419,7 @@ def test_additive_migration_renders_postgresql_sql_and_one_head():
     from alembic.operations import Operations
     root=Path(__file__).parents[2]
     config=Config(str(root/"alembic.ini"));config.set_main_option("script_location",str(root/"alembic"))
-    assert ScriptDirectory.from_config(config).get_heads()==["20261210_0015"]
+    assert ScriptDirectory.from_config(config).get_heads()==["20261211_0016"]
     spec=importlib.util.spec_from_file_location("extraction_revision",root/"alembic/versions/20261114_0013_extraction_accounting.py")
     revision=importlib.util.module_from_spec(spec);spec.loader.exec_module(revision)
     output=StringIO()

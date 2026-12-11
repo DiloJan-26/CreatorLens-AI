@@ -3,6 +3,7 @@ from app.db.models.semantic_snapshot import SemanticSnapshot
 from app.db.models.chat import ChatCitation, ChatMessage, ChatSession
 from app.db.models.content_item import ContentItem
 from app.db.models.evidence_chunk import EvidenceChunk
+from app.db.models.extraction_receipt import ExtractionReceipt
 from app.db.models.evaluation import (
     EvaluationCase,
     EvaluationDataset,
@@ -24,6 +25,7 @@ __all__ = [
     "ChatSession",
     "ContentItem",
     "EvidenceChunk",
+    "ExtractionReceipt",
     "EvaluationCase",
     "EvaluationDataset",
     "EvaluationResult",

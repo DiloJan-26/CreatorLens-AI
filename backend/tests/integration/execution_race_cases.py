@@ -7,6 +7,7 @@ from decimal import Decimal
 from threading import Barrier
 
 from celery.exceptions import Reject
+from app.core.failures import OperationFailure
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,12 +20,12 @@ from app.db.models.project import Project
 from app.db.repositories import storage_repository as storage
 from app.db.repositories.job_repository import JobRepository
 from app.extraction import accounting
-from app.models.rag import OwnedIndexChunk
-from app.models.video import VideoMetadata
+from app.db.models.extraction_receipt import ExtractionReceipt
 from app.schemas.ingestion import IngestionJobStatus as Status
 from app.services.account_usage import reserve
 from app.services import execution_authority as authority
 from app.workers import job_runtime, owned_execution
+from tests.extraction_receipt_fixtures import owned_chunk, persist_slot
 from tests.unit.test_account_entitlements import account, project
 from tests.unit.test_bounded_extraction import URL, OTHER, settings
 
@@ -115,12 +116,19 @@ def verify_execution_races(engine, monkeypatch):
     def worker(phase, identity):
         return owned_execution.owned_task(phase)(lambda _: authority.current_execution.get())(identity.job_id)
 
-    def handoff(principal, claim):
+    def prepare_receipts(principal, claim):
         def write():
-            job_runtime.transition_job(claim.job_id, Status.EXTRACTING_TRANSCRIPT)
-            job_runtime.transition_job(claim.job_id, Status.CHUNKING)
-            owned_execution.queue_index(claim.reservation_id, claim.job_id)
+            persist_slot(claim.project_id, "content_1")
+            persist_slot(claim.project_id, "content_2")
         run(principal, claim, write)
+
+    def queue(principal, claim):
+        run(principal, claim, lambda: owned_execution.queue_index(claim.reservation_id, claim.job_id))
+        return True
+
+    def handoff(principal, claim):
+        prepare_receipts(principal, claim)
+        queue(principal, claim)
 
     def revoke(claim):
         with database() as session:
@@ -190,9 +198,7 @@ def verify_execution_races(engine, monkeypatch):
                     with database() as session:
                         return accounting.admit(session, principal, live.project_id, "content_1", URL, "youtube",
                                                 "metadata", settings=config, rate=False)
-                return storage.upsert_video_metadata(live.project_id, VideoMetadata(
-                    platform="youtube", slot="content_1", url=URL, views=12,
-                ))
+                return persist_slot(live.project_id, captions=True)
 
             result, invalidated = race(lambda: run(principal, live, write), lambda: revoke(live))
             assert invalidated
@@ -208,27 +214,74 @@ def verify_execution_races(engine, monkeypatch):
                     assert session.get(BudgetAccount, principal.user_id).reserved_usd == (Decimal(".01") if result else 0)
                 else:
                     assert bool(storage.get_video_by_project_slot(live.project_id, "content_1")) == bool(result)
+                    receipt = session.get(ExtractionReceipt, (live.job_id, "content_1"))
+                    assert bool(receipt) == bool(result)
+                    if receipt:
+                        assert receipt.reservation_id == live.reservation_id
+                        assert receipt.execution_generation == live.generation
+                    assert session.scalar(select(ProviderOperation.id).where(
+                        ProviderOperation.reservation_id == live.reservation_id,
+                    )) is None
+
+        for contender in ("invalidation", "handoff", "incomplete_handoff"):
+            principal, identity = prepare()
+            live = worker("extraction", identity)
+            identifier = f"index:{live.job_id}"
+            if contender == "incomplete_handoff":
+                run(principal, live, lambda: persist_slot(live.project_id))
+                callbacks = []
+                index = owned_execution.owned_task("index")(lambda _: callbacks.append(live.job_id))
+
+                def incomplete_handoff():
+                    try:
+                        queue(principal, live)
+                    except OperationFailure as exc:
+                        assert exc.failure.code == "EXTRACTION_RECEIPT_MISSING"
+                        return False
+                    raise AssertionError("Incomplete source evidence produced an indexing handoff.")
+
+                assert race(incomplete_handoff, lambda: index(live.job_id)) == [False, False]
+                assert callbacks == []
+                with database() as session:
+                    job = session.get(IngestionJob, live.job_id)
+                    assert job.status == "EXTRACTING_METADATA" and job.lease_expires_at is not None
+                    assert session.get(DispatchOutbox, identifier) is None and job.execution_generation == 1
+                continue
+            prepare_receipts(principal, live)
+            compete = (lambda: revoke(live)) if contender == "invalidation" else (lambda: queue(principal, live))
+            queued, other = race(lambda: queue(principal, live), compete)
+            with database() as session:
+                job = session.get(IngestionJob, live.job_id)
+                outbox = session.get(DispatchOutbox, identifier)
+                reservation = session.get(AnalysisReservation, live.reservation_id)
+                entitlement = session.get(UserEntitlement, principal.user_id)
+                assert reservation.state == "processing" and job.lease_expires_at is None
+                assert (entitlement.reserved, entitlement.consumed) == (1, 0)
+                assert session.scalar(select(ProviderOperation.id).where(
+                    ProviderOperation.reservation_id == reservation.id,
+                )) is None
+                if contender == "invalidation":
+                    assert other and bool(outbox) == queued
+                    assert job.status == "FAILED" and job.execution_generation == 2
+                else:
+                    assert (queued, other) in {(True, False), (False, True)}
+                    assert job.status == "CHUNKING" and job.execution_generation == 1
+                if outbox:
+                    assert (outbox.id, outbox.argument, outbox.reservation_id, outbox.state) == (
+                        identifier, job.id, reservation.id, "pending",
+                    )
 
         principal, identity = prepare()
         handoff(principal, worker("extraction", identity))
         live = worker("index", identity)
 
         def publish(as_claim):
-            chunk = OwnedIndexChunk(
-                chunk_id=f"chunk-{as_claim.generation}", project_id=live.project_id,
-                platform="youtube", source_type="metadata", chunk_index=0, text="Fixture",
-                content_hash="fixture", citation_label="Fixture", qdrant_point_id=f"point-{as_claim.generation}",
-                publication_id=as_claim.publication_id,
-            )
+            chunk = owned_chunk(as_claim)
             return run(principal, as_claim, lambda: storage.publish_rag_index(live.project_id, [chunk], []))
 
         assert race(lambda: publish(live), lambda: publish(replace(live, generation=live.generation - 1))) == [True, False]
         assert [row["publication_id"] for row in storage.get_rag_chunks(live.project_id)] == [live.publication_id]
 
-        for slot, url in (("content_1", URL), ("content_2", OTHER)):
-            storage.upsert_video_metadata(live.project_id, VideoMetadata(
-                platform="youtube", slot=slot, url=url, views=12, extraction_status="partial",
-            ))
         run(principal, live, lambda: job_runtime.transition_job(live.job_id, Status.INDEXING))
 
         def complete():

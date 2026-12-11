@@ -15,6 +15,7 @@ from app.rag.index_compatibility import manifest_point_ids, point_payload, publi
 from app.schemas.ingestion import IngestionJobStatus as Status
 from app.services import execution_authority as authority
 from app.workers import job_runtime, owned_execution
+from tests.extraction_receipt_fixtures import owned_chunk, persist_slot
 from tests.integration.execution_race_cases import assert_claim_invalidation_outcome
 from tests.unit.test_bounded_extraction import admit, owned, unclaimed  # noqa: F401
 
@@ -114,8 +115,8 @@ def test_claim_requires_correct_phase_and_durable_outbox(db_session, unclaimed, 
 
 
 def move_to_index(db_session, job, reservation):
-    for stage in (Status.EXTRACTING_TRANSCRIPT, Status.CHUNKING):
-        job_runtime.transition_job(job.id, stage)
+    persist_slot(job.project_id, "content_1")
+    persist_slot(job.project_id, "content_2")
     owned_execution.queue_index(reservation.id, job.id)
     return db_session.get(DispatchOutbox, f"index:{job.id}")
 
@@ -205,11 +206,7 @@ def test_sql_index_publication_requires_current_generation(db_session, owned, lo
     _, project, reservation, job, _ = owned
     move_to_index(db_session, job, reservation)
     current = authority.claim_phase(db_session, job, reservation, "index", owned[-1], f"index:{job.id}")
-    chunk = OwnedIndexChunk(
-        chunk_id="fixture", project_id=project, platform="youtube", source_type="metadata",
-        chunk_index=0, text="Evidence", content_hash="fixture", citation_label="Metadata",
-        qdrant_point_id="current-point", publication_id=current.publication_id,
-    )
+    chunk = owned_chunk(current)
     with authority.execution_scope(current):
         assert storage.publish_rag_index(project, [chunk], [])
     with authority.execution_scope(replace(current, generation=current.generation - 1)):
@@ -222,11 +219,7 @@ def test_index_lease_is_rechecked_after_project_lock(db_session, owned, local_bo
     _, project, reservation, job, _ = owned
     move_to_index(db_session, job, reservation)
     claim = authority.claim_phase(db_session, job, reservation, "index", owned[-1], f"index:{job.id}")
-    chunk = OwnedIndexChunk(
-        chunk_id="fixture", project_id=project, platform="youtube", source_type="metadata",
-        chunk_index=0, text="Evidence", content_hash="fixture", citation_label="Metadata",
-        qdrant_point_id="fixture-point", publication_id=claim.publication_id,
-    )
+    chunk = owned_chunk(claim)
     expired = authority._utc(job.lease_expires_at)
     readings = iter((expired - timedelta(microseconds=1), expired))
     monkeypatch.setattr(authority, "database_now", lambda _: next(readings))
@@ -275,6 +268,7 @@ def test_index_service_stages_owned_publication_and_preserves_legacy_links(offli
     checks = []
     # This service test supplies a fake execution database. SQL fencing is exercised separately.
     monkeypatch.setattr(indexing_service, "checkpoint", lambda project, boundary, phase: checks.append(boundary))
+    monkeypatch.setattr(storage, "verify_index_extraction", lambda project: checks.append("index_snapshot"))
     claim = authority.ExecutionClaim("fixture-job", state.project_id, "fixture-r", "owner", "index", 2)
     with authority.execution_scope(claim):
         assert indexing_service.index_project(state.project_id).status == "indexed"

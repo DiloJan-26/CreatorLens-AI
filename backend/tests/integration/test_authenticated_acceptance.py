@@ -109,7 +109,16 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     monkeypatch.setattr(ingestion_tasks, "extract_project_videos", work)
     assert ingestion_tasks.ingest_project_task.run(job_id)["status"]=="CHUNKING"
     from types import SimpleNamespace
-    monkeypatch.setattr(indexing_tasks,"index_project",lambda *a,**k:SimpleNamespace(status="indexed",total_chunks=4,message=None))
+    from app.services.execution_authority import current_execution
+    from tests.extraction_receipt_fixtures import owned_chunk
+
+    def index_with_isolated_vectors(project_id):
+        claim = current_execution.get()
+        chunks = [owned_chunk(claim, slot) for slot in ("content_1", "content_2")]
+        assert storage.publish_rag_index(project_id, chunks, [])
+        return SimpleNamespace(status="indexed", total_chunks=len(chunks), message=None)
+
+    monkeypatch.setattr(indexing_tasks, "index_project", index_with_isolated_vectors)
     assert indexing_tasks.index_project_task.run(job_id)["status"]=="PARTIAL_READY"
     assert indexing_tasks.index_project_task.run(job_id)["status"]=="PARTIAL_READY" and observed==[ids[0]]
     usage_after_index=client.get("/api/account",headers=headers[0]).json()["usage"]

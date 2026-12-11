@@ -1,4 +1,5 @@
 from pathlib import Path
+from io import StringIO
 
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -10,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 def test_execution_migration_adds_authority_without_attributing_legacy_records():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
-    assert scripts.get_heads() == ["20261210_0015"]
+    assert scripts.get_heads() == ["20261211_0016"]
     revision = scripts.get_revision("20261210_0015")
     assert revision.down_revision == "20261115_0014"
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -46,4 +47,49 @@ def test_execution_migration_adds_authority_without_attributing_legacy_records()
         assert connection.execute(text("SELECT status, completed_at FROM ingestion_jobs WHERE id = 'legacy-terminal'")).one() == (
             "READY", "historical",
         )
+    engine.dispose()
+
+
+def test_receipt_migration_preserves_historical_evidence_without_backfill():
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
+    revision = scripts.get_revision("head")
+    assert (revision.revision, revision.down_revision) == ("20261211_0016", "20261210_0015")
+    sql = StringIO()
+    postgres = MigrationContext.configure(dialect_name="postgresql", opts={"as_sql": True, "output_buffer": sql})
+    with Operations.context(postgres):
+        revision.module.upgrade()
+        revision.module.downgrade()
+    assert "CREATE TABLE extraction_receipts" in sql.getvalue()
+    assert "ADD COLUMN index_publication_digest VARCHAR(64)" in sql.getvalue()
+    assert "DROP TABLE extraction_receipts" in sql.getvalue()
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.execute(text("PRAGMA foreign_keys=ON"))
+        connection.execute(text("CREATE TABLE ingestion_jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL)"))
+        connection.execute(text("CREATE TABLE analysis_reservations (id TEXT PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE metadata_snapshots (id TEXT PRIMARY KEY)"))
+        connection.execute(text("INSERT INTO ingestion_jobs VALUES ('historic-job', 'READY')"))
+        connection.execute(text("INSERT INTO analysis_reservations VALUES ('reservation')"))
+        connection.execute(text("INSERT INTO metadata_snapshots VALUES ('snapshot')"))
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.upgrade()
+        assert connection.execute(text("SELECT COUNT(*) FROM extraction_receipts")).scalar_one() == 0
+        assert connection.execute(text("SELECT index_publication_digest FROM ingestion_jobs")).scalar_one() is None
+        insert = text(
+            "INSERT INTO extraction_receipts VALUES (:job, :slot, 'reservation', 'snapshot', "
+            ":generation, 'fingerprint', false, CURRENT_TIMESTAMP)"
+        )
+        connection.execute(insert, {"job": "historic-job", "slot": "content_1", "generation": 1})
+        for job, slot, generation in [
+            ("historic-job", "content_1", 1), ("unknown-job", "content_1", 1),
+            ("historic-job", "wrong-slot", 1), ("historic-job", "content_2", 0),
+        ]:
+            with pytest.raises(IntegrityError), connection.begin_nested():
+                connection.execute(insert, {"job": job, "slot": slot, "generation": generation})
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.downgrade()
+        assert not inspect(connection).has_table("extraction_receipts")
+        assert connection.execute(text("SELECT * FROM ingestion_jobs")).one() == ("historic-job", "READY")
+        assert connection.execute(text("SELECT id FROM metadata_snapshots")).scalar_one() == "snapshot"
+        assert connection.execute(text("SELECT id FROM analysis_reservations")).scalar_one() == "reservation"
     engine.dispose()

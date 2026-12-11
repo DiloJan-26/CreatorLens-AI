@@ -105,8 +105,29 @@ def test_two_slot_bounded_ingestion_persistence_and_metrics_completion(db_sessio
             with execution_scope(execution):
                 project_service.extract_project_videos(project)
             assert len(transport_calls)==4, "Compatible persisted evidence must not cause another provider call."
-        # Simulated terminal indexing state; no real vector service is contacted.
+        # A terminal flag without this job's publication cannot consume a credit.
         job.status="PARTIAL_READY";job.lease_expires_at=None;db_session.flush()
+        with pytest.raises(HTTPException, match="no longer authorized"):
+            account_usage.complete_owned_analysis(db_session,principal,project,True)
+        assert reservation.state == "processing"
+
+        # The older API remains idempotent after an owned worker completes successfully.
+        from app.schemas.ingestion import IngestionJobStatus as Status
+        from app.workers import job_runtime, owned_execution
+        from tests.extraction_receipt_fixtures import owned_chunk
+
+        for module in (job_runtime, owned_execution):
+            monkeypatch.setattr(module, "database_session", database)
+        monkeypatch.setattr("app.workers.dispatch_outbox.dispatch", lambda **_: 1)
+        job.status = Status.EXTRACTING_METADATA
+        job.lease_expires_at = job.execution_deadline_at
+        with execution_scope(execution):
+            owned_execution.queue_index(reservation.id, job.id)
+        index = claim_phase(db_session, job, reservation, "index", s, f"index:{job.id}")
+        with execution_scope(index):
+            assert storage.publish_rag_index(project, [owned_chunk(index, slot) for slot in ("content_1", "content_2")], [])
+            job_runtime.transition_job(job.id, Status.INDEXING)
+            job_runtime.complete_indexed_job(job.id, project, Status.PARTIAL_READY)
         account_usage.complete_owned_analysis(db_session,principal,project,True)
         assert account_usage.balance(db_session,principal.user_id)=={"granted":5,"completed":1,"reserved":0,"available":4}
         assert all(op.provider_details["actual_billed_cost_usd"] is None for op in operations)

@@ -1,8 +1,9 @@
 """Reload authoritative ownership before work; no JWT/user ID in task payloads."""
 from functools import wraps
+from dataclasses import replace
 import logging
 
-from app.core.failures import Failure, classify_failure
+from app.core.failures import Failure, OperationFailure, classify_failure
 from app.core.logging import diagnostic_scope, report_failure
 from uuid import uuid4
 from celery.exceptions import Reject
@@ -14,12 +15,14 @@ from app.db.models.account import AppUser,DispatchOutbox
 from app.db.models.ingestion_job import IngestionJob
 from app.db.models.project import Project
 from app.db.models.semantic_snapshot import SemanticSnapshot
+from app.db.repositories.extraction_receipt_repository import verify_receipts
 from app.db.repositories.job_repository import JobRepository, report_terminal_job
-from app.schemas.ingestion import TERMINAL_JOB_STATUSES
+from app.schemas.ingestion import IngestionJobStatus, TERMINAL_JOB_STATUSES
 from app.services.account_usage import lock_entitlement, lock_job_reservation
 from app.services.provider_admission import admit,finish,operation_scope
 from app.services.execution_authority import (
-    ExecutionRejected, claim_phase, execution_scope, fence, require_execution, reject,
+    ExecutionRejected, check_live_deadline, claim_phase, execution_scope, fence,
+    lock_execution_project, require_execution, reject,
 )
 
 
@@ -103,20 +106,52 @@ def owned_task(kind):
     return decorate
 
 
-def queue_index(reservation,job_id):
-    identifier="index:"+job_id
-    with database_session() as session:
-        execution = require_execution("index_handoff", "extraction")
-        if (job_id, reservation) != (execution.job_id, execution.reservation_id):
-            reject("EXECUTION_OWNERSHIP_MISMATCH", "index_handoff", execution)
-        job, _ = fence(session, execution, "index_handoff")
-        if job.status != "CHUNKING":
-            reject("EXECUTION_PHASE_MISMATCH", "index_handoff", execution)
-        if session.get(DispatchOutbox,identifier) is None:
-            session.add(DispatchOutbox(id=identifier,reservation_id=reservation,task_name="creatorlens.index_project",argument=job_id,state="pending"))
-        else:
-            reject("EXECUTION_OUTBOX_MISMATCH", "index_handoff", execution)
-        # The extraction lease cannot authorize any more writes after handoff.
-        job.lease_expires_at = None
+def queue_index(reservation, job_id):
+    boundary = "index_handoff"
+    execution = require_execution(boundary, "extraction")
+    if (job_id, reservation) != (execution.job_id, execution.reservation_id):
+        reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, execution)
+    identifier = f"index:{job_id}"
+    stage = "handoff_verification"
+    try:
+        with database_session() as session:
+            job, _ = fence(session, execution, boundary)
+            project = lock_execution_project(session, execution, boundary)
+            verify_receipts(session, execution, project, boundary)
+            if session.get(DispatchOutbox, identifier) is not None:
+                reject("EXECUTION_OUTBOX_MISMATCH", boundary, execution)
+            if job.status not in {IngestionJobStatus.EXTRACTING_METADATA, IngestionJobStatus.EXTRACTING_TRANSCRIPT}:
+                reject("EXECUTION_PHASE_MISMATCH", boundary, execution)
+            stage = "handoff_phase_transition"
+            repository = JobRepository(session)
+            if job.status == IngestionJobStatus.EXTRACTING_METADATA:
+                repository.transition(job_id, IngestionJobStatus.EXTRACTING_TRANSCRIPT)
+            repository.transition(job_id, IngestionJobStatus.CHUNKING)
+            stage = "handoff_outbox_persistence"
+            session.add(DispatchOutbox(id=identifier, reservation_id=reservation, task_name="creatorlens.index_project",
+                                       argument=job_id, state="pending"))
+            session.flush()
+            stage = "handoff_lease_relinquishment"
+            check_live_deadline(session, job, execution, boundary)
+            job.lease_expires_at = None
+            session.flush()
+            stage = "handoff_commit"
+    except ExecutionRejected as exc:
+        if exc.failure.code.startswith("EXTRACTION_RECEIPT_"):
+            raise OperationFailure(replace(
+                exc.failure, public_message="The current analysis does not have verified evidence for both videos.",
+            )) from exc
+        raise
+    except Exception as exc:
+        failure = Failure("INDEX_HANDOFF_PERSISTENCE_FAILED", "execution", stage,
+                          "Evidence indexing could not be queued.", retryable=False)
+        report_failure(logger, "execution.index_handoff_transaction_failed", failure, exc,
+                       job_id=job_id, project_id=execution.project_id, reservation_id=reservation,
+                       outbox_id=identifier, execution_generation=execution.generation)
+        raise OperationFailure(failure) from exc
+    report_failure(logger, "execution.index_handoff_committed", Failure(
+        "INDEX_HANDOFF_COMMITTED", "execution", boundary, "Index handoff committed."),
+        level=logging.INFO, job_id=job_id, project_id=execution.project_id, reservation_id=reservation,
+        outbox_id=identifier, execution_generation=execution.generation)
     from app.workers.dispatch_outbox import dispatch
     dispatch(only_id=identifier)

@@ -54,4 +54,5 @@ class IngestionJob(Base):
     execution_generation: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     execution_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    index_publication_digest: Mapped[str | None] = mapped_column(String(64))
 

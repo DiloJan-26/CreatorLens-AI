@@ -93,7 +93,7 @@ def initialize_deadlines(session, job: IngestionJob, settings) -> None:
     )
 
 
-def reject(code: str, boundary: str, claim: ExecutionClaim | None = None) -> None:
+def reject(code: str, boundary: str, claim: ExecutionClaim | None = None, **context) -> None:
     failure = Failure(
         code, "execution", boundary, "The analysis execution is no longer authorized for this operation.",
         dispatch="not_sent" if boundary.startswith("provider_") else None, retryable=False,
@@ -103,7 +103,7 @@ def reject(code: str, boundary: str, claim: ExecutionClaim | None = None) -> Non
         "outbox_id": claim.outbox_id, "execution_phase": claim.phase, "execution_generation": claim.generation,
     } if claim else {})
     report_failure(logger, "execution.authority_rejected", failure,
-                   level=logging.INFO if code == "DUPLICATE_EXECUTION_CLAIM" else logging.WARNING, **fields)
+                   level=logging.INFO if code == "DUPLICATE_EXECUTION_CLAIM" else logging.WARNING, **fields, **context)
     raise ExecutionRejected(failure)
 
 
@@ -152,6 +152,9 @@ def claim_phase(session, job, reservation, phase: Phase, settings, delivery_id: 
         if (job.status != Status.CHUNKING or job.execution_generation < 1 or job.lease_expires_at is not None
                 or not ingested or ingested.state != "claimed" or reservation.state != "processing"):
             reject("EXECUTION_PHASE_MISMATCH", boundary, claim)
+        from app.db.repositories.extraction_receipt_repository import verify_receipts
+        project = lock_execution_project(session, claim, boundary)
+        verify_receipts(session, claim, project, boundary)
         target, duration = Status.EMBEDDING, "ingestion_index_lease_seconds"
     now = database_now(session)
     if phase == "extraction" and now >= _utc(job.lease_expires_at):
@@ -166,6 +169,13 @@ def claim_phase(session, job, reservation, phase: Phase, settings, delivery_id: 
     outbox.state = "claimed"
     event(session, claim.user_id, "ingestion_claimed" if phase == "extraction" else "index_claimed", outbox.id)
     return claim
+
+
+def lock_execution_project(session, claim: ExecutionClaim, boundary: str) -> Project:
+    project = session.get(Project, claim.project_id, with_for_update=True, populate_existing=True)
+    if project is None or project.owner_user_id != claim.user_id:
+        reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim)
+    return project
 
 
 def lock_execution_job(session, claim: ExecutionClaim, boundary: str) -> IngestionJob:
