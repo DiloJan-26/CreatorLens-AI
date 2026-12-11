@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from app.extraction import youtube_enrichment as enrichment
-from tests.unit.test_bounded_extraction import owned  # reuse isolated ownership fixture
+from tests.unit.test_bounded_extraction import owned, unclaimed  # noqa: F401
 
 
 def setup(owned,db_session,monkeypatch,handler,**overrides):

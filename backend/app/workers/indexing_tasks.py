@@ -4,16 +4,15 @@ import logging
 from app.core.logging import diagnostic_scope
 
 from app.rag.indexing_service import index_project
+from app.services.execution_authority import require_execution, reject
 from app.schemas.ingestion import IngestionJobStatus
 from app.services.storage_compat_service import (
     list_video_records,
 )
 from app.workers.celery_app import celery_app
 from app.workers.job_runtime import (
-    job_context,
     complete_indexed_job,
     retry_or_fail_job,
-    start_or_restart_job,
     transition_job,
 )
 
@@ -54,27 +53,11 @@ def completion_status_for_content(
 )
 @owned_task("index")
 def index_project_task(self, job_id: str) -> dict[str, str]:
-    from app.core.access import require_principal
-    require_principal()
-    project_id, current = job_context(job_id)
-    if current in {
-        IngestionJobStatus.READY,
-        IngestionJobStatus.PARTIAL_READY,
-        IngestionJobStatus.FAILED,
-    }:
-        logger.info(
-            "Ignoring duplicate terminal indexing delivery job_id=%s "
-            "project_id=%s status=%s",
-            job_id,
-            project_id,
-            current.value,
-        )
-        return {"job_id": job_id, "status": current.value}
-
+    execution = require_execution("index_worker", "index")
+    if execution.job_id != job_id:
+        reject("EXECUTION_OWNERSHIP_MISMATCH", "index_worker", execution)
+    project_id = execution.project_id
     try:
-        if not start_or_restart_job(job_id, IngestionJobStatus.EMBEDDING):
-            return {"job_id": job_id, "status": job_context(job_id)[1].value}
-
         logger.info(
             "Worker embedding/indexing started job_id=%s project_id=%s",
             job_id,

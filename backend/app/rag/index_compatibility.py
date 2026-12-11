@@ -143,7 +143,8 @@ def published_point_ids(
     snapshot: SourceSnapshot,
     compatibility: IndexCompatibility,
 ) -> list[str]:
-    if not records or not all(snapshot.owns(row, project_id) and compatibility.matches(row) for row in records):
+    if (not records or len({row.get("publication_id") for row in records}) != 1
+            or not all(snapshot.owns(row, project_id) and compatibility.matches(row) for row in records)):
         return []
     ids = manifest_point_ids(records, snapshot)
     if len(ids) != len(records) or any(row.get("qdrant_point_id") != ids[row["chunk_id"]] for row in records):

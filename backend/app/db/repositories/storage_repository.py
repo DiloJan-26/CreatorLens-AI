@@ -3,6 +3,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.db.models.project import Project
+from app.db.models.content_item import ContentItem
 
 from app.db.repositories.chat_repository import ChatRepository
 from app.db.repositories.content_item_repository import ContentItemRepository
@@ -14,6 +15,7 @@ from app.db.repositories.transcript_repository import TranscriptRepository
 from app.db.session import database_session
 from app.models.rag import RagChunk
 from app.models.video import TranscriptSegment, VideoMetadata
+from app.services.execution_authority import check_live_deadline, current_execution, fence_write, reject
 
 
 def init_db() -> None:
@@ -49,6 +51,10 @@ def create_project_record(
 
 def update_project_status(project_id: str, status: str) -> None:
     with database_session() as session:
+        job = fence_write(session, project_id, "project_status", "extraction")
+        if job is not None:
+            session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+            check_live_deadline(session, job, current_execution.get(), "project_status")
         ProjectRepository(session).update_status(project_id, status)
 
 
@@ -70,6 +76,7 @@ def upsert_video_metadata(
 ) -> dict[str, Any]:
     content_slot = _content_slot(slot or metadata.slot or metadata.platform)
     with database_session() as session:
+        fence_write(session, project_id, "metadata_persistence", "extraction")
         content_repo = ContentItemRepository(session)
         metadata_repo = MetadataRepository(session)
         item = content_repo.upsert(
@@ -119,6 +126,7 @@ def update_content_cache_identity(
     transcript_hash: str,
 ) -> None:
     with database_session() as session:
+        _fence_content_item(session, content_item_id, "cache_identity")
         ContentItemRepository(session).set_cache_identity(
             content_item_id,
             content_hash=content_hash,
@@ -134,6 +142,7 @@ def update_content_cache_observation(
     embedding_reused: bool | None = None,
 ) -> None:
     with database_session() as session:
+        _fence_content_item(session, content_item_id, "cache_observation")
         ContentItemRepository(session).set_cache_observation(
             content_item_id,
             extraction_cache_hit=extraction_cache_hit,
@@ -147,10 +156,20 @@ def update_project_embedding_observation(
     embedding_reused: bool,
 ) -> None:
     with database_session() as session:
+        fence_write(session, project_id, "embedding_observation", "index")
         ContentItemRepository(session).set_project_embedding_observation(
             project_id,
             embedding_reused=embedding_reused,
         )
+
+
+def _fence_content_item(session, content_item_id: str, boundary: str) -> None:
+    claim = current_execution.get()
+    if claim is not None:
+        item = session.get(ContentItem, content_item_id, populate_existing=True)
+        if item is None or item.project_id != claim.project_id:
+            reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim)
+        fence_write(session, item.project_id, boundary, "extraction")
 
 
 def get_video_by_project_platform(
@@ -202,6 +221,12 @@ def replace_transcript_segments(
 ) -> None:
     content_slot = _content_slot(slot or platform)
     with database_session() as session:
+        fence_write(session, project_id, "transcript_persistence", "extraction")
+        claim = current_execution.get()
+        if claim is not None:
+            item = session.get(ContentItem, video_id, populate_existing=True)
+            if item is None or (item.project_id, item.slot, item.platform) != (project_id, content_slot, platform):
+                reject("EXECUTION_OWNERSHIP_MISMATCH", "transcript_persistence", claim)
         TranscriptRepository(session).replace(
             project_id=project_id,
             content_item_id=video_id,
@@ -279,7 +304,13 @@ def get_transcript_segments(
 
 def replace_rag_chunks(project_id: str, chunks: list[RagChunk]) -> None:
     with database_session() as session:
+        job = fence_write(session, project_id, "chunk_persistence")
+        claim = current_execution.get()
+        if claim is not None and any(chunk.qdrant_point_id is not None for chunk in chunks):
+            reject("EXECUTION_PUBLICATION_MISMATCH", "chunk_persistence", claim)
         session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+        if job is not None:
+            check_live_deadline(session, job, claim, "chunk_persistence")
         EvidenceChunkRepository(session).replace(project_id, chunks)
 
 
@@ -288,12 +319,21 @@ def publish_rag_index(
 ) -> bool:
     """Compare and publish all verified links under the project's SQL lock."""
     with database_session() as session:
+        job = fence_write(session, project_id, "sql_index_publication", "index")
+        claim = current_execution.get()
+        if claim is not None and any(
+            chunk.project_id != project_id or getattr(chunk, "publication_id", None) != claim.publication_id
+            for chunk in chunks
+        ):
+            reject("EXECUTION_PUBLICATION_MISMATCH", "sql_index_publication", claim)
         locked_id = session.scalar(
             select(Project.id).where(Project.id == project_id).with_for_update()
         )
         repository = EvidenceChunkRepository(session)
         if locked_id is None or repository.list(project_id) != expected_records:
             return False
+        if job is not None:
+            check_live_deadline(session, job, claim, "sql_index_publication")
         repository.replace(project_id, chunks)
         return True
 
@@ -310,6 +350,9 @@ def get_rag_chunks(
 def update_rag_chunk_qdrant_point_id(
     chunk_id: str, qdrant_point_id: str
 ) -> None:
+    claim = current_execution.get()
+    if claim is not None:
+        reject("EXECUTION_PUBLICATION_MISMATCH", "single_index_link", claim)
     with database_session() as session:
         EvidenceChunkRepository(session).update_qdrant_point_id(
             chunk_id, qdrant_point_id
@@ -375,6 +418,7 @@ def save_chat_citations(
 
 def upsert_metric_source_record(**kwargs: Any) -> dict[str, Any]:
     with database_session() as session:
+        fence_write(session, kwargs["project_id"], "metric_source_persistence", "extraction")
         return MetricSourceRepository(session).upsert(**kwargs)
 
 

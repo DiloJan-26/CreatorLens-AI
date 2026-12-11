@@ -3,13 +3,14 @@ import logging
 from app.core.config import get_settings
 from app.core.failures import Failure, classify_failure
 from app.core.logging import report_failure
-from app.models.rag import IndexProjectResponse, RagChunk
+from app.models.rag import IndexProjectResponse, OwnedIndexChunk, RagChunk
 from app.rag.chunk_builder import build_project_chunks
 from app.rag.index_compatibility import (
     ChunkRecord, IndexCompatibility, manifest_point_ids, point_payload,
     read_source_snapshot,
 )
 from app.services.embedding_service import EmbeddingInputError, embed_texts, validate_embedding_inputs
+from app.services.execution_authority import ExecutionRejected, checkpoint, current_execution
 from app.services.hash_service import hash_chunk
 from app.services.qdrant_service import (
     QdrantCollectionError, QdrantConfigurationError, ensure_qdrant_collection,
@@ -37,6 +38,7 @@ def index_project(project_id: str) -> IndexProjectResponse:
     chunks: list[RagChunk] = []
     stage = "source_snapshot"
     try:
+        checkpoint(project_id, "index_snapshot", "index")
         previous = get_rag_chunks(project_id)
         source_snapshot = read_source_snapshot(project_id)
         stage = "embedding_compatibility"
@@ -61,6 +63,9 @@ def index_project(project_id: str) -> IndexProjectResponse:
                 "embedding_model_version": compatibility.version,
             }))
 
+        execution = current_execution.get()
+        if execution is not None:
+            chunks = [OwnedIndexChunk(**chunk.model_dump(), publication_id=execution.publication_id) for chunk in chunks]
         point_ids = manifest_point_ids([point_payload(chunk) for chunk in chunks], source_snapshot)
         for chunk in chunks:
             chunk.qdrant_point_id = point_ids[chunk.chunk_id]
@@ -80,6 +85,8 @@ def index_project(project_id: str) -> IndexProjectResponse:
             cached = _cached_vectors(project_id, previous, compatibility)
             to_embed = [chunk for chunk in missing if _cache_key(chunk.model_dump()) not in cached]
             stage = "embedding_inference"
+            if to_embed:
+                checkpoint(project_id, stage, "index")
             generated = embed_texts([chunk.text for chunk in to_embed]) if to_embed else []
             if len(generated) != len(to_embed) or not all(valid_vector(v, compatibility.dimension) for v in generated):
                 return _failed_response(project_id, chunks, "Embedding service returned no usable vectors.")
@@ -90,6 +97,7 @@ def index_project(project_id: str) -> IndexProjectResponse:
                 for chunk in missing
             ]
             stage = "vector_upsert"
+            checkpoint(project_id, stage, "index")
             upsert_chunk_vectors(missing, vectors)
             stage = "vector_readback"
             verified.update(read_compatible_vectors([chunk.model_dump() for chunk in missing], compatibility))
@@ -115,6 +123,8 @@ def index_project(project_id: str) -> IndexProjectResponse:
             _log_index_failure(project_id, "INDEX_SOURCE_CHANGED", "post_publication_freshness")
             return _failed_response(project_id, chunks, "Source evidence changed during publication. Retry indexing.")
 
+    except ExecutionRejected:
+        raise
     except (EmbeddingInputError, QdrantCollectionError, QdrantConfigurationError) as exc:
         code = ("EMBEDDING_INPUT_INVALID" if isinstance(exc, EmbeddingInputError)
                 else "INDEX_INCOMPATIBLE" if isinstance(exc, QdrantCollectionError)

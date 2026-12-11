@@ -38,9 +38,22 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             legacy_user=str(uuid4())
             connection.execute(text("INSERT INTO app_users (id,status,role,created_at,updated_at) VALUES (:id,'active','user',now(),now())"),{"id":legacy_user})
             connection.execute(text("INSERT INTO user_entitlements (user_id,granted,consumed,reserved) VALUES (:id,5,2,0)"),{"id":legacy_user})
+            connection.commit();command.upgrade(config,"20261115_0014")
+            historical_job = str(uuid4())
+            connection.execute(text(
+                "INSERT INTO ingestion_jobs (id,project_id,status,retry_count,created_at,updated_at,completed_at) "
+                "VALUES (:job,:project,'READY',2,now(),now(),now())"
+            ), {"job": historical_job, "project": historical})
             connection.commit();command.upgrade(config,"head")
             assert tuple(connection.execute(text("SELECT granted,consumed,reserved FROM user_entitlements WHERE user_id=:id"),{"id":legacy_user}).one())==(5,2,0)
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261115_0014"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261210_0015"
+            assert connection.execute(text(
+                "SELECT status,retry_count,execution_generation,lease_expires_at,execution_deadline_at "
+                "FROM ingestion_jobs WHERE id=:job"
+            ), {"job": historical_job}).one() == ("READY", 2, 0, None, None)
+            connection.commit();command.downgrade(config,"20261115_0014")
+            assert "execution_generation" not in {column["name"] for column in inspect(connection).get_columns("ingestion_jobs")}
+            connection.commit();command.upgrade(config,"head")
             assert connection.execute(text("SELECT owner_user_id FROM projects WHERE id=:id"),{"id":historical}).scalar() is None
             assert connection.execute(text("SELECT COUNT(*) FROM llm_runs WHERE id=:id AND project_id IS NULL"),{"id":diagnostic_id}).scalar()==1
             assert inspect(connection).has_table("semantic_snapshots") and inspect(connection).has_table("cost_events")
@@ -86,6 +99,8 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             _verify_configured_grants_and_parallel_admission(scoped,monkeypatch)
             _verify_automatic_completion_race(scoped,monkeypatch)
             _verify_conflicting_terminal_transitions(scoped,monkeypatch)
+            from tests.integration.execution_race_cases import verify_execution_races
+            verify_execution_races(scoped, monkeypatch)
             _verify_evaluation_publication_race(scoped,monkeypatch)
             _verify_index_publication_race(scoped, project, monkeypatch)
         finally:scoped.dispose()
@@ -105,6 +120,8 @@ def _verify_extraction_admission_race(engine,principal,project_id,monkeypatch):
     from app.db.models.project import Project
     from app.db.repositories.job_repository import JobRepository
     from app.extraction import accounting,policy
+    from app.core.access import current_principal
+    from app.services.execution_authority import claim_phase, execution_scope, initialize_deadlines
     s=SimpleNamespace(provider_emergency_stop=False,
         extraction_max_concurrent_operations=1,extraction_max_video_seconds=300,
         extraction_max_url_bytes=2048,extraction_max_response_bytes=16384,
@@ -115,20 +132,25 @@ def _verify_extraction_admission_race(engine,principal,project_id,monkeypatch):
         provider_operation_ceiling_usd=".01",user_budget_usd="1",global_budget_usd="10")
     monkeypatch.setattr(accounting,"configuration",lambda settings:policy.configuration(settings))
     monkeypatch.setattr(policy,"observed_price",lambda *args:None)
+    monkeypatch.setattr("app.services.provider_admission.paid_configuration", lambda *_: Decimal(".01"))
     with Session(engine) as session,session.begin():
         project=session.get(Project,project_id)
         project.content_1_url="https://www.youtube.com/watch?v=bounded_one"
         project.content_2_url="https://www.youtube.com/watch?v=bounded_two"
         reservation=session.scalar(select(AnalysisReservation).where(AnalysisReservation.project_id==project_id))
         job=JobRepository(session).create(project_id);reservation.job_id=job.id
-        session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="claimed"))
+        initialize_deadlines(session, job, s)
+        session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"))
+        execution = claim_phase(session, job, reservation, "extraction", s, job.id)
     barrier=Barrier(2)
     def admit(_):
+        token = current_principal.set(principal)
         try:
-            with Session(engine) as session,session.begin():
+            with execution_scope(execution), Session(engine) as session,session.begin():
                 barrier.wait(timeout=10)
                 return accounting.admit(session,principal,project_id,"content_1","https://www.youtube.com/watch?v=bounded_one","youtube","metadata",settings=s,rate=False)
         except HTTPException as exc:return exc.status_code
+        finally:current_principal.reset(token)
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(admit,[1,2]))
     assert sum(isinstance(result,str) for result in results)==1 and 409 in results
     with Session(engine) as session:

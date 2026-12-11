@@ -11,8 +11,11 @@ from app.core.access import owned_project, require_principal
 from app.core.config import get_settings
 from app.core.request_limits import enforce_rate
 from app.db.session import database_session
-from app.db.models.account import AppUser, UserEntitlement, BudgetAccount, ProviderOperation, AnalysisReservation, DispatchOutbox
-from app.services.account_usage import latest_reservation, event
+from app.db.models.account import BudgetAccount, ProviderOperation, AnalysisReservation
+from app.services.account_usage import event
+from app.services.execution_authority import (
+    check_live_deadline, fence, lock_execution_job, reject, require_execution, validate_locked_execution,
+)
 from app.extraction.policy import configuration, input_url, source_key, SLOTS, POLICY_VERSION, SUPPORTED_PLATFORMS, ExtractionSafetyError
 
 
@@ -38,15 +41,10 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
     if input_url(expected, getattr(project, slot + "_platform"), settings) != normalized:
         raise extraction_denial(409, "Extraction source does not match the admitted content slot.", "EXTRACTION_SOURCE_MISMATCH")
     budgets = [session.scalar(select(BudgetAccount).where(BudgetAccount.id == key).with_for_update()) for key in ("global", principal.user_id)]
-    entitlement = session.scalar(select(UserEntitlement).where(UserEntitlement.user_id == principal.user_id).with_for_update())
-    user = session.get(AppUser, principal.user_id, populate_existing=True)
-    reservation = latest_reservation(session, project_id)
-    if not user or user.status != "active" or not entitlement or not reservation or reservation.user_id != principal.user_id or reservation.state not in {"reserved", "processing"}:
-        raise extraction_denial(409, "Active owned analysis admission required.", "INVALID_RESERVATION")
-    # A task must have claimed this exact durable outbox; an API call cannot borrow its reservation.
-    outbox = session.get(DispatchOutbox, reservation.job_id) if reservation.job_id else None
-    if not outbox or outbox.state != "claimed" or outbox.reservation_id != reservation.id:
-        raise extraction_denial(409, "Only authoritative claimed ingestion work can invoke extraction.", "INVALID_WORKER_CLAIM")
+    execution = require_execution("provider_admission", "extraction")
+    if (execution.project_id, execution.user_id) != (project_id, principal.user_id):
+        reject("EXECUTION_OWNERSHIP_MISMATCH", "provider_admission", execution)
+    job, reservation = fence(session, execution, "provider_admission")
     kind = "extraction_metadata" if operation == "metadata" else "extraction"
     previous = session.scalars(select(ProviderOperation).where(ProviderOperation.reservation_id == reservation.id, ProviderOperation.kind == kind, ProviderOperation.slot == slot).order_by(ProviderOperation.attempt)).all()
     maximum = setting_value(settings,'extraction_metadata_attempts_per_slot') if operation == "metadata" else setting_value(settings,'extraction_transcript_attempts_per_slot')
@@ -75,6 +73,7 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
         raise extraction_denial(403, "Known extraction price exceeds the configured operation ceiling.", "EXTRACTION_PRICE_CEILING")
     if any(b is None for b in budgets) or budgets[0].reserved_usd + ceiling > Decimal(settings.global_budget_usd) or budgets[1].reserved_usd + ceiling > Decimal(settings.user_budget_usd):
         raise extraction_denial(403, "Estimated USD spending allowance exhausted.", "EXTRACTION_BUDGET_EXHAUSTED")
+    check_live_deadline(session, job, execution, "provider_admission")
     for budget in budgets:
         budget.reserved_usd += ceiling
     attempt = len(previous) + 1
@@ -85,7 +84,7 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
                    estimated_cost_usd=price["allocated_unit_usd"] if price else None,
                    actual_billed_cost_usd=None, reported_usage=None, estimated_quantity=1,
                    cost_status="bounded_prepaid_estimate" if price else "pricing_unavailable",
-                   settlement="reserved", provider_request_id=None)
+                   settlement="reserved", provider_request_id=None, execution_generation=execution.generation)
     row = ProviderOperation(id=str(uuid4()), reservation_id=reservation.id, project_id=project_id,
                             user_id=principal.user_id, kind=kind, slot=slot, attempt=attempt,
                             state="admitted", ceiling_usd=ceiling, operation_key=operation_key,
@@ -97,14 +96,20 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
 
 
 def claim(session, operation_id, principal):
-    row = session.scalar(select(ProviderOperation).where(ProviderOperation.id == operation_id).with_for_update())
-    if not row or row.user_id != principal.user_id:
+    execution = require_execution("provider_dispatch", "extraction")
+    if execution.user_id != principal.user_id:
         raise ExtractionSafetyError("Provider operation is not owned by this worker.")
-    owned_project(session, row.project_id, principal)
-    user = session.get(AppUser, row.user_id, populate_existing=True)
-    reservation = session.get(AnalysisReservation, row.reservation_id, populate_existing=True)
-    if not user or user.status != "active" or reservation.state not in {"reserved", "processing"} or row.state != "admitted":
+    job = lock_execution_job(session, execution, "provider_dispatch")
+    row = session.scalar(select(ProviderOperation).where(
+        ProviderOperation.id == operation_id,
+        ProviderOperation.reservation_id == execution.reservation_id,
+        ProviderOperation.project_id == execution.project_id,
+        ProviderOperation.user_id == execution.user_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if (not row or row.state != "admitted"
+            or (row.provider_details or {}).get("execution_generation") != execution.generation):
         raise ExtractionSafetyError("Provider work is revoked, duplicate or requires reconciliation.")
+    reservation = validate_locked_execution(session, execution, job, "provider_dispatch")
     row.state = "running"
     event(session, row.user_id, "extraction_started", row.id)
     bind_diagnostics(job_id=reservation.job_id, reservation_id=row.reservation_id)

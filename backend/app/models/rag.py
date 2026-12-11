@@ -50,6 +50,12 @@ class RagChunk(BaseModel):
     embedding_model_version: str | None = None
 
 
+class OwnedIndexChunk(RagChunk):
+    """Internal point namespace for a fenced worker's staged publication."""
+
+    publication_id: str
+
+
 class ContentChunkCount(BaseModel):
     slot: str | None = None
     label: str

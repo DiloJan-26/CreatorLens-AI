@@ -115,9 +115,20 @@ def test_durable_outbox_survives_broker_failure(db_session,monkeypatch,caplog):
 def test_worker_reloads_owner_account_and_reservation(db_session,monkeypatch):
     from app.workers import owned_execution as worker
     from app.db.repositories.job_repository import JobRepository
+    from app.services.execution_authority import initialize_deadlines
     from celery.exceptions import Reject
     a,p,r,s=setup(db_session,monkeypatch)
-    job=JobRepository(db_session).create(p);r.job_id=job.id;db_session.flush()
+    job = JobRepository(db_session).create(p)
+    initialize_deadlines(db_session, job, s)
+    job.status, job.execution_generation, job.lease_expires_at = "CHUNKING", 1, None
+    r.job_id, r.state = job.id, "processing"
+    db_session.add_all([
+        DispatchOutbox(id=job.id, reservation_id=r.id, task_name="creatorlens.ingest_project",
+                       argument=job.id, state="claimed"),
+        DispatchOutbox(id=f"index:{job.id}", reservation_id=r.id, task_name="creatorlens.index_project",
+                       argument=job.id, state="sent"),
+    ])
+    db_session.flush()
     @contextmanager
     def database():yield db_session
     monkeypatch.setattr(worker,"database_session",database);monkeypatch.setattr(worker,"get_settings",lambda:s)

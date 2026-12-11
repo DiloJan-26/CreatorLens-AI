@@ -6,6 +6,7 @@ from app.db.models.project import Project
 from app.db.repositories.job_repository import JobRepository
 from app.schemas.ingestion import TERMINAL_JOB_STATUSES
 from app.services.account_usage import event, lock_entitlement
+from app.services.execution_authority import database_now
 
 
 def mark_uncertain_operations(session,*,now=None,after_seconds=None,limit=None):
@@ -52,6 +53,9 @@ def mark_uncertain_operations(session,*,now=None,after_seconds=None,limit=None):
         job = _lock_linked_job(session, outbox.reservation_id)
         if not job or job.id != outbox.id or session.get(DispatchOutbox, "index:" + outbox.id):
             continue
+        lease = job.lease_expires_at
+        if lease is not None and database_now(session) < (lease if lease.tzinfo else lease.replace(tzinfo=UTC)):
+            continue
         reservation = _lock_active_reservation(session, outbox.reservation_id, claim.user_id, job.project_id, job)
         if not reservation or reservation.state != "processing":
             continue
@@ -84,4 +88,5 @@ def _lock_active_reservation(session, reservation_id, user_id, project_id, job):
 
 
 def _fail_stalled_ingestion(session,reservation):
-    JobRepository(session).fail(reservation.job_id,error_code="NEEDS_RECONCILIATION",error_message="Stalled extraction requires provider/worker review; no automatic paid replay or credit refund.")
+    job = JobRepository(session).fail(reservation.job_id,error_code="NEEDS_RECONCILIATION",error_message="Stalled extraction requires provider/worker review; no automatic paid replay or credit refund.")
+    job.lease_expires_at = None

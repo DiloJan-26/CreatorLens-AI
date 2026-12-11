@@ -38,4 +38,5 @@ class EvidenceChunk(Base):
     embedding_model_version: Mapped[str | None] = mapped_column(String(128))
     citation_label: Mapped[str] = mapped_column(Text, nullable=False)
     qdrant_point_id: Mapped[str | None] = mapped_column(String(36))
+    publication_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

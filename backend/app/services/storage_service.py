@@ -1479,6 +1479,10 @@ def get_project_detail_record(project_id: str) -> dict[str, Any] | None:
 
 
 def _connect() -> sqlite3.Connection:
+    from app.services.execution_authority import current_execution, reject
+    claim = current_execution.get()
+    if claim is not None:
+        reject("EXECUTION_STORAGE_UNAVAILABLE", "legacy_storage", claim)
     connection = sqlite3.connect(SQLITE_DB_PATH)
     connection.row_factory = sqlite3.Row
     return connection

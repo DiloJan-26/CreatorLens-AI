@@ -15,6 +15,7 @@ from app.db.repositories.project_repository import ProjectRepository
 from app.db.repositories.job_repository import JobRepository
 from app.db.repositories import storage_repository as storage
 from app.services import project_service,metric_source_service,account_usage
+from app.services.execution_authority import claim_phase, execution_scope, initialize_deadlines
 from app.extraction import accounting,bounded_provider,policy
 
 
@@ -42,6 +43,7 @@ def test_two_slot_bounded_ingestion_persistence_and_metrics_completion(db_sessio
     monkeypatch.setattr(bounded_provider,"get_settings",lambda:s)
     monkeypatch.setattr(bounded_provider,"enforce_provider_rate",lambda settings:None)
     monkeypatch.setattr(project_service,"get_settings",lambda:s)
+    monkeypatch.setattr("app.services.provider_admission.paid_configuration", lambda *_: Decimal(".01"))
     original=policy.configuration
     for module in (accounting,bounded_provider):monkeypatch.setattr(module,"configuration",lambda supplied:original(supplied,at=date(2026,11,14)))
     # Bind the existing SQLAlchemy repository adapters instead of the legacy local file store.
@@ -70,8 +72,11 @@ def test_two_slot_bounded_ingestion_persistence_and_metrics_completion(db_sessio
         project=ProjectRepository(db_session).create(project_id=str(uuid4()),content_1_url=urls[0],content_2_url=urls[1],content_1_platform=platforms[0],content_2_platform=platforms[1],status="created")["project_id"]
         reservation,_=account_usage.reserve(db_session,principal,project,"bounded-integration")
         job=JobRepository(db_session).create(project);reservation.job_id=job.id
-        db_session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="claimed"));db_session.flush()
-        result=project_service.extract_project_videos(project)
+        initialize_deadlines(db_session, job, s)
+        db_session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"));db_session.flush()
+        execution = claim_phase(db_session, job, reservation, "extraction", s, job.id)
+        with execution_scope(execution):
+            result=project_service.extract_project_videos(project)
         assert len(transport_calls)==4 and result.status=="ready"
         assert all(item.extraction_status=="partial" for item in result.content_items)
         assert [item.views for item in result.content_items]==[1000,2000]
@@ -96,12 +101,13 @@ def test_two_slot_bounded_ingestion_persistence_and_metrics_completion(db_sessio
         from fastapi import HTTPException
         with pytest.raises(HTTPException,match="finish"):
             account_usage.complete_owned_analysis(db_session,principal,project,True)
+        if captions:
+            with execution_scope(execution):
+                project_service.extract_project_videos(project)
+            assert len(transport_calls)==4, "Compatible persisted evidence must not cause another provider call."
         # Simulated terminal indexing state; no real vector service is contacted.
-        job.status="PARTIAL_READY";db_session.flush()
+        job.status="PARTIAL_READY";job.lease_expires_at=None;db_session.flush()
         account_usage.complete_owned_analysis(db_session,principal,project,True)
         assert account_usage.balance(db_session,principal.user_id)=={"granted":5,"completed":1,"reserved":0,"available":4}
         assert all(op.provider_details["actual_billed_cost_usd"] is None for op in operations)
-        if captions:
-            project_service.extract_project_videos(project)
-            assert len(transport_calls)==4, "Compatible persisted evidence must not cause another provider call."
     finally:current_principal.reset(handle)

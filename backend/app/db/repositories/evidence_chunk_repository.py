@@ -42,6 +42,7 @@ class EvidenceChunkRepository:
                     embedding_model_version=chunk.embedding_model_version,
                     citation_label=chunk.citation_label,
                     qdrant_point_id=chunk.qdrant_point_id,
+                    publication_id=getattr(chunk, "publication_id", None),
                     created_at=timestamp,
                 )
                 for chunk in chunks
@@ -99,7 +100,7 @@ class EvidenceChunkRepository:
 
     @staticmethod
     def to_record(chunk: EvidenceChunk) -> dict[str, Any]:
-        return {
+        record = {
             "chunk_id": chunk.id,
             "project_id": chunk.project_id,
             "content_id": chunk.content_item_id,
@@ -121,3 +122,6 @@ class EvidenceChunkRepository:
             "citation_label": chunk.citation_label,
             "qdrant_point_id": chunk.qdrant_point_id,
         }
+        if chunk.publication_id is not None:
+            record["publication_id"] = chunk.publication_id
+        return record

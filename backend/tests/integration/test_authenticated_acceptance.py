@@ -32,6 +32,7 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     import app.core.authentication_middleware as gate
     import app.insights.insight_service as insight_service
     from app.rag import intelligence_context
+    from app.workers import ingestion_tasks
     config=vars(bounded_settings()).copy();config.pop("transcript_fallback_language_list")
     config.update(environment="test",supabase_url="https://auth.example",supabase_jwt_issuer="https://auth.example/auth/v1",supabase_jwks_url="https://auth.example/auth/v1/.well-known/jwks.json",supabase_jwt_audience="authenticated",database_url="postgresql+psycopg://fixture:fixture@localhost/creatorlens_test",redis_url="redis://localhost:6379/15",authenticated_requests_per_minute=60,analysis_requests_per_minute=2,llm_model="gemini-3.5-flash-lite")
     settings=Settings(_env_file=None).model_copy(update=config)
@@ -100,15 +101,13 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     assert client.get("/api/account",headers=headers[0]).json()["usage"]["reserved"]==1
     job_id=start.json()["job_id"]
     observed=[]
-    @owned_execution.owned_task("extraction")
-    def work(job_id):
+    def work(project_id):
         observed.append(current_principal.get().user_id)
-        result=project_service.extract_project_videos(project)
+        result=project_service.extract_project_videos(project_id)
         assert len(result.content_items)==2
-        # Exercise the real owned index worker and automatic SQL settlement below.
-        JobRepository(db_session).get(job_id).status="CHUNKING";db_session.flush()
-        return {"status":"CHUNKING"}
-    assert work(job_id)["status"]=="CHUNKING"
+        return result
+    monkeypatch.setattr(ingestion_tasks, "extract_project_videos", work)
+    assert ingestion_tasks.ingest_project_task.run(job_id)["status"]=="CHUNKING"
     from types import SimpleNamespace
     monkeypatch.setattr(indexing_tasks,"index_project",lambda *a,**k:SimpleNamespace(status="indexed",total_chunks=4,message=None))
     assert indexing_tasks.index_project_task.run(job_id)["status"]=="PARTIAL_READY"

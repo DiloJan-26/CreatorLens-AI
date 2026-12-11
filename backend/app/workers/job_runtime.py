@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.core.failures import Failure, classify_failure
 from app.core.logging import report_failure
 from app.db.models.account import ACTIVE_STATES, DispatchOutbox, ProviderOperation
+from app.db.models.project import Project
 from app.db.repositories.job_repository import (
     InvalidIngestionJobTransitionError, JobRepository, report_terminal_job,
 )
@@ -21,6 +22,10 @@ from app.schemas.ingestion import (
 )
 from app.services.account_usage import (
     complete_reserved_analysis, lock_entitlement, lock_job_reservation, settle,
+)
+from app.services.execution_authority import (
+    ExecutionRejected, check_live_deadline, current_execution, fence, reject, require_execution,
+    validate_locked_execution,
 )
 
 
@@ -44,28 +49,18 @@ def job_context(job_id: str) -> tuple[str, IngestionJobStatus]:
 
 
 def transition_job(job_id: str, target: IngestionJobStatus) -> None:
+    claim = require_execution("job_transition")
+    if claim.job_id != job_id:
+        reject("EXECUTION_OWNERSHIP_MISMATCH", "job_transition", claim)
+    targets = {
+        "extraction": {IngestionJobStatus.EXTRACTING_TRANSCRIPT, IngestionJobStatus.CHUNKING},
+        "index": {IngestionJobStatus.INDEXING},
+    }
+    if target not in targets[claim.phase]:
+        reject("EXECUTION_PHASE_MISMATCH", "job_transition", claim)
     with database_session() as session:
+        fence(session, claim, "job_transition")
         JobRepository(session).transition(job_id, target)
-
-
-def start_or_restart_job(job_id: str, target: IngestionJobStatus) -> bool:
-    with database_session() as session:
-        repository = JobRepository(session)
-        job = repository.get_for_update(job_id)
-        if job is None:
-            raise WorkerTaskFailedError("Persisted ingestion job was not found.")
-        current = IngestionJobStatus(job.status)
-        if current in TERMINAL_JOB_STATUSES:
-            report_terminal_job(job)
-            return False
-        if current == IngestionJobStatus.PENDING or (
-            current == IngestionJobStatus.CHUNKING
-            and target == IngestionJobStatus.EMBEDDING
-        ):
-            repository.transition(job_id, target)
-        else:
-            repository.restart_for_retry(job_id, target)
-        return True
 
 
 def set_job_task_id(job_id: str, task_id: str) -> None:
@@ -83,7 +78,16 @@ def _locked_owned_job(session, job_id, project_id):
     return project, job, principal.user_id
 
 
-def _locked_reservation(session, job, user_id):
+def _locked_reservation(session, job, user_id, boundary, phase=None):
+    if job.execution_deadline_at is not None or current_execution.get() is not None:
+        claim = require_execution(boundary, phase)
+        if (claim.job_id, claim.project_id, claim.user_id) != (job.id, job.project_id, user_id):
+            reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim)
+        reservation = validate_locked_execution(session, claim, job, boundary, allow_review=boundary == "job_failure")
+        session.scalar(select(Project.id).where(Project.id == job.project_id).with_for_update())
+        check_live_deadline(session, job, claim, boundary)
+        return reservation
+    # Historical internal terminal recording only. Worker delivery cannot claim these jobs.
     outbox = session.get(DispatchOutbox, job.id, populate_existing=True)
     reservation_id = outbox.reservation_id if outbox else None
     reservation = lock_job_reservation(session, job, user_id, reservation_id=reservation_id)
@@ -116,14 +120,15 @@ def complete_indexed_job(job_id: str, project_id: str, target: IngestionJobStatu
                 if current == target:
                     return
                 raise HTTPException(409, "The job already has a different terminal result.")
-            reservation = _locked_reservation(session, job, user_id)
+            reservation = _locked_reservation(session, job, user_id, "job_completion", "index")
             reservation_id = reservation.id
             if reservation.state not in {"reserved", "processing"}:
                 raise HTTPException(409, "Unresolved analysis cannot complete automatically.")
             JobRepository(session).transition(job_id, target)
+            job.lease_expires_at = None
             ProjectRepository(session).update_status(project_id, target.value.lower())
             complete_reserved_analysis(session, project, reservation, False)
-    except (HTTPException, InvalidIngestionJobTransitionError):
+    except (HTTPException, InvalidIngestionJobTransitionError, ExecutionRejected):
         raise
     except Exception as exc:
         report_failure(
@@ -143,6 +148,8 @@ def retry_or_fail_job(
     error_code: str,
     fallback_message: str,
 ) -> IngestionJobStatus:
+    if isinstance(exc, ExecutionRejected):
+        raise WorkerTaskFailedError(exc.failure.public_message) from None
     stage = "indexing" if error_code == "INDEXING_FAILED" else "ingestion"
     failure = classify_failure(exc, Failure(error_code, "worker", stage, fallback_message))
     safe_message = safe_worker_error(exc, fallback=failure.public_message)
@@ -158,7 +165,7 @@ def retry_or_fail_job(
             if current in TERMINAL_JOB_STATUSES:
                 report_terminal_job(job, duplicate=current == IngestionJobStatus.FAILED)
                 return current
-            reservation = _locked_reservation(session, job, user_id)
+            reservation = _locked_reservation(session, job, user_id, "job_failure")
             reservation_id = reservation.id
             if reservation.state not in ACTIVE_STATES:
                 _identity_conflict(job_id, project_id, reservation.id)
@@ -177,7 +184,8 @@ def retry_or_fail_job(
             else:
                 JobRepository(session).fail(job_id, error_code=failure.code, error_message=message)
                 settle(session, reservation.id, "needs_reconciliation")
-    except ReservationIdentityError:
+            job.lease_expires_at = None
+    except (ReservationIdentityError, ExecutionRejected):
         raise WorkerTaskFailedError(safe_message) from None
     except Exception as recording_error:
         report_failure(logger, "worker.failure_recording_failed", Failure(

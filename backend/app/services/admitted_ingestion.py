@@ -9,6 +9,7 @@ from app.db.session import database_session
 from app.db.models.account import DispatchOutbox
 from app.db.repositories.job_repository import JobRepository
 from app.services.account_usage import reserve
+from app.services.execution_authority import initialize_deadlines
 from app.services.provider_admission import paid_configuration
 from app.schemas.ingestion import IngestionStartResponse,IngestionJobStatus
 
@@ -30,6 +31,7 @@ def start(project_id,key):
         reservation,created=reserve(session,principal,project_id,key)
         if created:
             job=JobRepository(session).create(project_id)
+            initialize_deadlines(session, job, settings)
             reservation.job_id=job.id
             JobRepository(session).set_task_id(job.id,job.id)
             session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"))

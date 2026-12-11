@@ -16,6 +16,7 @@ from app.db.models.account import AppUser, ProviderOperation, BudgetAccount, Dis
 from app.db.repositories.project_repository import ProjectRepository
 from app.db.repositories.job_repository import JobRepository
 from app.services.account_usage import reserve, settle, balance
+from app.services.execution_authority import ExecutionRejected, claim_phase, execution_scope, initialize_deadlines
 
 URL = "https://www.youtube.com/watch?v=bounded_one"
 OTHER = "https://www.youtube.com/watch?v=bounded_two"
@@ -37,7 +38,7 @@ def settings(**changes):
 
 
 @pytest.fixture
-def owned(db_session, monkeypatch):
+def unclaimed(db_session, monkeypatch):
     principal=Principal(str(uuid4()), str(uuid4()), 1)
     provision(db_session, principal)
     handle=current_principal.set(principal)
@@ -46,9 +47,10 @@ def owned(db_session, monkeypatch):
     reservation,_=reserve(db_session,principal,project,"bounded-request-1")
     job=JobRepository(db_session).create(project)
     reservation.job_id=job.id
-    db_session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="claimed"))
-    db_session.flush()
     s=settings()
+    initialize_deadlines(db_session, job, s)
+    db_session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"))
+    db_session.flush()
     original_configuration=policy.configuration
     monkeypatch.setattr(accounting,"configuration",lambda supplied:original_configuration(supplied,at=date(2026,11,14)))
     monkeypatch.setattr(provider,"configuration",lambda supplied:original_configuration(supplied,at=date(2026,11,14)))
@@ -65,6 +67,13 @@ def owned(db_session, monkeypatch):
     monkeypatch.setattr(accounting,"database_session",database)
     yield principal, project, reservation, job, s
     current_principal.reset(handle)
+
+
+@pytest.fixture
+def owned(db_session, unclaimed):
+    _, _, reservation, job, config = unclaimed
+    with execution_scope(claim_phase(db_session, job, reservation, "extraction", config, job.id)):
+        yield unclaimed
 
 
 def admit(db_session, owned, operation="metadata", slot="content_1"):
@@ -185,7 +194,8 @@ def test_cross_user_slot_and_revoked_worker_cannot_admit(db_session,owned):
     with pytest.raises(HTTPException):accounting.admit(db_session,principal,project,"content_2",URL,"youtube","metadata",settings=s,rate=False)
     identifier=admit(db_session,owned)
     db_session.get(AppUser,principal.user_id).status="suspended";db_session.flush()
-    with pytest.raises(policy.ExtractionSafetyError):accounting.claim(db_session,identifier,principal)
+    with pytest.raises(ExecutionRejected, match="no longer authorized"):
+        accounting.claim(db_session,identifier,principal)
 
 
 def test_recreation_after_known_failed_billing_cannot_buy_free_retries(db_session,owned):
@@ -195,9 +205,11 @@ def test_recreation_after_known_failed_billing_cannot_buy_free_retries(db_sessio
     settle(db_session,reservation.id,"failed",verified_no_active_work=True)
     project=ProjectRepository(db_session).create(project_id=str(uuid4()),content_1_url=URL,content_2_url=OTHER,content_1_platform="youtube",content_2_platform="youtube",status="created")["project_id"]
     new,_=reserve(db_session,principal,project,"bounded-request-2");job=JobRepository(db_session).create(project);new.job_id=job.id
-    db_session.add(DispatchOutbox(id=job.id,reservation_id=new.id,task_name="creatorlens.ingest_project",argument=job.id,state="claimed"));db_session.flush()
-    with pytest.raises(HTTPException,match="Previous extraction"):
-        accounting.admit(db_session,principal,project,"content_1",URL,"youtube","metadata",settings=s,rate=False)
+    initialize_deadlines(db_session, job, s)
+    db_session.add(DispatchOutbox(id=job.id,reservation_id=new.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"));db_session.flush()
+    with execution_scope(claim_phase(db_session, job, new, "extraction", s, job.id)):
+        with pytest.raises(HTTPException,match="Previous extraction"):
+            accounting.admit(db_session,principal,project,"content_1",URL,"youtube","metadata",settings=s,rate=False)
 
 
 def test_usage_allowlist_has_no_credentials_or_raw_provider_data(db_session,owned):
@@ -276,19 +288,19 @@ def test_stale_running_operation_and_claim_only_crash_require_review(db_session,
     assert not accounting.finish(db_session,identifier,"completed")
 
 
-def test_duplicate_worker_delivery_claims_outbox_once(db_session,owned,monkeypatch):
+def test_duplicate_worker_delivery_claims_outbox_once(db_session,unclaimed,monkeypatch):
     from app.workers import owned_execution as worker
     @contextmanager
     def database():
         yield db_session
         db_session.flush()
-    monkeypatch.setattr(worker,"get_settings",lambda:owned[-1]);monkeypatch.setattr(worker,"database_session",database)
-    outbox=db_session.get(DispatchOutbox,owned[3].id);outbox.state="sent";db_session.flush()
+    monkeypatch.setattr(worker,"get_settings",lambda:unclaimed[-1]);monkeypatch.setattr(worker,"database_session",database)
+    outbox=db_session.get(DispatchOutbox,unclaimed[3].id);outbox.state="sent";db_session.flush()
     calls=[]
     @worker.owned_task("extraction")
     def run(job_id):calls.append(job_id);return {"status":"chunking"}
-    assert run(owned[3].id)=={"status":"chunking"}
-    assert run(owned[3].id)=={"status":"deduplicated"} and calls==[owned[3].id]
+    assert run(unclaimed[3].id)=={"status":"chunking"}
+    assert run(unclaimed[3].id)=={"status":"deduplicated"} and calls==[unclaimed[3].id]
 
 
 @pytest.mark.parametrize("module,name,args",[("app.services.supadata_transcript_service","_fetch_transcript_payload",()),("app.services.apify_transcript_service","_run_actor",()),("app.services.transcription_service","transcribe_audio_url_with_deepgram",("https://private.test/audio",)),("app.extractors.youtube_extractor","fetch_youtube_info",(URL,)),("app.extractors.instagram_extractor","fetch_instagram_info",("https://instagram.com/reel/a/",)),("app.extractors.facebook_extractor","fetch_facebook_info",("https://facebook.com/reel/1/",))])
@@ -364,14 +376,11 @@ def test_provider_kill_switch_checked_before_any_transport_or_new_attempt(db_ses
     assert db_session.scalar(select(func.count()).select_from(ProviderOperation))==0
 
 
-def test_crash_before_first_provider_operation_is_reviewed(db_session,owned):
+def test_crash_before_first_provider_operation_is_reviewed(db_session, owned, monkeypatch):
     from app.services.usage_reconciliation import mark_uncertain_operations
-    from app.services.account_usage import event
-    from app.db.models.account import UsageEvent
-    event(db_session,owned[0].user_id,"ingestion_claimed",owned[3].id)
-    claim=db_session.scalar(select(UsageEvent).where(UsageEvent.kind=="ingestion_claimed"))
-    owned[2].state="processing";db_session.flush()
-    assert mark_uncertain_operations(db_session,now=datetime.now(UTC)+timedelta(minutes=20))==0
+    later = datetime.now(UTC) + timedelta(minutes=20)
+    monkeypatch.setattr("app.services.usage_reconciliation.database_now", lambda _: later)
+    assert mark_uncertain_operations(db_session, now=later) == 0
     assert owned[2].state=="needs_reconciliation" and balance(db_session,owned[0].user_id)["reserved"]==1
     assert owned[3].status=="FAILED" and owned[3].error_code=="NEEDS_RECONCILIATION"
 
@@ -402,7 +411,7 @@ def test_additive_migration_renders_postgresql_sql_and_one_head():
     from alembic.operations import Operations
     root=Path(__file__).parents[2]
     config=Config(str(root/"alembic.ini"));config.set_main_option("script_location",str(root/"alembic"))
-    assert ScriptDirectory.from_config(config).get_heads()==["20261115_0014"]
+    assert ScriptDirectory.from_config(config).get_heads()==["20261210_0015"]
     spec=importlib.util.spec_from_file_location("extraction_revision",root/"alembic/versions/20261114_0013_extraction_accounting.py")
     revision=importlib.util.module_from_spec(spec);spec.loader.exec_module(revision)
     output=StringIO()
@@ -554,12 +563,12 @@ def test_native_metadata_preserves_returned_counts_dates_and_provenance(owned,mo
     ("redis", "ADMISSION_UNAVAILABLE"),
 ])
 def test_metadata_receipt_survives_transcript_admission_failure(
-        db_session, owned, monkeypatch, caplog, denial, expected):
+        db_session, unclaimed, monkeypatch, caplog, denial, expected):
     from app.core.request_limits import enforce_rate
     from app.services import project_service
     from app.workers import ingestion_tasks, job_runtime, owned_execution
 
-    principal, project, reservation, job, config = owned
+    principal, project, reservation, job, config = unclaimed
     outbox = db_session.get(DispatchOutbox, job.id)
     outbox.state = "sent"
     monkeypatch.setattr(policy, "observed_price", lambda *args: None)
