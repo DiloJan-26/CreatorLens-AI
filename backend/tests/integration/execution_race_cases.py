@@ -7,6 +7,7 @@ from datetime import timedelta
 from decimal import Decimal
 from threading import Barrier
 
+import pytest
 from celery.exceptions import Reject
 from app.core.failures import OperationFailure
 from sqlalchemy import select
@@ -27,11 +28,257 @@ from app.services.account_usage import reserve
 from app.services import execution_authority as authority
 from app.services import execution_recovery as recovery
 from app.services import analysis_lifecycle, provider_admission, usage_reconciliation
+from app.services.provider_settlement import EXTRACTION_KINDS, OUTCOME_EVENT, UNRESOLVED_STATES
 from app.workers import dispatch_outbox as relay
 from app.workers import job_runtime, owned_execution
 from tests.extraction_receipt_fixtures import owned_chunk, persist_slot
 from tests.unit.test_account_entitlements import account, project
 from tests.unit.test_bounded_extraction import URL, OTHER, settings
+
+
+def extraction_capacity_rows(session):
+    """Inspect the same schema-wide kinds and states as accounting.admit."""
+    return session.execute(select(
+        ProviderOperation.id, ProviderOperation.kind, ProviderOperation.state,
+        ProviderOperation.project_id, ProviderOperation.reservation_id,
+        AnalysisReservation.job_id, IngestionJob.status.label("job_status"),
+    ).join(AnalysisReservation, AnalysisReservation.id == ProviderOperation.reservation_id)
+        .outerjoin(IngestionJob, IngestionJob.id == AnalysisReservation.job_id)
+        .where(ProviderOperation.kind.in_(EXTRACTION_KINDS), ProviderOperation.state.in_(UNRESOLVED_STATES))
+        .order_by(ProviderOperation.id)).all()
+
+
+def prepare_extraction_job(session, config):
+    principal = account(session)
+    project_id = project(session, principal)
+    row = session.get(Project, project_id)
+    row.content_1_url, row.content_2_url = URL, OTHER
+    reservation, _ = reserve(session, principal, project_id, "race-analysis")
+    job = JobRepository(session).create(project_id)
+    reservation.job_id = job.id
+    authority.initialize_deadlines(session, job, config)
+    session.add(DispatchOutbox(id=job.id, reservation_id=reservation.id,
+                               task_name="creatorlens.ingest_project", argument=job.id))
+    return principal, authority.ExecutionClaim(job.id, project_id, reservation.id, principal.user_id, "extraction", 0)
+
+
+def run(principal, claim, action):
+    token = current_principal.set(principal)
+    try:
+        with authority.execution_scope(claim):
+            return action()
+    finally:
+        current_principal.reset(token)
+
+
+def _compete(race, left, right, *, left_first):
+    if left_first is None:
+        return race(left, right, normalize_rejections=False)
+    if left_first:
+        return left(), right()
+    right_result = right()
+    return left(), right_result
+
+
+def admit_extraction(database, config, principal, claim):
+    with database() as session:
+        return run(principal, claim, lambda: accounting.admit(
+            session, principal, claim.project_id, "content_1", URL, "youtube", "metadata", settings=config, rate=False,
+        ))
+
+
+def _claim_dispatch(database, principal, claim, operation_id):
+    with database() as session:
+        details = run(principal, claim, lambda: accounting.claim(session, operation_id, principal))
+        assert details["execution_generation"] == claim.generation
+
+
+def _check_recorded_outcome(session, claim, row, *, state, response_status, provenance):
+    evidence = session.scalar(select(UsageEvent).where(UsageEvent.event_key == f"{OUTCOME_EVENT}:{row.id}"))
+    assert evidence.user_id == claim.user_id
+    assert evidence.details == {
+        "job_id": claim.job_id, "project_id": claim.project_id, "reservation_id": claim.reservation_id,
+        "operation_id": row.id, "attempt": row.attempt, "outcome": state, "provenance": provenance,
+        "dispatch": "sent" if response_status else "not_sent", "response_received": response_status is not None,
+        "response_status": response_status, "verified_duration_seconds": 30 if response_status else None,
+        "actual_billed_cost_usd": None if response_status else 0,
+        "known_billable_quantity": None if response_status else 0,
+    }
+
+
+def verify_provider_admission_invalidation(database, config, principal, live, race, *, admission_first=None):
+    with database() as session:
+        before = extraction_capacity_rows(session)
+        global_ceiling = session.get(BudgetAccount, "global").reserved_usd
+
+    def admit_or_stale():
+        try:
+            return admit_extraction(database, config, principal, live)
+        except authority.ExecutionRejected as exc:
+            assert exc.failure.code == "STALE_EXECUTION"
+            return None
+
+    def invalidate():
+        with database() as session:
+            return authority.invalidate_execution(session, live)
+
+    operation_id, invalidated = _compete(race, admit_or_stale, invalidate, left_first=admission_first)
+    assert invalidated is True
+    if admission_first is not None:
+        assert (operation_id is not None) is admission_first
+    with database() as session:
+        job = session.get(IngestionJob, live.job_id)
+        assert (job.status, job.error_code, job.execution_generation, job.lease_expires_at) == (
+            "FAILED", "STALE_EXECUTION", live.generation + 1, None,
+        )
+        assert job.completed_at is not None
+        assert session.get(AnalysisReservation, live.reservation_id).state == "processing"
+        assert session.get(UserEntitlement, principal.user_id).reserved == 1
+        assert session.get(Project, live.project_id).status == "created"
+        operations = session.scalars(select(ProviderOperation).where(
+            ProviderOperation.reservation_id == live.reservation_id,
+        )).all()
+        assert [(row.id, row.state) for row in operations] == ([(operation_id, "admitted")] if operation_id else [])
+        assert session.get(BudgetAccount, principal.user_id).reserved_usd == (Decimal(".01") if operation_id else 0)
+        current = extraction_capacity_rows(session)
+        assert len(current) == len(before) + len(operations)
+        if operation_id:
+            assert operation_id in {row.id for row in current}
+            assert not accounting.dispatch_recorded(session, operations[0])
+        else:
+            assert current == before
+            assert session.scalar(select(UsageEvent.id).where(
+                UsageEvent.user_id == principal.user_id, UsageEvent.kind == OUTCOME_EVENT,
+            )) is None
+
+    if operation_id:
+        decision = usage_reconciliation.reconcile_no_send_operation(operation_id, owner_user_id=live.user_id)
+        assert (decision.operation_id, decision.decision, decision.changed, decision.capacity_released) == (
+            operation_id, "verified_no_send", True, True,
+        )
+        with pytest.raises(authority.ExecutionRejected) as rejected:
+            _claim_dispatch(database, principal, live, operation_id)
+        assert rejected.value.failure.code == "STALE_EXECUTION"
+        with database() as session:
+            row = session.get(ProviderOperation, operation_id)
+            assert (row.kind, row.state, row.reserved_quantity) == ("extraction_metadata", "safe_failure", 1)
+            assert not accounting.dispatch_recorded(session, row)
+            _check_recorded_outcome(session, live, row, state="safe_failure", response_status=None,
+                                    provenance="fenced_supadata_no_send")
+            assert extraction_capacity_rows(session) == before
+            assert session.get(UserEntitlement, principal.user_id).reserved == 1
+            assert session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".01")
+            assert session.get(BudgetAccount, "global").reserved_usd == global_ceiling + Decimal(".01")
+
+
+def cancel(principal, claim):
+    return run(principal, None, lambda: analysis_lifecycle.cancel_analysis(claim.project_id, claim.job_id))
+
+
+def verify_cancelled(session, claim, *, generation, held=0, outbox_state="claimed"):
+    job = session.get(IngestionJob, claim.job_id)
+    entitlement = session.get(UserEntitlement, claim.user_id)
+    reservation = session.get(AnalysisReservation, claim.reservation_id)
+    outbox = session.get(DispatchOutbox, claim.outbox_id)
+    assert (job.status, job.error_code, job.execution_generation, job.lease_expires_at) == (
+        "FAILED", "ANALYSIS_CANCELLED", generation, None,
+    )
+    assert (reservation.job_id, reservation.project_id, reservation.user_id) == (
+        job.id, claim.project_id, claim.user_id,
+    )
+    assert (entitlement.reserved, entitlement.consumed) == (held, 0)
+    assert (reservation.state in ACTIVE_STATES) is bool(held)
+    assert outbox.state == outbox_state and outbox.reservation_id == reservation.id
+    return reservation
+
+
+def verify_cancellation_dispatch(database, config, principal, extraction, race, *, dispatch_first=None):
+    with database() as session:
+        before = extraction_capacity_rows(session)
+        global_ceiling = session.get(BudgetAccount, "global").reserved_usd
+    operation_id = admit_extraction(database, config, principal, extraction)
+    with database() as session:
+        admitted = extraction_capacity_rows(session)
+        assert len(admitted) == len(before) + 1 and operation_id in {row.id for row in admitted}
+
+    def dispatch_claim():
+        try:
+            _claim_dispatch(database, principal, extraction, operation_id)
+        except authority.ExecutionRejected as exc:
+            assert exc.failure.code == "STALE_EXECUTION"
+            return False
+        return True
+
+    dispatched, cancelled = _compete(race, dispatch_claim, lambda: cancel(principal, extraction),
+                                     left_first=dispatch_first)
+    if dispatch_first is not None:
+        assert dispatched is dispatch_first
+    assert cancelled.cancellation_applied and cancelled.reconciliation_required is dispatched
+    assert cancelled.credit_disposition == ("held" if dispatched else "released")
+    generation = extraction.generation + 1
+    with database() as session:
+        verify_cancelled(session, extraction, generation=generation, held=int(dispatched))
+        row = session.get(ProviderOperation, operation_id)
+        assert (row.reservation_id, row.project_id, row.user_id, row.kind, row.slot, row.attempt) == (
+            extraction.reservation_id, extraction.project_id, extraction.user_id, "extraction_metadata", "content_1", 1,
+        )
+        assert row.state == ("running" if dispatched else "safe_failure") and row.reserved_quantity == 1
+        assert accounting.dispatch_recorded(session, row) is dispatched
+        current = extraction_capacity_rows(session)
+        unrelated = [entry for entry in current if entry.id != operation_id]
+        assert unrelated == before and len(current) == len(before) + int(dispatched)
+        assert session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".01")
+        assert session.get(BudgetAccount, "global").reserved_usd == global_ceiling + Decimal(".01")
+        if dispatched:
+            assert not accounting.has_operation_event(session, row, OUTCOME_EVENT)
+        completed_at = session.get(IngestionJob, extraction.job_id).completed_at
+        operation_key = row.operation_key
+        assert operation_key
+
+    assert dispatch_claim() is False
+    if dispatched:
+        with database() as session:
+            late = run(principal, extraction, lambda: accounting.settle_outcome(
+                session, operation_id, "completed", response_status=200, verified_duration=30, require_live_result=True,
+            ))
+        assert (late.operation_id, late.decision, late.capacity_released, late.response_accepted) == (
+            operation_id, "recorded", True, False,
+        )
+        assert dispatch_claim() is False
+        for stale_write in (
+            lambda: admit_extraction(database, config, principal, extraction),
+            lambda: run(principal, extraction, lambda: persist_slot(extraction.project_id, captions=True)),
+            lambda: run(principal, replace(extraction, phase="index"),
+                        lambda: storage.publish_rag_index(extraction.project_id, [], [])),
+        ):
+            with pytest.raises(authority.ExecutionRejected) as rejected:
+                stale_write()
+            assert rejected.value.failure.code == "STALE_EXECUTION"
+
+    with database() as session:
+        assert extraction_capacity_rows(session) == before
+        verify_cancelled(session, extraction, generation=generation, held=int(dispatched))
+        assert session.get(IngestionJob, extraction.job_id).completed_at == completed_at
+        assert session.get(ExtractionReceipt, (extraction.job_id, "content_1")) is None
+        assert session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".01")
+        assert session.get(BudgetAccount, "global").reserved_usd == global_ceiling + Decimal(".01")
+        row = session.get(ProviderOperation, operation_id)
+        assert (row.state, row.operation_key, row.reserved_quantity, row.attempt) == (
+            "completed" if dispatched else "safe_failure", operation_key, 1, 1,
+        )
+        assert accounting.dispatch_recorded(session, row) is dispatched
+        assert row.provider_details["actual_billed_cost_usd"] is None
+        _check_recorded_outcome(session, extraction, row, state=row.state, response_status=200 if dispatched else None,
+                                provenance="supadata_adapter" if dispatched else "fenced_supadata_no_send")
+        assert accounting.has_operation_event(session, row, "extraction_completed" if dispatched else "extraction_safe_failure")
+        assert len(session.scalars(select(ProviderOperation).where(
+            ProviderOperation.reservation_id == extraction.reservation_id,
+        )).all()) == 1
+        releases = session.scalars(select(UsageEvent).where(
+            UsageEvent.reference_id == extraction.reservation_id, UsageEvent.kind == "analysis_failed",
+        )).all()
+        assert len(releases) == int(not dispatched)
+    assert storage.get_rag_chunks(extraction.project_id) == []
 
 
 def assert_claim_invalidation_outcome(session, identity, deadline, started, invalidated, callbacks):
@@ -82,25 +329,7 @@ def verify_execution_races(engine, monkeypatch):
 
     def prepare():
         with database() as session:
-            principal = account(session)
-            project_id = project(session, principal)
-            row = session.get(Project, project_id)
-            row.content_1_url, row.content_2_url = URL, OTHER
-            reservation, _ = reserve(session, principal, project_id, "race-analysis")
-            job = JobRepository(session).create(project_id)
-            reservation.job_id = job.id
-            authority.initialize_deadlines(session, job, config)
-            session.add(DispatchOutbox(id=job.id, reservation_id=reservation.id,
-                                       task_name="creatorlens.ingest_project", argument=job.id))
-            return principal, authority.ExecutionClaim(job.id, project_id, reservation.id, principal.user_id, "extraction", 0)
-
-    def run(principal, claim, action):
-        token = current_principal.set(principal)
-        try:
-            with authority.execution_scope(claim):
-                return action()
-        finally:
-            current_principal.reset(token)
+            return prepare_extraction_job(session, config)
 
     def race(left, right, *, normalize_rejections=True):
         barrier = Barrier(2)
@@ -194,39 +423,33 @@ def verify_execution_races(engine, monkeypatch):
                 if invalidated is False:
                     assert authority.database_now(session) < job.lease_expires_at
 
-        for boundary in ("provider", "source"):
+        for admission_first in (None, True, False):
             principal, identity = prepare()
             live = worker("extraction", identity)
+            verify_provider_admission_invalidation(database, config, principal, live, race,
+                                                   admission_first=admission_first)
 
-            def write():
-                if boundary == "provider":
-                    with database() as session:
-                        return accounting.admit(session, principal, live.project_id, "content_1", URL, "youtube",
-                                                "metadata", settings=config, rate=False)
-                return persist_slot(live.project_id, captions=True)
-
-            result, invalidated = race(lambda: run(principal, live, write), lambda: revoke(live))
-            assert invalidated
-            with database() as session:
-                assert session.get(IngestionJob, live.job_id).status == "FAILED"
-                assert session.get(AnalysisReservation, live.reservation_id).state == "processing"
-                assert session.get(UserEntitlement, principal.user_id).reserved == 1
-                assert session.get(Project, live.project_id).status == "created"
-                if boundary == "provider":
-                    operations = session.scalars(select(ProviderOperation).where(
-                        ProviderOperation.reservation_id == live.reservation_id)).all()
-                    assert [row.state for row in operations] == (["admitted"] if result else [])
-                    assert session.get(BudgetAccount, principal.user_id).reserved_usd == (Decimal(".01") if result else 0)
-                else:
-                    assert bool(storage.get_video_by_project_slot(live.project_id, "content_1")) == bool(result)
-                    receipt = session.get(ExtractionReceipt, (live.job_id, "content_1"))
-                    assert bool(receipt) == bool(result)
-                    if receipt:
-                        assert receipt.reservation_id == live.reservation_id
-                        assert receipt.execution_generation == live.generation
-                    assert session.scalar(select(ProviderOperation.id).where(
-                        ProviderOperation.reservation_id == live.reservation_id,
-                    )) is None
+        principal, identity = prepare()
+        live = worker("extraction", identity)
+        result, invalidated = race(
+            lambda: run(principal, live, lambda: persist_slot(live.project_id, captions=True)),
+            lambda: revoke(live),
+        )
+        assert invalidated
+        with database() as session:
+            assert session.get(IngestionJob, live.job_id).status == "FAILED"
+            assert session.get(AnalysisReservation, live.reservation_id).state == "processing"
+            assert session.get(UserEntitlement, principal.user_id).reserved == 1
+            assert session.get(Project, live.project_id).status == "created"
+            assert bool(storage.get_video_by_project_slot(live.project_id, "content_1")) == bool(result)
+            receipt = session.get(ExtractionReceipt, (live.job_id, "content_1"))
+            assert bool(receipt) == bool(result)
+            if receipt:
+                assert receipt.reservation_id == live.reservation_id
+                assert receipt.execution_generation == live.generation
+            assert session.scalar(select(ProviderOperation.id).where(
+                ProviderOperation.reservation_id == live.reservation_id,
+            )) is None
 
         for contender in ("invalidation", "handoff", "incomplete_handoff"):
             principal, identity = prepare()
@@ -435,19 +658,10 @@ def verify_execution_races(engine, monkeypatch):
             assert session.get(AnalysisReservation, claim.reservation_id).state == "processing"
             assert session.get(UserEntitlement, principal.user_id).reserved == 2
 
-        def admit_extraction(principal, claim):
-            with database() as session, authority.execution_scope(claim):
-                token = current_principal.set(principal)
-                try:
-                    return accounting.admit(session, principal, claim.project_id, "content_1", URL,
-                                            "youtube", "metadata", settings=config, rate=False)
-                finally:
-                    current_principal.reset(token)
-
         for dispatch_first in (False, True):
             principal, identity = prepare()
             claim = worker("extraction", identity)
-            operation_id = admit_extraction(principal, claim)
+            operation_id = admit_extraction(database, config, principal, claim)
             if not dispatch_first:
                 assert revoke(claim) is True
 
@@ -526,7 +740,7 @@ def verify_execution_races(engine, monkeypatch):
         # A stale extraction failure cannot undo its known outcome while completion commits.
         principal, identity = prepare()
         extraction = worker("extraction", identity)
-        extraction_operation = admit_extraction(principal, extraction)
+        extraction_operation = admit_extraction(database, config, principal, extraction)
         with database() as session:
             run(principal, extraction, lambda: accounting.claim(session, extraction_operation, principal))
             assert accounting.finish(session, extraction_operation, "completed", response_status=200, verified_duration=30)
@@ -567,25 +781,6 @@ def verify_execution_races(engine, monkeypatch):
             assert session.get(ProviderOperation, operation_id).state == "needs_reconciliation"
             assert session.get(BudgetAccount, ready.user_id).reserved_usd == Decimal(".02")
 
-        def cancel(principal, claim):
-            return run(principal, None, lambda: analysis_lifecycle.cancel_analysis(claim.project_id, claim.job_id))
-
-        def verify_cancelled(session, claim, *, generation, held=0, outbox_state="claimed"):
-            job = session.get(IngestionJob, claim.job_id)
-            entitlement = session.get(UserEntitlement, claim.user_id)
-            reservation = session.get(AnalysisReservation, claim.reservation_id)
-            outbox = session.get(DispatchOutbox, claim.outbox_id)
-            assert (job.status, job.error_code, job.execution_generation, job.lease_expires_at) == (
-                "FAILED", "ANALYSIS_CANCELLED", generation, None,
-            )
-            assert (reservation.job_id, reservation.project_id, reservation.user_id) == (
-                job.id, claim.project_id, claim.user_id,
-            )
-            assert (entitlement.reserved, entitlement.consumed) == (held, 0)
-            assert (reservation.state in ACTIVE_STATES) is bool(held)
-            assert outbox.state == outbox_state and outbox.reservation_id == reservation.id
-            return reservation
-
         principal, pending = prepare()
         started, cancelled = race(lambda: worker("extraction", pending), lambda: cancel(principal, pending),
                                   normalize_rejections=False)
@@ -599,27 +794,10 @@ def verify_execution_races(engine, monkeypatch):
                 ProviderOperation.reservation_id == pending.reservation_id,
             )) is None
 
-        principal, pending = prepare()
-        extraction = worker("extraction", pending)
-        operation_id = admit_extraction(principal, extraction)
-
-        def dispatch_claim():
-            with database() as session:
-                try:
-                    run(principal, extraction, lambda: accounting.claim(session, operation_id, principal))
-                except authority.ExecutionRejected as exc:
-                    assert exc.failure.code == "STALE_EXECUTION"
-                    return False
-            return True
-
-        dispatched, cancelled = race(dispatch_claim, lambda: cancel(principal, extraction),
-                                     normalize_rejections=False)
-        assert cancelled.cancellation_applied and cancelled.reconciliation_required is dispatched
-        with database() as session:
-            verify_cancelled(session, extraction, generation=2, held=int(dispatched))
-            row = session.get(ProviderOperation, operation_id)
-            assert row.state == ("running" if dispatched else "safe_failure") and row.reserved_quantity == 1
-            assert session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".01")
+        for dispatch_first in (None, True, False):
+            principal, pending = prepare()
+            extraction = worker("extraction", pending)
+            verify_cancellation_dispatch(database, config, principal, extraction, race, dispatch_first=dispatch_first)
 
         for competing_boundary in ("source", "handoff"):
             principal, pending = prepare()

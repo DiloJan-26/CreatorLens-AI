@@ -22,8 +22,23 @@ from app.services import account_usage, execution_authority as authority, execut
 from app.services import maintenance_coordination as coordination, usage_reconciliation as financial
 from app.workers import dispatch_outbox as relay
 from app.workers.celery_app import celery_app
+from tests.integration.execution_race_cases import extraction_capacity_rows
 from tests.unit.test_account_entitlements import account, project
 from tests.unit.test_bounded_extraction import OTHER, URL, settings
+
+
+def admit_maintenance_metadata(session, principal, project_id, config):
+    counted = extraction_capacity_rows(session)
+    limit = config.extraction_max_concurrent_operations
+    assert len(counted) < limit, (
+        "Shared fixture contamination before maintenance late-response admission: "
+        f"{len(counted)} counted extraction operations, limit={limit}; "
+        f"operation, kind, state, project, reservation, job and job status: {counted!r}"
+    )
+    identifier = accounting.admit(session, principal, project_id, "content_1", URL, "youtube",
+                                  "metadata", settings=config, rate=False)
+    accounting.claim(session, identifier, principal)
+    return identifier
 
 
 def verify_maintenance_races(engine, monkeypatch):
@@ -123,9 +138,7 @@ def verify_maintenance_races(engine, monkeypatch):
                                               session.get(AnalysisReservation, reservation_id), "extraction", config, job_id)
             with authority.execution_scope(claim):
                 with database() as session:
-                    identifier = accounting.admit(session, principal, source, "content_1", URL, "youtube",
-                                                  "metadata", settings=config, rate=False)
-                    accounting.claim(session, identifier, principal)
+                    identifier = admit_maintenance_metadata(session, principal, source, config)
         finally:
             current_principal.reset(token)
         with database() as session:
