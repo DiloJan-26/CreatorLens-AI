@@ -3,12 +3,12 @@
 from dataclasses import dataclass
 import logging
 
-from sqlalchemy import or_, select
+from sqlalchemy import literal, or_, select
 
 from app.core.config import get_settings, setting_value
 from app.core.failures import Failure
 from app.core.logging import report_failure
-from app.db.models.account import ACTIVE_STATES, AnalysisReservation, AppUser, ProviderOperation
+from app.db.models.account import ACTIVE_STATES, AnalysisReservation, AppUser, DispatchOutbox, ProviderOperation
 from app.db.models.ingestion_job import IngestionJob
 from app.db.models.project import Project
 from app.db.repositories.extraction_receipt_repository import verify_receipts
@@ -55,11 +55,11 @@ def _report(claim, code, event, retry_count, exposure, provider_operation_id):
     )
 
 
-def recover_job(job_id, *, settings=None) -> RecoveryResult:
+def recover_job(job_id, *, settings=None, owner_user_id=None) -> RecoveryResult:
     """Fence expired work or durably requeue a receipt-backed local index attempt."""
     settings = settings if settings is not None else get_settings()
     with database_session() as session:
-        job, reservation = lock_job_scope(session, job_id)
+        job, reservation = lock_job_scope(session, job_id, owner_user_id=owner_user_id)
         if job is None or reservation is None:
             return RecoveryResult(job_id, "review", "EXECUTION_OWNERSHIP_UNVERIFIED", reconciliation_required=True)
         if job.status in TERMINAL_JOB_STATUSES:
@@ -75,7 +75,9 @@ def recover_job(job_id, *, settings=None) -> RecoveryResult:
         indexing = job.status in STAGES["index"]
         interrupted = job.status in {Status.EXTRACTING_METADATA, Status.EXTRACTING_TRANSCRIPT} or indexing
         missing_lease = job.lease_expires_at is None and (job.status == Status.PENDING or interrupted)
-        if not expired and not lease_expired and not missing_lease:
+        missing_handoff = (job.status == Status.CHUNKING and job.lease_expires_at is None
+                           and session.get(DispatchOutbox, f"index:{job.id}") is None)
+        if not expired and not lease_expired and not missing_lease and not missing_handoff:
             return RecoveryResult(job_id, "unchanged", "EXECUTION_NOT_EXPIRED", reservation.id)
 
         phase = "index" if indexing or job.status == Status.CHUNKING else "extraction"
@@ -98,6 +100,8 @@ def recover_job(job_id, *, settings=None) -> RecoveryResult:
             code = "EXECUTION_LEASE_UNVERIFIED"
         elif job.status == Status.PENDING:
             code = "QUEUE_EXPIRED" if now < deadline else "EXECUTION_EXPIRED"
+        elif missing_handoff:
+            code = "INDEX_HANDOFF_UNVERIFIED"
         elif now >= deadline:
             code = "EXECUTION_EXPIRED"
         elif not indexing:
@@ -145,27 +149,34 @@ def recover_job(job_id, *, settings=None) -> RecoveryResult:
                               provider_operation_id=operation_id)
 
 
-def recover_executions(*, limit=None) -> list[RecoveryResult]:
+def execution_candidates(session, *, owner_user_id=None, after=None, limit):
+    now = database_now(session)
+    job = IngestionJob
+    reservation = AnalysisReservation
+    query = select(job.id, reservation.user_id, reservation.id.label("reservation_id")).join(
+        Project, Project.id == job.project_id,
+    ).join(reservation, (reservation.job_id == job.id) & (reservation.project_id == job.project_id)
+           & (reservation.user_id == Project.owner_user_id)).where(
+        job.status.not_in(TERMINAL_JOB_STATUSES), reservation.state.in_(ACTIVE_STATES),
+        or_(job.lease_expires_at <= now, job.execution_deadline_at <= now, job.execution_deadline_at.is_(None),
+            job.lease_expires_at.is_(None) & job.status.in_(
+                (Status.PENDING, Status.EXTRACTING_METADATA, Status.EXTRACTING_TRANSCRIPT, *STAGES["index"])),
+            (job.status == Status.CHUNKING) & job.lease_expires_at.is_(None)
+            & ~select(DispatchOutbox.id).where(DispatchOutbox.id == literal("index:") + job.id).exists()),
+    )
+    if owner_user_id is not None:
+        query = query.where(reservation.user_id == owner_user_id)
+    if after is not None:
+        query = query.where(job.id > after)
+    return session.execute(query.order_by(job.id).limit(limit)).all()
+
+
+def recover_executions(*, limit=None, owner_user_id=None) -> list[RecoveryResult]:
     """Visit a bounded batch. Dispatch due rows separately after this call."""
     settings = get_settings()
     batch_size = setting_value(settings, "outbox_batch_size")
     if limit is not None:
         batch_size = max(1, min(batch_size, limit))
     with database_session() as session:
-        now = database_now(session)
-        identifiers = session.scalars(
-            select(IngestionJob.id).join(Project, Project.id == IngestionJob.project_id).where(
-                IngestionJob.status.not_in(TERMINAL_JOB_STATUSES),
-                select(AnalysisReservation.id).where(
-                    AnalysisReservation.job_id == IngestionJob.id,
-                    AnalysisReservation.project_id == IngestionJob.project_id,
-                    AnalysisReservation.user_id == Project.owner_user_id,
-                ).exists(),
-                or_(IngestionJob.lease_expires_at <= now,
-                    IngestionJob.execution_deadline_at <= now,
-                    IngestionJob.execution_deadline_at.is_(None),
-                    IngestionJob.lease_expires_at.is_(None) & IngestionJob.status.in_(
-                        (Status.PENDING, Status.EXTRACTING_METADATA, Status.EXTRACTING_TRANSCRIPT, *STAGES["index"]))),
-            ).order_by(IngestionJob.updated_at, IngestionJob.id).limit(batch_size)
-        ).all()
-    return [recover_job(identifier, settings=settings) for identifier in identifiers]
+        candidates = execution_candidates(session, owner_user_id=owner_user_id, limit=batch_size)
+    return [recover_job(row.id, settings=settings, owner_user_id=row.user_id) for row in candidates]

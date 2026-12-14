@@ -46,7 +46,8 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             ), {"job": historical_job, "project": historical})
             connection.commit();command.upgrade(config,"head")
             assert tuple(connection.execute(text("SELECT granted,consumed,reserved FROM user_entitlements WHERE user_id=:id"),{"id":legacy_user}).one())==(5,2,0)
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261211_0017"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261214_0018"
+            assert inspect(connection).has_table("maintenance_claims")
             assert connection.execute(text("SELECT COUNT(*) FROM extraction_receipts")).scalar_one() == 0
             assert connection.execute(text(
                 "SELECT extraction_generation FROM ingestion_jobs WHERE id=:job"
@@ -60,6 +61,7 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
                 "FROM ingestion_jobs WHERE id=:job"
             ), {"job": historical_job}).one() == ("READY", 2, 0, None, None)
             connection.commit();command.downgrade(config,"20261115_0014")
+            assert not inspect(connection).has_table("maintenance_claims")
             assert "next_attempt_at" not in {col["name"] for col in inspect(connection).get_columns("dispatch_outbox")}
             assert not inspect(connection).has_table("extraction_receipts")
             assert "index_publication_digest" not in {column["name"] for column in inspect(connection).get_columns("ingestion_jobs")}
@@ -112,6 +114,8 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             _verify_conflicting_terminal_transitions(scoped,monkeypatch)
             from tests.integration.execution_race_cases import verify_execution_races
             verify_execution_races(scoped, monkeypatch)
+            from tests.integration.maintenance_race_cases import verify_maintenance_races
+            verify_maintenance_races(scoped, monkeypatch)
             _verify_evaluation_publication_race(scoped,monkeypatch)
             _verify_index_publication_race(scoped, project, monkeypatch)
         finally:scoped.dispose()

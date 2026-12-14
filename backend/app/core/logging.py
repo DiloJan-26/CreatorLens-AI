@@ -36,6 +36,13 @@ _FIELDS = frozenset({
     "slot", "platform", "provider", "operation", "attempt", "duration_ms",
     "provider_status", "response_received", "dispatch", "outcome", "cost_status",
     "execution_phase", "execution_generation", "provider_exposure",
+    "maintenance_id", "maintenance_trigger", "maintenance_decision", "maintenance_reason",
+    "maintenance_credits_released", "abandoned_lease",
+})
+_MAINTENANCE_SUMMARY_FIELDS = frozenset({
+    "status", "jobs_examined", "jobs_closed", "indexing_recovered", "providers_reconciled",
+    "reservations_resolved", "credits_released", "outbox_attempts", "outbox_acknowledged",
+    "deferred", "failures", "additional_work", "elapsed_ms",
 })
 _context = ContextVar("diagnostic_context", default={})
 
@@ -132,6 +139,12 @@ class SafeEventFormatter(logging.Formatter):
             **{key: value for key, value in context.items() if key in _FIELDS
                and isinstance(value, (str, int, bool))},
         }
+        summary = context.get("maintenance_summary")
+        if event == "maintenance.pass_finished" and isinstance(summary, dict):
+            payload["maintenance_summary"] = {
+                key: value for key, value in summary.items()
+                if key in _MAINTENANCE_SUMMARY_FIELDS and isinstance(value, (int, str))
+            }
         if isinstance(failure, Failure):
             payload.update({key: value for key, value in asdict(failure).items()
                             if value is not None and key != "public_message"})

@@ -11,6 +11,7 @@ from app.db.models.evaluation import (
     EvaluationRun,
 )
 from app.db.models.ingestion_job import IngestionJob
+from app.db.models.maintenance import MaintenanceClaim
 from app.db.models.llm_observability import CostEvent, LlmRun
 from app.db.models.metadata_snapshot import MetadataSnapshot
 from app.db.models.metric_source import MetricSource
@@ -31,6 +32,7 @@ __all__ = [
     "EvaluationResult",
     "EvaluationRun",
     "IngestionJob",
+    "MaintenanceClaim",
     "CostEvent",
     "LlmRun",
     "MetadataSnapshot",

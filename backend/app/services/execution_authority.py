@@ -185,11 +185,13 @@ def lock_execution_project(session, claim: ExecutionClaim, boundary: str) -> Pro
     return project
 
 
-def lock_job_scope(session, job_id):
+def lock_job_scope(session, job_id, *, owner_user_id=None):
     """Lock an exact job/reservation for a relay or recovery with no user token."""
     job = session.get(IngestionJob, job_id)
     project = session.get(Project, job.project_id) if job else None
-    if not project or not project.owner_user_id or lock_entitlement(session, project.owner_user_id) is None:
+    if (not project or not project.owner_user_id
+            or (owner_user_id is not None and project.owner_user_id != owner_user_id)
+            or lock_entitlement(session, project.owner_user_id) is None):
         return None, None
     job = JobRepository(session).get_for_update(job_id)
     if job is None or job.project_id != project.id:

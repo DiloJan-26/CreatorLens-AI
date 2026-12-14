@@ -16,10 +16,13 @@ from app.core.identity import JwksVerifier
 from app.core.access import current_principal
 from app.core.authentication_middleware import AuthenticationMiddleware
 from app.db.models.account import AnalysisReservation,ProviderOperation,UserEntitlement,DispatchOutbox
+from app.db.models.maintenance import MaintenanceClaim
 from app.db.repositories import storage_repository as storage
 from app.db.repositories.job_repository import JobRepository
 from app.api import projects,account,ingestion,insights,chat
 from app.services import project_service,metric_source_service,admitted_ingestion,semantic_service
+from app.services.account_usage import reserve
+from app.services.execution_authority import database_now, initialize_deadlines
 from app.extraction import accounting,bounded_provider,policy
 from app.workers import owned_execution,dispatch_outbox,indexing_tasks
 from tests.unit.test_bounded_extraction import settings as bounded_settings
@@ -88,6 +91,10 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
         assert client.get("/api/account",headers=headers[i]).json()["usage"]["granted"]==5
     assert client.get("/api/account",headers={"Authorization":"Bearer "+token(0,True)}).status_code==401
     assert client.get("/api/projects").status_code==401
+    assert client.post("/api/account/refresh").status_code==401
+    assert client.get("/api/account/refresh", headers=headers[0]).status_code==405
+    assert client.get("/health").json()=={"status":"ok","service":"creatorlens-api"}
+    assert db_session.scalars(select(MaintenanceClaim)).all()==[]
     created=client.post("/api/projects",headers=headers[0],json={"content_1_url":urls[0],"content_2_url":urls[1],"owner_user_id":ids[1]})
     assert created.status_code==201,created.text
     project=created.json()["project_id"]
@@ -100,6 +107,23 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     assert replay.json()["job_id"]==start.json()["job_id"]
     assert client.get("/api/account",headers=headers[0]).json()["usage"]["reserved"]==1
     job_id=start.json()["job_id"]
+    other = client.post("/api/projects", headers=headers[1], json={"content_1_url": urls[0], "content_2_url": urls[1]})
+    assert other.status_code == 201
+    from app.core.identity import Principal
+    foreign_project = other.json()["project_id"]
+    foreign_held, _ = reserve(db_session, Principal(ids[1], sessions[1], 0), foreign_project, "expired-refresh-control")
+    foreign_job = JobRepository(db_session).create(foreign_project)
+    initialize_deadlines(db_session, foreign_job, settings)
+    foreign_job.lease_expires_at = database_now(db_session)
+    foreign_held.job_id = foreign_job.id
+    db_session.add(DispatchOutbox(id=foreign_job.id, reservation_id=foreign_held.id,
+                                  task_name="creatorlens.ingest_project", argument=foreign_job.id))
+    db_session.flush()
+    assert client.post("/api/account/refresh", headers=headers[1]).json()["usage"]["reserved"] == 0
+    db_session.refresh(foreign_job)
+    db_session.refresh(foreign_held)
+    assert (foreign_job.status, foreign_held.state) == ("FAILED", "failed")
+    assert client.post("/api/account/refresh", headers=headers[0]).json()["usage"]["reserved"] == 1
     observed=[]
     def work(project_id):
         observed.append(current_principal.get().user_id)

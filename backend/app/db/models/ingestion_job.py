@@ -27,6 +27,8 @@ class IngestionJob(Base):
             "ix_ingestion_jobs_active_lease", "lease_expires_at",
             postgresql_where=ACTIVE_JOB_PREDICATE, sqlite_where=ACTIVE_JOB_PREDICATE,
         ),
+        Index("ix_ingestion_jobs_active_recovery", "id",
+              postgresql_where=ACTIVE_JOB_PREDICATE, sqlite_where=ACTIVE_JOB_PREDICATE),
         Index(
             "uq_ingestion_jobs_active_project",
             "project_id",

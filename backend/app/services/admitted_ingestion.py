@@ -10,6 +10,7 @@ from app.db.models.account import DispatchOutbox
 from app.db.repositories.job_repository import JobRepository
 from app.services.account_usage import reserve
 from app.services.execution_authority import initialize_deadlines
+from app.services.maintenance import maintain_owner
 from app.services.provider_admission import paid_configuration
 from app.schemas.ingestion import IngestionStartResponse,IngestionJobStatus
 
@@ -18,6 +19,7 @@ def start(project_id,key):
     settings=get_settings();principal=require_principal()
     paid_configuration(settings,"extraction")
     enforce_rate(settings,principal.user_id,"analysis")
+    maintain_owner(admission=True)
     with database_session() as session:
         project=owned_project(session,project_id,principal)
         from fastapi import HTTPException

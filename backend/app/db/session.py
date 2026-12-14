@@ -1,9 +1,10 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import logging
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import OperationalError, TimeoutError
 
@@ -14,6 +15,16 @@ from app.core.config import get_settings
 
 
 logger = logging.getLogger(__name__)
+_maintenance_sql = ContextVar("maintenance_sql", default=False)
+
+
+@contextmanager
+def maintenance_sql_limits():
+    token = _maintenance_sql.set(True)
+    try:
+        yield
+    finally:
+        _maintenance_sql.reset(token)
 
 
 class DatabaseConfigurationError(RuntimeError):
@@ -57,6 +68,9 @@ def database_session(*, purpose: str = "transaction") -> Iterator[Session]:
         raise
     failed = False
     try:
+        if _maintenance_sql.get() and session.get_bind().dialect.name == "postgresql":
+            session.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+            session.execute(text("SET LOCAL statement_timeout = '3500ms'"))
         yield session
         session.commit()
     except BaseException as exc:

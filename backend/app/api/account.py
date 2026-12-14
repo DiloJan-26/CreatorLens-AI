@@ -22,6 +22,15 @@ def account():
                 **execution_counts(reservation_executions(session, user.id, held_only=True))}
 
 
+@router.post("/api/account/refresh", summary="Refresh account and recover eligible owned analyses")
+def refresh_account():
+    from app.services.maintenance import maintain_owner
+
+    require_principal()
+    maintain_owner()
+    return account()
+
+
 @router.get("/api/account/usage")
 def usage():
     principal=require_principal()

@@ -2,7 +2,7 @@ import logging
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from celery import Celery
-from celery.signals import after_setup_logger, after_setup_task_logger
+from celery.signals import after_setup_logger, after_setup_task_logger, task_postrun, worker_ready
 
 from app.core.config import get_settings
 from app.core.logging import configure_secret_safe_worker_logging
@@ -89,4 +89,25 @@ celery_app.conf.update(
 @after_setup_task_logger.connect
 def _configure_worker_logging(logger: logging.Logger, **_: object) -> None:
     configure_secret_safe_worker_logging(logger)
+
+
+@worker_ready.connect
+def _maintain_ready_worker(**_: object) -> None:
+    from app.services.maintenance import maintain_shared
+
+    maintain_shared(trigger="worker_ready")
+
+
+@task_postrun.connect
+def _maintain_after_owned_task(task=None, **_: object) -> None:
+    from app.workers.dispatch_outbox import MAINTENANCE_DELIVERY_HEADER, TASK_NAMES
+
+    if task is None or task.name not in TASK_NAMES.values():
+        return
+    request = task.request
+    if request.is_eager or (request.headers or {}).get(MAINTENANCE_DELIVERY_HEADER):
+        return
+    from app.services.maintenance import maintain_shared
+
+    maintain_shared(trigger="worker_postrun")
 

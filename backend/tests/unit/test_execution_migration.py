@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 def test_execution_migration_adds_authority_without_attributing_legacy_records():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
-    assert scripts.get_heads() == ["20261211_0017"]
+    assert scripts.get_heads() == ["20261214_0018"]
     revision = scripts.get_revision("20261210_0015")
     assert revision.down_revision == "20261115_0014"
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -97,7 +97,7 @@ def test_receipt_migration_preserves_historical_evidence_without_backfill():
 
 def test_recovery_migration_preserves_financial_and_execution_history():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
-    revision = scripts.get_revision("head")
+    revision = scripts.get_revision("20261211_0017")
     assert (revision.revision, revision.down_revision) == ("20261211_0017", "20261211_0016")
     sql = StringIO()
     postgres = MigrationContext.configure(dialect_name="postgresql", opts={"as_sql": True, "output_buffer": sql})
@@ -129,4 +129,33 @@ def test_recovery_migration_preserves_financial_and_execution_history():
         assert connection.execute(text("SELECT state, attempts FROM dispatch_outbox")).one() == ("claimed", 2)
         assert connection.execute(text("SELECT * FROM extraction_receipts")).one() == ("old", 1)
         assert connection.execute(text("SELECT * FROM analysis_reservations")).one() == ("old", "completed")
+    engine.dispose()
+
+
+def test_maintenance_migration_round_trip_preserves_history():
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
+    revision = scripts.get_revision("head")
+    assert (revision.revision, revision.down_revision) == ("20261214_0018", "20261211_0017")
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        for table, column, value in (
+            ("ingestion_jobs", "status", "FAILED"),
+            ("provider_operations", "state", "completed"),
+            ("analysis_reservations", "state", "needs_reconciliation"),
+        ):
+            connection.execute(text(f"CREATE TABLE {table} (id TEXT PRIMARY KEY, {column} TEXT NOT NULL)"))
+            connection.execute(text(f"INSERT INTO {table} VALUES ('historical', :value)"), {"value": value})
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.upgrade()
+        assert connection.execute(text("SELECT COUNT(*) FROM maintenance_claims")).scalar_one() == 0
+        with pytest.raises(IntegrityError), connection.begin_nested():
+            connection.execute(text("INSERT INTO maintenance_claims VALUES ('scope', 'token', NULL, CURRENT_TIMESTAMP, '{}')"))
+        for name, table, _ in revision.module.INDEXES:
+            assert name in {row["name"] for row in inspect(connection).get_indexes(table)}
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.downgrade()
+        assert not inspect(connection).has_table("maintenance_claims")
+        assert connection.execute(text("SELECT state FROM analysis_reservations")).scalar_one() == "needs_reconciliation"
+        assert connection.execute(text("SELECT state FROM provider_operations")).scalar_one() == "completed"
+        assert connection.execute(text("SELECT status FROM ingestion_jobs")).scalar_one() == "FAILED"
     engine.dispose()

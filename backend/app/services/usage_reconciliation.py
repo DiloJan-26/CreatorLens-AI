@@ -4,10 +4,16 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy.orm import aliased
 
 from app.core.config import get_settings
-from app.db.models.account import ACTIVE_STATES, AnalysisReservation, DispatchOutbox, ProviderOperation, UsageEvent
+from app.db.models.account import (
+    ACTIVE_STATES, HELD_RESERVATION_PREDICATE,
+    AnalysisReservation, DispatchOutbox, ProviderOperation, UsageEvent,
+)
+from app.db.models.ingestion_job import IngestionJob
+from app.db.models.project import Project
 from app.db.session import database_session
 from app.extraction.accounting import has_operation_event
 from app.schemas.ingestion import IngestionJobStatus as Status, TERMINAL_JOB_STATUSES
@@ -186,8 +192,92 @@ def _expire_extraction(session, job, reservation):
     return True
 
 
+def _reconcile_locked_provider(session, operation, job, reservation, cutoff):
+    if operation.state not in ("admitted", "running"):
+        return ProviderDecision(operation.id, "unchanged", review_required=operation.state == "needs_reconciliation")
+    if job is not None and job.status not in TERMINAL_JOB_STATUSES:
+        return ProviderDecision(operation.id, "execution_active")
+    if operation.kind in EXTRACTION_KINDS and operation.state == "admitted":
+        decision = _settle_no_send(session, operation, job, reservation)
+        if decision.decision in {"verified_no_send", "conflict"}:
+            return decision
+    if _utc(operation.created_at) >= cutoff:
+        return ProviderDecision(operation.id, "not_due")
+    changed = flag_uncertain(session, operation, reservation, event_prefix="provider")
+    return ProviderDecision(operation.id, "uncertain", changed, review_required=True)
+
+
+def reconcile_provider_operation(operation_id, *, owner_user_id, review_seconds):
+    """Visit one operation without making an execution-closure decision."""
+    with database_session() as session:
+        operation, job, reservation = lock_provider_operation(session, operation_id, owner_user_id=owner_user_id)
+        if operation is None:
+            return ProviderDecision(operation_id, "identity_unverified", review_required=True)
+        cutoff = database_now(session) - timedelta(seconds=review_seconds)
+        reservation_id, job_id = reservation.id, reservation.job_id
+        decision = _reconcile_locked_provider(session, operation, job, reservation, cutoff)
+    report(decision.decision.upper(), reservation_id, job_id=job_id, operation_id=operation_id,
+           level=logging.INFO if decision.changed else logging.DEBUG)
+    return decision
+
+
+def provider_candidates(session, *, owner_user_id=None, reservation_id=None, after=None, limit, review_seconds):
+    op, reservation, job = ProviderOperation, AnalysisReservation, IngestionJob
+    cutoff = database_now(session) - timedelta(seconds=review_seconds)
+    query = select(op.id, op.user_id, op.reservation_id).join(
+        reservation, (op.reservation_id == reservation.id) & (op.user_id == reservation.user_id)
+        & (op.project_id == reservation.project_id),
+    ).join(Project, (Project.id == reservation.project_id) & (Project.owner_user_id == reservation.user_id)).outerjoin(
+        job, (job.id == reservation.job_id) & (job.project_id == reservation.project_id),
+    ).where(
+        op.state.in_(("admitted", "running")),
+        or_(reservation.job_id.is_(None), job.status.in_(TERMINAL_JOB_STATUSES)),
+        or_(op.created_at < cutoff, and_(op.state == "admitted", op.kind.in_(EXTRACTION_KINDS),
+                                        op.operation_key.is_not(None), job.status == Status.FAILED,
+                                        job.lease_expires_at.is_(None), job.execution_deadline_at.is_not(None))),
+    )
+    if owner_user_id is not None:
+        query = query.where(op.user_id == owner_user_id)
+    if reservation_id is not None:
+        query = query.where(op.reservation_id == reservation_id)
+    if after is not None:
+        query = query.where(op.id > after)
+    return session.execute(query.order_by(op.id).limit(limit)).all()
+
+
+def credit_candidates(session, *, owner_user_id=None, reservation_id=None, after=None, limit):
+    reservation, job, op = AnalysisReservation, IngestionJob, ProviderOperation
+    ingress = aliased(DispatchOutbox)
+    outbox = DispatchOutbox
+    accepted = ("claimed", "closed", "exhausted")
+    valid_outbox = (
+        ((outbox.id == job.id) & (outbox.task_name == "creatorlens.ingest_project"))
+        | ((outbox.id == literal("index:") + job.id) & (outbox.task_name == "creatorlens.index_project"))
+    ) & (outbox.argument == job.id) & outbox.state.in_(accepted)
+    query = select(reservation.id, reservation.user_id, reservation.id.label("reservation_id")).join(
+        job, (job.id == reservation.job_id) & (job.project_id == reservation.project_id),
+    ).join(Project, (Project.id == reservation.project_id) & (Project.owner_user_id == reservation.user_id)).where(
+        HELD_RESERVATION_PREDICATE, job.status == Status.FAILED, job.lease_expires_at.is_(None),
+        job.execution_deadline_at.is_not(None), job.completed_at.is_not(None),
+        select(ingress.id).where(ingress.reservation_id == reservation.id, ingress.id == job.id).exists(),
+        ~select(outbox.id).where(outbox.reservation_id == reservation.id, ~valid_outbox).exists(),
+        ~select(op.id).where(op.reservation_id == reservation.id, or_(
+            op.user_id != reservation.user_id, op.project_id != reservation.project_id,
+            ~or_(and_(op.kind.in_(EXTRACTION_KINDS), op.state == "safe_failure"),
+                 and_(op.kind.not_in(EXTRACTION_KINDS), op.state == "not_invoked")),
+        )).exists(),
+    )
+    if owner_user_id is not None:
+        query = query.where(reservation.user_id == owner_user_id)
+    if reservation_id is not None:
+        query = query.where(reservation.id == reservation_id)
+    if after is not None:
+        query = query.where(reservation.id > after)
+    return session.execute(query.order_by(reservation.id).limit(limit)).all()
+
+
 def mark_uncertain_operations(session, *, now=None, after_seconds=None, limit=None):
-    """Keep the existing dispatch hook safe. Only exact expired authority can be fenced."""
+    """Compatibility batch for explicit callers. Maintenance uses exact isolated decisions."""
     settings = get_settings()
     after_seconds = max(settings.reconciliation_after_seconds, after_seconds or 0)
     limit = settings.reconciliation_batch_size if limit is None else max(1, min(limit, settings.reconciliation_batch_size))
@@ -214,13 +304,7 @@ def mark_uncertain_operations(session, *, now=None, after_seconds=None, limit=No
             if kind not in EXTRACTION_KINDS or not _expire_extraction(session, job, reservation):
                 continue
         operation = session.get(ProviderOperation, operation_id, with_for_update=True, populate_existing=True)
-        if kind in EXTRACTION_KINDS:
-            decision = _settle_no_send(session, operation, job, reservation)
-            if decision.changed:
-                marked += 1
-                report("PROVIDER_NO_SEND_VERIFIED", reservation.id, job_id=reservation.job_id, operation_id=operation.id)
-                continue
-        marked += flag_uncertain(session, operation, reservation, event_prefix="provider")
+        marked += _reconcile_locked_provider(session, operation, job, reservation, cutoff).changed
 
     claims = session.scalars(select(UsageEvent).where(
         UsageEvent.kind == "ingestion_claimed", UsageEvent.created_at < cutoff,

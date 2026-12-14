@@ -56,6 +56,9 @@ def authenticate_request(scope, settings):
         elif path in {"/api/engineering/access","/api/engineering/unlock","/api/engineering/lock"}:
             if request.method != ("GET" if path.endswith("/access") else "POST"):
                 raise HTTPException(405,"Method not allowed.")
+        elif path == "/api/account/refresh":
+            if request.method != "POST":
+                raise HTTPException(405,"Method not allowed.")
         elif path.startswith("/health/") or path in {"/docs","/redoc","/openapi.json"}:
             require_admin(session,principal)
             if request.method != "GET" or settings.environment not in {"local","test"} and path in {"/docs","/redoc","/openapi.json"}:

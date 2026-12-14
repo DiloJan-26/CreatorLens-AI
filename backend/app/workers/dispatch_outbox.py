@@ -10,7 +10,8 @@ from sqlalchemy import or_, select
 from app.core.config import get_settings, setting_value
 from app.core.failures import Failure
 from app.core.logging import report_failure
-from app.db.models.account import AppUser, DispatchOutbox
+from app.db.models.account import AnalysisReservation, AppUser, DispatchOutbox
+from app.db.models.ingestion_job import IngestionJob
 from app.db.session import database_session
 from app.schemas.ingestion import IngestionJobStatus as Status, TERMINAL_JOB_STATUSES
 from app.services.execution_authority import (
@@ -22,12 +23,22 @@ from app.services.execution_authority import (
 logger = logging.getLogger(__name__)
 TASK_NAMES = {"extraction": "creatorlens.ingest_project", "index": "creatorlens.index_project"}
 OUTBOX_BACKOFF_CAP_SECONDS = 30
+MAINTENANCE_DELIVERY_HEADER = "creatorlens_maintenance"
 
 
 @dataclass(frozen=True, slots=True)
 class PublicationAttempt:
     claim: ExecutionClaim
     number: int
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchResult:
+    attempts: int = 0
+    acknowledged: int = 0
+    failures: int = 0
+    broker_unavailable: bool = False
+    deferred: bool = False
 
 
 def close_outbox(outbox, state="closed"):
@@ -44,13 +55,17 @@ def _log(event, code, claim, *, attempt=None, exc=None, level=logging.INFO, disp
     )
 
 
-def _delivery(session, identifier, attempt=None):
+def _delivery(session, identifier, attempt=None, *, owner_user_id=None):
     phase = "index" if identifier.startswith("index:") else "extraction"
     job_id = identifier.removeprefix("index:") if phase == "index" else identifier
-    job, reservation = lock_job_scope(session, job_id)
+    job, reservation = lock_job_scope(session, job_id, owner_user_id=owner_user_id)
     outbox = session.get(DispatchOutbox, identifier, populate_existing=True, with_for_update=True)
     if outbox is None or outbox.state not in DISPATCHABLE_OUTBOX_STATES:
         return None
+    if owner_user_id is not None:
+        actual = session.get(AnalysisReservation, outbox.reservation_id, populate_existing=True)
+        if job is None or actual is None or actual.user_id != owner_user_id:
+            return None
     if attempt is not None and (
         job is None or job.execution_generation != attempt.claim.generation
         or outbox.state != "publishing" or outbox.attempts != attempt.number
@@ -113,9 +128,9 @@ def _end_delivery(session, job, outbox, claim, code):
     _log("outbox.dispatch_closed", code, claim, attempt=outbox.attempts, level=logging.WARNING)
 
 
-def _reserve_attempt(identifier, settings):
+def _reserve_attempt(identifier, settings, *, owner_user_id=None):
     with database_session() as session:
-        delivery = _delivery(session, identifier)
+        delivery = _delivery(session, identifier, owner_user_id=owner_user_id)
         if delivery is None:
             return None
         job, outbox, claim, deadline, now = delivery
@@ -158,51 +173,85 @@ def _record_attempt(attempt, outcome, settings):
         outbox.next_attempt_at = min(deadline, now + timedelta(seconds=delay))
 
 
+def _due(now):
+    return (DispatchOutbox.state.in_(DISPATCHABLE_OUTBOX_STATES),
+            or_(DispatchOutbox.next_attempt_at.is_(None), DispatchOutbox.next_attempt_at <= now))
+
+
+def outbox_candidates(session, *, owner_user_id=None, after=None, limit):
+    now = database_now(session)
+    job = IngestionJob
+    query = select(DispatchOutbox.id, AnalysisReservation.user_id, DispatchOutbox.reservation_id).join(
+        AnalysisReservation, AnalysisReservation.id == DispatchOutbox.reservation_id,
+    ).join(job, (job.id == AnalysisReservation.job_id) & (job.project_id == AnalysisReservation.project_id)).where(
+        *_due(now), DispatchOutbox.task_name.in_(tuple(TASK_NAMES.values())),
+        or_(job.status.in_(TERMINAL_JOB_STATUSES),
+            (job.execution_deadline_at > now) & or_(
+                (job.status == Status.PENDING) & (job.lease_expires_at > now),
+                (job.status == Status.CHUNKING) & job.lease_expires_at.is_(None),
+            )),
+    )
+    if owner_user_id is not None:
+        query = query.where(AnalysisReservation.user_id == owner_user_id)
+    if after is not None:
+        query = query.where(DispatchOutbox.id > after)
+    return session.execute(query.order_by(DispatchOutbox.id).limit(limit)).all()
+
+
+def publish_outbox_item(identifier, settings, *, owner_user_id=None, before_send=None):
+    """Publish a reserved attempt outside SQL, with an optional maintenance fence."""
+    from celery import current_task
+    from app.workers.celery_app import celery_app
+
+    attempt = _reserve_attempt(identifier, settings, owner_user_id=owner_user_id)
+    if attempt is None:
+        return DispatchResult(deferred=True)
+    claim = attempt.claim
+    _log("outbox.attempt_reserved", "DISPATCH_ATTEMPT_RESERVED", claim, attempt=attempt.number)
+    if before_send is not None and not before_send():
+        # The durable attempt lease handles recovery if our authority is gone.
+        return DispatchResult(deferred=True)
+    parent_headers = getattr(getattr(current_task, "request", None), "headers", None) or {}
+    marked = before_send is not None or parent_headers.get(MAINTENANCE_DELIVERY_HEADER)
+    options = {"headers": {MAINTENANCE_DELIVERY_HEADER: True}} if marked else {}
+    try:
+        celery_app.send_task(TASK_NAMES[claim.phase], args=[claim.job_id], task_id=identifier, retry=False, **options)
+    except EncodeError as exc:
+        outcome = "pending"
+        _log("outbox.publication_failed", "DISPATCH_NOT_SENT", claim,
+             attempt=attempt.number, exc=exc, dispatch="not_sent", level=logging.WARNING)
+    except Exception as exc:
+        outcome = "uncertain"
+        _log("outbox.publication_unconfirmed", "DISPATCH_UNCONFIRMED", claim,
+             attempt=attempt.number, exc=exc, dispatch="unknown", level=logging.WARNING)
+    else:
+        outcome = "sent"
+    failures = int(outcome != "sent")
+    try:
+        _record_attempt(attempt, outcome, settings)
+    except Exception as exc:
+        failures += 1
+        _log("outbox.result_write_failed", "DISPATCH_RESULT_WRITE_FAILED", claim,
+             attempt=attempt.number, exc=exc, dispatch="unknown", level=logging.ERROR)
+    return DispatchResult(1, int(outcome == "sent"), failures, outcome == "uncertain")
+
+
 def dispatch(only_id=None, limit=None):
     """Publish up to the configured batch limit of due outbox records."""
-    from app.workers.celery_app import celery_app
-    from app.services.usage_reconciliation import mark_uncertain_operations
-
     settings = get_settings()
     limit = min(setting_value(settings, "outbox_batch_size"),
                 max(1, limit) if limit is not None else setting_value(settings, "outbox_batch_size"))
-    # Retain the existing provider review hook in its separate SQL transaction.
     with database_session() as session:
-        mark_uncertain_operations(session)
-    with database_session() as session:
-        query = select(DispatchOutbox.id).where(
-            DispatchOutbox.state.in_(DISPATCHABLE_OUTBOX_STATES),
-            or_(DispatchOutbox.next_attempt_at.is_(None), DispatchOutbox.next_attempt_at <= database_now(session)),
-        )
+        query = select(DispatchOutbox.id).where(*_due(database_now(session)))
         if only_id is not None:
             query = query.where(DispatchOutbox.id == only_id)
         identifiers = session.scalars(query.order_by(DispatchOutbox.created_at, DispatchOutbox.id).limit(limit)).all()
-
     sent = 0
     for identifier in identifiers:
-        attempt = _reserve_attempt(identifier, settings)
-        if attempt is None:
-            continue
-        claim = attempt.claim
-        _log("outbox.attempt_reserved", "DISPATCH_ATTEMPT_RESERVED", claim, attempt=attempt.number)
-        try:
-            celery_app.send_task(TASK_NAMES[claim.phase], args=[claim.job_id], task_id=identifier, retry=False)
-        except EncodeError as exc:
-            outcome = "pending"
-            _log("outbox.publication_failed", "DISPATCH_NOT_SENT", claim,
-                 attempt=attempt.number, exc=exc, dispatch="not_sent", level=logging.WARNING)
-        except Exception as exc:
-            outcome = "uncertain"
-            _log("outbox.publication_unconfirmed", "DISPATCH_UNCONFIRMED", claim,
-                 attempt=attempt.number, exc=exc, dispatch="unknown", level=logging.WARNING)
-        else:
-            outcome = "sent"
-            sent += 1
-        try:
-            _record_attempt(attempt, outcome, settings)
-        except Exception as exc:
-            _log("outbox.result_write_failed", "DISPATCH_RESULT_WRITE_FAILED", claim,
-                 attempt=attempt.number, exc=exc, dispatch="unknown", level=logging.ERROR)
+        result = publish_outbox_item(identifier, settings)
+        sent += result.acknowledged
+        if result.broker_unavailable:
+            break
     return sent
 
 
