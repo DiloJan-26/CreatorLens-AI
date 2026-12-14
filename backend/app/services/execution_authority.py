@@ -33,6 +33,10 @@ STAGES = {
 logger = logging.getLogger(__name__)
 
 
+def execution_publication_id(job_id, generation):
+    return str(uuid5(NAMESPACE_URL, f"creatorlens-execution:{job_id}:{generation}"))
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionClaim:
     job_id: str
@@ -49,7 +53,7 @@ class ExecutionClaim:
 
     @property
     def publication_id(self) -> str:
-        return str(uuid5(NAMESPACE_URL, f"creatorlens-execution:{self.job_id}:{self.generation}"))
+        return execution_publication_id(self.job_id, self.generation)
 
 
 class ExecutionRejected(HTTPException):

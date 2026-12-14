@@ -35,7 +35,9 @@ def refresh_account():
 def usage():
     principal=require_principal()
     with database_session() as session:
-        events=session.scalars(select(UsageEvent).where(UsageEvent.user_id==principal.user_id).order_by(UsageEvent.created_at.desc()).limit(50)).all()
+        events=session.scalars(select(UsageEvent).where(
+            UsageEvent.user_id==principal.user_id, ~UsageEvent.kind.startswith("operator_", autoescape=True),
+        ).order_by(UsageEvent.created_at.desc()).limit(50)).all()
         reservations = reservation_executions(session, principal.user_id, limit=50)
         return {
             "balance": balance(session, principal.user_id),

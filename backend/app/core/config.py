@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     environment: str = Field(default="local", alias="ENVIRONMENT")
     deployment_version: str | None = Field(default=None, alias="DEPLOYMENT_VERSION", pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
     engineering_access_key: SecretStr | None = Field(default=None, alias="ENGINEERING_ACCESS_KEY", repr=False)
+    operator_preview_key: SecretStr | None = Field(default=None, alias="OPERATOR_PREVIEW_KEY", repr=False)
     engineering_unlock_seconds: int = Field(default=1800, alias="ENGINEERING_UNLOCK_SECONDS", ge=60, le=3600)
 
     @field_validator("engineering_access_key", mode="before")

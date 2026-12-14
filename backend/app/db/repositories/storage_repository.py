@@ -409,6 +409,8 @@ def publish_rag_index(
     with database_session() as session:
         job = fence_write(session, project_id, "sql_index_publication", "index")
         claim = current_execution.get()
+        if claim is None and any(getattr(chunk, "publication_id", None) for chunk in chunks):
+            reject("EXECUTION_CONTEXT_REQUIRED", "sql_index_publication")
         if claim is not None and any(
             chunk.project_id != project_id or getattr(chunk, "publication_id", None) != claim.publication_id
             for chunk in chunks

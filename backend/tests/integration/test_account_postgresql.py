@@ -116,6 +116,8 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             verify_execution_races(scoped, monkeypatch)
             from tests.integration.maintenance_race_cases import verify_maintenance_races
             verify_maintenance_races(scoped, monkeypatch)
+            from tests.integration.operator_race_cases import verify_operator_races
+            verify_operator_races(scoped, monkeypatch)
             _verify_evaluation_publication_race(scoped,monkeypatch)
             _verify_index_publication_race(scoped, project, monkeypatch)
         finally:scoped.dispose()

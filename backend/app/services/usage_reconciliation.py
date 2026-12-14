@@ -43,13 +43,14 @@ def _has_conflict(session, operation):
     ).limit(1)) is not None
 
 
-def _closed_execution(session, job, reservation):
+def _closed_execution(session, job, reservation, *, outboxes=None):
     if (job is None or job.status != Status.FAILED or job.lease_expires_at is not None
             or job.execution_deadline_at is None or job.completed_at is None):
         return False
-    outboxes = session.scalars(select(DispatchOutbox).where(
-        DispatchOutbox.reservation_id == reservation.id,
-    )).all()
+    if outboxes is None:
+        outboxes = session.scalars(select(DispatchOutbox).where(
+            DispatchOutbox.reservation_id == reservation.id,
+        )).all()
     expected = {
         job.id: "creatorlens.ingest_project", f"index:{job.id}": "creatorlens.index_project",
     }
@@ -121,6 +122,21 @@ def _verified_no_send(session, operation):
     return operation.state == "not_invoked" and has_operation_event(session, operation, "provider_not_invoked")
 
 
+def failed_credit_ledger(session, reservation, entitlement):
+    held = session.scalar(select(func.count()).select_from(AnalysisReservation).where(
+        AnalysisReservation.user_id == reservation.user_id, AnalysisReservation.state.in_(ACTIVE_STATES),
+    ))
+    settled = session.scalar(select(UsageEvent.id).where(
+        UsageEvent.reference_id == reservation.id,
+        UsageEvent.kind.in_(("analysis_failed", "analysis_cancelled", "analysis_expired", "analysis_completed")),
+    ).limit(1))
+    return {
+        "held": held, "settlement": settled,
+        "consistent": (settled is None and 0 < held == entitlement.reserved
+                       and entitlement.reserved + entitlement.consumed <= entitlement.granted),
+    }
+
+
 def _credit_decision(session, reservation_id, owner_user_id, *, apply):
     entitlement, job, reservation = lock_reservation_scope(session, reservation_id, owner_user_id=owner_user_id)
     if reservation is None:
@@ -142,14 +158,7 @@ def _credit_decision(session, reservation_id, owner_user_id, *, apply):
         return replace(decision, reason="unresolved_provider_operation")
     if any(not _verified_no_send(session, row) for row in operations):
         return replace(decision, reason="provider_work_requires_review")
-    held = session.scalar(select(func.count()).select_from(AnalysisReservation).where(
-        AnalysisReservation.user_id == reservation.user_id, AnalysisReservation.state.in_(ACTIVE_STATES),
-    ))
-    settled = session.scalar(select(UsageEvent.id).where(
-        UsageEvent.reference_id == reservation.id,
-        UsageEvent.kind.in_(("analysis_failed", "analysis_cancelled", "analysis_expired", "analysis_completed")),
-    ).limit(1))
-    if settled is not None or not 0 < held == entitlement.reserved or entitlement.reserved + entitlement.consumed > entitlement.granted:
+    if not failed_credit_ledger(session, reservation, entitlement)["consistent"]:
         return replace(decision, reason="financial_ledger_mismatch")
     if not apply:
         return replace(decision, reason="eligible", review_required=False)

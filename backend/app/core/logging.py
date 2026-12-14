@@ -38,6 +38,7 @@ _FIELDS = frozenset({
     "execution_phase", "execution_generation", "provider_exposure",
     "maintenance_id", "maintenance_trigger", "maintenance_decision", "maintenance_reason",
     "maintenance_credits_released", "abandoned_lease",
+    "operator_id", "operator_audit_id", "publication_id",
 })
 _MAINTENANCE_SUMMARY_FIELDS = frozenset({
     "status", "jobs_examined", "jobs_closed", "indexing_recovered", "providers_reconciled",
@@ -209,5 +210,6 @@ def _configured_secret_values(settings: Settings) -> tuple[str, ...]:
         settings.deepgram_api_key,
         settings.langsmith_api_key,
         settings.engineering_access_key.get_secret_value() if settings.engineering_access_key else None,
+        settings.operator_preview_key.get_secret_value() if getattr(settings, "operator_preview_key", None) else None,
     )
     return tuple(value for value in values if value)
