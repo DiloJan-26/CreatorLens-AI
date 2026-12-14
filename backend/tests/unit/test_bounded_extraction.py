@@ -201,7 +201,11 @@ def test_cross_user_slot_and_revoked_worker_cannot_admit(db_session,owned):
 def test_recreation_after_known_failed_billing_cannot_buy_free_retries(db_session,owned):
     principal,_,reservation,_,s=owned
     identifier=admit(db_session,owned)
-    accounting.finish(db_session,identifier,"unavailable");db_session.flush()
+    accounting.claim(db_session,identifier,principal)
+    assert accounting.finish(db_session,identifier,"unavailable",response_status=404)
+    from app.services.execution_authority import current_execution, invalidate_execution
+    assert invalidate_execution(db_session, current_execution.get())
+    db_session.flush()
     settle(db_session,reservation.id,"failed",verified_no_active_work=True)
     project=ProjectRepository(db_session).create(project_id=str(uuid4()),content_1_url=URL,content_2_url=OTHER,content_1_platform="youtube",content_2_platform="youtube",status="created")["project_id"]
     new,_=reserve(db_session,principal,project,"bounded-request-2");job=JobRepository(db_session).create(project);new.job_id=job.id
@@ -284,6 +288,10 @@ def test_stale_running_operation_and_claim_only_crash_require_review(db_session,
     from app.services.usage_reconciliation import mark_uncertain_operations
     identifier=admit(db_session,owned);accounting.claim(db_session,identifier,owned[0])
     row=db_session.get(ProviderOperation,identifier);row.created_at=datetime.now(UTC)-timedelta(minutes=20);db_session.flush()
+    assert mark_uncertain_operations(db_session) == 0
+    assert (owned[3].status, row.state) == ("EXTRACTING_METADATA", "running")
+    owned[3].lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    db_session.flush()
     assert mark_uncertain_operations(db_session)==1 and row.state=="needs_reconciliation"
     assert not accounting.finish(db_session,identifier,"completed")
 
@@ -382,7 +390,7 @@ def test_crash_before_first_provider_operation_is_reviewed(db_session, owned, mo
     monkeypatch.setattr("app.services.usage_reconciliation.database_now", lambda _: later)
     assert mark_uncertain_operations(db_session, now=later) == 0
     assert owned[2].state=="needs_reconciliation" and balance(db_session,owned[0].user_id)["reserved"]==1
-    assert owned[3].status=="FAILED" and owned[3].error_code=="NEEDS_RECONCILIATION"
+    assert owned[3].status=="FAILED" and owned[3].error_code=="EXECUTION_EXPIRED"
 
 
 def test_compatible_cache_avoids_provider_requests(db_session,owned,monkeypatch):

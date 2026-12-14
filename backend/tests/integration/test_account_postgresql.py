@@ -440,9 +440,7 @@ def _verify_conflicting_terminal_transitions(engine, monkeypatch):
                 assert (project_record.status, reservation.state) == ("partial_ready", "completed")
                 assert (entitlement.consumed, entitlement.reserved) == (1, 0)
             elif reconcile:
-                assert (job.status, job.error_code) == ("FAILED", "NEEDS_RECONCILIATION")
-                assert (project_record.status, reservation.state) == ("indexing", "needs_reconciliation")
-                assert (entitlement.consumed, entitlement.reserved) == (0, 1)
+                pytest.fail("Financial age scanning must not invalidate an indexing job.")
             else:
                 assert (job.status, job.error_code) == ("FAILED", "EXTRACTION_UNAVAILABLE")
                 assert (project_record.status, reservation.state) == ("failed", "failed")

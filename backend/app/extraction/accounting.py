@@ -1,5 +1,6 @@
 """Owned provider attempts and conservative USD reservations; history is preserved."""
 from app.core.config import setting_value
+from dataclasses import replace
 from datetime import datetime, UTC
 from decimal import Decimal
 from hashlib import sha256
@@ -11,10 +12,15 @@ from app.core.access import owned_project, require_principal
 from app.core.config import get_settings
 from app.core.request_limits import enforce_rate
 from app.db.session import database_session
-from app.db.models.account import BudgetAccount, ProviderOperation, AnalysisReservation
+from app.db.models.account import AnalysisReservation, BudgetAccount, ProviderOperation, UsageEvent
 from app.services.account_usage import event
 from app.services.execution_authority import (
-    check_live_deadline, fence, lock_execution_job, reject, require_execution, validate_locked_execution,
+    STAGES, _utc, check_live_deadline, current_execution, database_now, fence,
+    lock_execution_job, matching_outbox, reject, require_execution, validate_locked_execution,
+)
+from app.services.provider_settlement import (
+    EXTRACTION_KINDS, OPEN_FOR_REVIEW, ProviderDecision, financial_review_required, lock_provider_operation,
+    record_confirmed_outcome, report,
 )
 from app.extraction.policy import configuration, input_url, source_key, SLOTS, POLICY_VERSION, SUPPORTED_PLATFORMS, ExtractionSafetyError
 
@@ -100,6 +106,7 @@ def claim(session, operation_id, principal):
     if execution.user_id != principal.user_id:
         raise ExtractionSafetyError("Provider operation is not owned by this worker.")
     job = lock_execution_job(session, execution, "provider_dispatch")
+    reservation = validate_locked_execution(session, execution, job, "provider_dispatch")
     row = session.scalar(select(ProviderOperation).where(
         ProviderOperation.id == operation_id,
         ProviderOperation.reservation_id == execution.reservation_id,
@@ -109,22 +116,45 @@ def claim(session, operation_id, principal):
     if (not row or row.state != "admitted"
             or (row.provider_details or {}).get("execution_generation") != execution.generation):
         raise ExtractionSafetyError("Provider work is revoked, duplicate or requires reconciliation.")
-    reservation = validate_locked_execution(session, execution, job, "provider_dispatch")
+    check_live_deadline(session, job, execution, "provider_dispatch")
     row.state = "running"
     event(session, row.user_id, "extraction_started", row.id)
     bind_diagnostics(job_id=reservation.job_id, reservation_id=row.reservation_id)
     return dict(row.provider_details)
 
 
-def finish(session, operation_id, state, *, response_status=None, request_id=None, verified_duration=None, latency_ms=None):
+def settle_outcome(session, operation_id, state, *, response_status=None, request_id=None,
+                   verified_duration=None, latency_ms=None, require_live_result=False):
+    """Stage authenticated adapter evidence in the caller's transaction."""
     if state not in {"completed", "unavailable", "safe_failure", "needs_reconciliation"}:
         raise ValueError("Invalid provider settlement.")
-    row = session.scalar(select(ProviderOperation).where(ProviderOperation.id == operation_id).with_for_update())
-    # Late responses cannot revive uncertain work or double-settle a terminal operation.
-    if not row or row.state not in {"admitted", "running"}:
-        return False
-    row.state = state
+    row, job, reservation = lock_provider_operation(session, operation_id)
+    if row is None or row.kind not in EXTRACTION_KINDS:
+        report("SETTLEMENT_IDENTITY_UNVERIFIED", None, operation_id=operation_id)
+        return ProviderDecision(operation_id, "identity_unverified", review_required=True)
+    previous = row.state
     details = dict(row.provider_details or {})
+    review_required = financial_review_required(job, reservation)
+    if state == "needs_reconciliation":
+        if previous not in {"admitted", "running"}:
+            return ProviderDecision(operation_id, "unchanged", review_required=previous == state or review_required)
+    else:
+        # An admitted Supadata operation has no durable dispatch transition.
+        if previous == "admitted":
+            return ProviderDecision(operation_id, "dispatch_unverified", review_required=True)
+        if previous == "needs_reconciliation" and (
+            not dispatch_recorded(session, row)
+            or (state != "safe_failure" and type(response_status) is not int)
+        ):
+            return ProviderDecision(operation_id, "dispatch_unverified", review_required=True)
+        decision = record_confirmed_outcome(
+            session, row, job, state, provenance="supadata_adapter",
+            response_status=response_status, verified_duration=verified_duration,
+        )
+        decision = replace(decision, review_required=decision.review_required or review_required)
+        if decision.decision != "recorded" or previous not in {"running", "needs_reconciliation"}:
+            return decision
+    row.state = state
     details.update(settlement=state, response_status=response_status,
                    finished_at=datetime.now(UTC).isoformat(), provider_request_id=request_id, latency_ms=latency_ms)
     if verified_duration is not None and details.get("operation") == "metadata":
@@ -133,14 +163,52 @@ def finish(session, operation_id, state, *, response_status=None, request_id=Non
         details.update(cost_status="known_no_request_sent",estimated_cost_usd="0",estimated_quantity=0,known_billable_quantity=0)
     if state == "needs_reconciliation":
         details.update(cost_status="unknown_outcome_reserved", estimated_cost_usd=None)
-        reservation = session.get(AnalysisReservation, row.reservation_id)
-        if reservation.state in {"reserved", "processing"}:
+        if reservation.state in OPEN_FOR_REVIEW:
             reservation.state = "needs_reconciliation"
+    elif previous == "needs_reconciliation" and state != "safe_failure":
+        details["cost_status"] = "ended_cost_unconfirmed"
     row.provider_details = details
     # Full credit and USD reservations remain counted even after known failures.
     event(session, row.user_id, "extraction_" + state, row.id,
           {"provider": "supadata", "operation": details.get("operation"), "response_status": response_status})
-    return True
+    if state == "needs_reconciliation":
+        return ProviderDecision(operation_id, "uncertain", True, review_required=True, response_accepted=True)
+    accepted = previous == "running" and (
+        not require_live_result or state == "safe_failure" or _response_can_be_used(session, row, job, reservation)
+    )
+    if not accepted:
+        report("LATE_PROVIDER_OUTCOME_RECORDED", reservation.id, job_id=job.id if job else None,
+               operation_id=row.id)
+    return replace(decision, capacity_released=True, response_accepted=accepted)
+
+
+def _response_can_be_used(session, row, job, reservation):
+    claim = current_execution.get()
+    if (claim is None or job is None or claim.phase != "extraction"
+            or (claim.job_id, claim.reservation_id, claim.project_id, claim.user_id) !=
+            (job.id, reservation.id, reservation.project_id, reservation.user_id)
+            or claim.generation != job.execution_generation
+            or claim.generation != (row.provider_details or {}).get("execution_generation")
+            or job.status not in STAGES["extraction"] or reservation.state != "processing"
+            or job.lease_expires_at is None or job.execution_deadline_at is None):
+        return False
+    outbox = matching_outbox(session, claim)
+    return bool(outbox and outbox.state == "claimed"
+                and database_now(session) < min(_utc(job.lease_expires_at), _utc(job.execution_deadline_at)))
+
+
+def dispatch_recorded(session, row):
+    return has_operation_event(session, row, "extraction_started")
+
+
+def has_operation_event(session, row, kind):
+    return session.scalar(select(UsageEvent.id).where(
+        UsageEvent.event_key == f"{kind}:{row.id}", UsageEvent.user_id == row.user_id,
+    )) is not None
+
+
+def finish(session, operation_id, state, **kwargs):
+    return settle_outcome(session, operation_id, state, **kwargs).response_accepted
 
 
 def begin_current(project_id, slot, url, platform, operation):
@@ -152,9 +220,14 @@ def begin_current(project_id, slot, url, platform, operation):
     return identifier
 
 
-def finish_current(identifier, state, **kwargs):
+def settle_current_outcome(identifier, state, **kwargs):
+    """Return the adapter decision only after the settlement transaction commits."""
     with database_session() as session:
-        return finish(session, identifier, state, **kwargs)
+        return settle_outcome(session, identifier, state, require_live_result=True, **kwargs)
+
+
+def finish_current(identifier, state, **kwargs):
+    return settle_current_outcome(identifier, state, **kwargs).response_accepted
 
 
 def public_operation(row):

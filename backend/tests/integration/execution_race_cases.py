@@ -26,6 +26,7 @@ from app.schemas.ingestion import IngestionJobStatus as Status
 from app.services.account_usage import reserve
 from app.services import execution_authority as authority
 from app.services import execution_recovery as recovery
+from app.services import provider_admission, usage_reconciliation
 from app.workers import dispatch_outbox as relay
 from app.workers import job_runtime, owned_execution
 from tests.extraction_receipt_fixtures import owned_chunk, persist_slot
@@ -138,7 +139,7 @@ def verify_execution_races(engine, monkeypatch):
             return authority.invalidate_execution(session, claim)
 
     with monkeypatch.context() as patch:
-        for module in (owned_execution, storage, job_runtime, recovery, relay):
+        for module in (owned_execution, storage, job_runtime, recovery, relay, provider_admission, usage_reconciliation):
             patch.setattr(module, "database_session", database)
         patch.setattr(owned_execution, "get_settings", lambda: config)
         patch.setattr("app.workers.dispatch_outbox.dispatch", lambda **_: 1)
@@ -378,6 +379,7 @@ def verify_execution_races(engine, monkeypatch):
         )
         assert results == [False, True]
         assert storage.get_rag_chunks(identity.project_id) == [candidate.model_dump()]
+
         run(principal, recovered, lambda: job_runtime.transition_job(recovered.job_id, Status.INDEXING))
         with database() as session:
             job = session.get(IngestionJob, recovered.job_id)
@@ -404,3 +406,162 @@ def verify_execution_races(engine, monkeypatch):
             )
             assert session.get(ExtractionReceipt, (job.id, "content_1")).execution_generation == 1
         assert storage.get_rag_chunks(identity.project_id) == [candidate.model_dump()]
+
+        # A financially held terminal job frees capacity. The same entitlement
+        # lock prevents a simultaneous admission from seeing a partial closure.
+        principal, identity = prepare()
+        claim = worker("extraction", identity)
+        with database() as session:
+            next_project = project(session, principal)
+            alternate_project = project(session, principal)
+
+        def new_admission(project_id, key):
+            with database() as session:
+                try:
+                    return reserve(session, principal, project_id, key)[0].id
+                except HTTPException as exc:
+                    assert exc.status_code == 409
+                    return None
+
+        admitted, invalidated = race(lambda: new_admission(next_project, "capacity-race"), lambda: revoke(claim),
+                                     normalize_rejections=False)
+        assert invalidated is True
+        if admitted is None:
+            admitted = new_admission(next_project, "capacity-race")
+        assert admitted and new_admission(alternate_project, "another-active-work") is None
+        with database() as session:
+            assert session.get(IngestionJob, claim.job_id).status == "FAILED"
+            assert session.get(AnalysisReservation, claim.reservation_id).state == "processing"
+            assert session.get(UserEntitlement, principal.user_id).reserved == 2
+
+        def admit_extraction(principal, claim):
+            with database() as session, authority.execution_scope(claim):
+                token = current_principal.set(principal)
+                try:
+                    return accounting.admit(session, principal, claim.project_id, "content_1", URL,
+                                            "youtube", "metadata", settings=config, rate=False)
+                finally:
+                    current_principal.reset(token)
+
+        for dispatch_first in (False, True):
+            principal, identity = prepare()
+            claim = worker("extraction", identity)
+            operation_id = admit_extraction(principal, claim)
+            if not dispatch_first:
+                assert revoke(claim) is True
+
+            def dispatch_approved():
+                with database() as session:
+                    try:
+                        details = run(principal, claim, lambda: accounting.claim(session, operation_id, principal))
+                    except authority.ExecutionRejected as exc:
+                        assert exc.failure.code == "STALE_EXECUTION"
+                        return False
+                    assert details["execution_generation"] == claim.generation
+                    return True
+
+            def verify_no_send():
+                return usage_reconciliation.reconcile_no_send_operation(operation_id, owner_user_id=claim.user_id)
+
+            dispatched, decision = race(dispatch_approved, verify_no_send, normalize_rejections=False)
+            assert dispatched is dispatch_first
+            assert (decision.decision, decision.capacity_released) == (
+                ("no_send_unverified", False) if dispatch_first else ("verified_no_send", True)
+            )
+            if dispatch_first:
+                assert revoke(claim) is True
+                assert verify_no_send().decision == "no_send_unverified"
+            with database() as session:
+                row = session.get(ProviderOperation, operation_id)
+                assert row.state == ("running" if dispatch_first else "safe_failure")
+                assert accounting.dispatch_recorded(session, row) is dispatch_first
+                assert session.get(UserEntitlement, claim.user_id).reserved == 1
+                assert session.get(BudgetAccount, claim.user_id).reserved_usd == Decimal(".01")
+
+        # The dispatch-winning operation can settle whether the age marker
+        # acquired its transaction lock before the provider callback or after.
+        with database() as session:
+            session.get(ProviderOperation, operation_id).created_at = authority.database_now(session) - timedelta(days=1)
+
+        def late_response():
+            with database() as session:
+                return accounting.settle_outcome(session, operation_id, "completed", response_status=200,
+                                                 verified_duration=30, require_live_result=True)
+
+        def mark():
+            with database() as session:
+                return usage_reconciliation.mark_uncertain_operations(session)
+
+        late, marked = race(late_response, mark, normalize_rejections=False)
+        assert marked in {0, 1}
+        assert (late.decision, late.capacity_released, late.response_accepted) == ("recorded", True, False)
+        with database() as session:
+            operation = session.get(ProviderOperation, operation_id)
+            assert operation.state == "completed" and operation.provider_details["actual_billed_cost_usd"] is None
+            assert session.get(IngestionJob, claim.job_id).status == "FAILED"
+            assert session.get(UserEntitlement, claim.user_id).reserved == 1
+            assert session.get(BudgetAccount, claim.user_id).reserved_usd == Decimal(".01")
+
+        principal, identity = prepare()
+        claim = worker("extraction", identity)
+
+        def release():
+            return usage_reconciliation.reconcile_failed_reservation(claim.reservation_id, owner_user_id=claim.user_id)
+
+        result, revoked = race(release, lambda: revoke(claim), normalize_rejections=False)
+        assert revoked is True and result.reason in {"execution_unverified", "credit_released"}
+        other_releases = race(release, release, normalize_rejections=False)
+        assert sum(item.credits_released for item in (result, *other_releases)) == 1
+        with database() as session:
+            entitlement = session.get(UserEntitlement, claim.user_id)
+            assert (entitlement.reserved, entitlement.consumed) == (0, 0)
+            assert session.get(AnalysisReservation, claim.reservation_id).state == "failed"
+            assert session.get(BudgetAccount, claim.user_id).reserved_usd == 0
+            assert len(session.scalars(select(UsageEvent).where(
+                UsageEvent.event_key == f"analysis_failed:{claim.reservation_id}",
+            )).all()) == 1
+
+        # A genuinely completed project can subsequently admit Assistant work.
+        # A stale extraction failure cannot undo its known outcome while completion commits.
+        principal, identity = prepare()
+        extraction = worker("extraction", identity)
+        extraction_operation = admit_extraction(principal, extraction)
+        with database() as session:
+            run(principal, extraction, lambda: accounting.claim(session, extraction_operation, principal))
+            assert accounting.finish(session, extraction_operation, "completed", response_status=200, verified_duration=30)
+        handoff(principal, extraction)
+        ready = worker("index", identity)
+        assert run(principal, ready, lambda: storage.publish_rag_index(ready.project_id, [owned_chunk(ready)], []))
+        run(principal, ready, lambda: job_runtime.transition_job(ready.job_id, Status.INDEXING))
+
+        def record_stale_failure():
+            with database() as session:
+                return accounting.settle_outcome(session, extraction_operation, "needs_reconciliation")
+
+        _, stale = race(
+            lambda: run(principal, ready, lambda: job_runtime.complete_indexed_job(
+                ready.job_id, ready.project_id, Status.PARTIAL_READY,
+            )),
+            record_stale_failure, normalize_rejections=False,
+        )
+        assert (stale.decision, stale.changed) == ("unchanged", False)
+        # A late failure of independent Assistant work cannot reopen the completed credit.
+        with database() as session:
+            operation_id = provider_admission.admit(session, principal, ready.project_id, "assistant",
+                                                    settings=provider_admission.get_settings(), rate=False)
+        _, late = race(
+            lambda: run(principal, None, lambda: job_runtime.complete_indexed_job(
+                ready.job_id, ready.project_id, Status.PARTIAL_READY,
+            )),
+            lambda: provider_admission.finish(operation_id, known_response=False),
+            normalize_rejections=False,
+        )
+        assert late.decision == "uncertain"
+        with database() as session:
+            entitlement = session.get(UserEntitlement, ready.user_id)
+            assert (entitlement.reserved, entitlement.consumed) == (0, 1)
+            assert session.get(AnalysisReservation, ready.reservation_id).state == "completed"
+            assert session.get(IngestionJob, ready.job_id).status == "PARTIAL_READY"
+            assert session.get(ProviderOperation, extraction_operation).state == "completed"
+            assert session.get(ProviderOperation, operation_id).state == "needs_reconciliation"
+            assert session.get(BudgetAccount, ready.user_id).reserved_usd == Decimal(".02")

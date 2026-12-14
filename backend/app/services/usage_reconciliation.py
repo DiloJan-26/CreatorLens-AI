@@ -1,92 +1,240 @@
-"""Flag uncertain work for review. Elapsed time never proves a refundable failure."""
-from datetime import datetime,UTC,timedelta
-from sqlalchemy import select
-from app.db.models.account import ProviderOperation,AnalysisReservation,DispatchOutbox,UsageEvent
-from app.db.models.project import Project
-from app.db.repositories.job_repository import JobRepository
-from app.schemas.ingestion import TERMINAL_JOB_STATUSES
-from app.services.account_usage import event, lock_entitlement
-from app.services.execution_authority import database_now
+"""Reconcile exact executions and provider operations without refunding monetary exposure."""
+
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+import logging
+
+from sqlalchemy import func, select
+
+from app.core.config import get_settings
+from app.db.models.account import ACTIVE_STATES, AnalysisReservation, DispatchOutbox, ProviderOperation, UsageEvent
+from app.db.session import database_session
+from app.extraction.accounting import has_operation_event
+from app.schemas.ingestion import IngestionJobStatus as Status, TERMINAL_JOB_STATUSES
+from app.services.account_usage import event, settle_locked
+from app.services.execution_authority import ExecutionClaim, _utc, database_now, end_execution, matching_outbox
+from app.services.provider_settlement import (
+    CONFLICT_EVENT, EXTRACTION_KINDS, OUTCOME_EVENT, UNRESOLVED_STATES, ProviderDecision,
+    financial_review_required, flag_uncertain, lock_provider_operation, lock_reservation_scope,
+    record_confirmed_outcome, report,
+)
 
 
-def mark_uncertain_operations(session,*,now=None,after_seconds=None,limit=None):
-    from app.core.config import get_settings
-    settings=get_settings()
-    after_seconds=settings.reconciliation_after_seconds if after_seconds is None else max(settings.reconciliation_after_seconds,after_seconds)
-    limit=settings.reconciliation_batch_size if limit is None else max(1,min(limit,settings.reconciliation_batch_size))
-    now=now or datetime.now(UTC)
-    cutoff = now-timedelta(seconds=max(600,after_seconds))
+@dataclass(frozen=True, slots=True)
+class CreditDecision:
+    reservation_id: str
+    reason: str
+    job_id: str | None = None
+    changed: bool = False
+    review_required: bool = True
+    execution_active: bool | None = None
+    credits_released: int = 0
+
+
+def _has_conflict(session, operation):
+    return session.scalar(select(UsageEvent.id).where(
+        UsageEvent.kind == CONFLICT_EVENT, UsageEvent.reference_id.startswith(operation.id + ":"),
+    ).limit(1)) is not None
+
+
+def _closed_execution(session, job, reservation):
+    if (job is None or job.status != Status.FAILED or job.lease_expires_at is not None
+            or job.execution_deadline_at is None or job.completed_at is None):
+        return False
+    outboxes = session.scalars(select(DispatchOutbox).where(
+        DispatchOutbox.reservation_id == reservation.id,
+    )).all()
+    expected = {
+        job.id: "creatorlens.ingest_project", f"index:{job.id}": "creatorlens.index_project",
+    }
+    return any(row.id == job.id for row in outboxes) and all(
+        expected.get(row.id) == row.task_name and row.argument == job.id
+        and row.state in {"claimed", "closed", "exhausted"} for row in outboxes
+    )
+
+
+def _settle_no_send(session, operation, job, reservation):
+    details = operation.provider_details or {}
+    generation = details.get("execution_generation")
+    if _has_conflict(session, operation):
+        return ProviderDecision(operation.id, "conflict", review_required=True)
+    if (operation.state == "safe_failure"
+            and details.get("cost_status") == "known_no_request_sent"
+            and has_operation_event(session, operation, "extraction_safe_failure")):
+        return ProviderDecision(operation.id, "duplicate", review_required=financial_review_required(job, reservation))
+    if (operation.kind not in EXTRACTION_KINDS or operation.state != "admitted"
+            or details.get("provider") != "supadata"
+            or details.get("admission_policy") != "bounded-account-independent-1.0.0"
+            or not operation.operation_key or not _closed_execution(session, job, reservation)
+            or type(generation) is not int or not 0 < generation <= job.execution_generation
+            or not has_operation_event(session, operation, "extraction_admitted")
+            or session.scalar(select(UsageEvent.id).where(UsageEvent.event_key.in_((
+                f"extraction_started:{operation.id}", f"{OUTCOME_EVENT}:{operation.id}",
+            ))).limit(1)) is not None):
+        return ProviderDecision(operation.id, "no_send_unverified", review_required=True)
+    recorded = record_confirmed_outcome(session, operation, job, "safe_failure", provenance="fenced_supadata_no_send")
+    if recorded.decision != "recorded":
+        return recorded
+    operation.state = "safe_failure"
+    operation.provider_details = dict(
+        details, settlement="safe_failure", cost_status="known_no_request_sent",
+        estimated_cost_usd="0", estimated_quantity=0, known_billable_quantity=0,
+    )
+    event(session, operation.user_id, "extraction_safe_failure", operation.id, {"provider": "supadata"})
+    return ProviderDecision(operation.id, "verified_no_send", True, capacity_released=True,
+                            review_required=reservation.state in ACTIVE_STATES)
+
+
+def reconcile_no_send_operation(operation_id, *, owner_user_id):
+    """Close an exact provider operation only with affirmative current dispatch-ledger proof."""
+    reservation_id = job_id = None
+    try:
+        with database_session() as session:
+            operation, job, reservation = lock_provider_operation(session, operation_id, owner_user_id=owner_user_id)
+            if operation is None:
+                return ProviderDecision(operation_id, "identity_unverified", review_required=True)
+            reservation_id, job_id = reservation.id, reservation.job_id
+            decision = _settle_no_send(session, operation, job, reservation)
+    except Exception as exc:
+        report("RECONCILIATION_TRANSACTION_FAILED", reservation_id, job_id=job_id,
+               operation_id=operation_id, exc=exc, level=logging.ERROR)
+        raise
+    report(decision.decision.upper(), reservation_id, job_id=job_id, operation_id=operation_id)
+    return decision
+
+
+def _verified_no_send(session, operation):
+    details = operation.provider_details or {}
+    if _has_conflict(session, operation):
+        return False
+    if operation.kind in EXTRACTION_KINDS:
+        return (operation.state == "safe_failure" and details.get("provider") == "supadata"
+                and details.get("cost_status") == "known_no_request_sent"
+                and type(details.get("known_billable_quantity")) is int and details["known_billable_quantity"] == 0
+                and has_operation_event(session, operation, "extraction_safe_failure"))
+    return operation.state == "not_invoked" and has_operation_event(session, operation, "provider_not_invoked")
+
+
+def _credit_decision(session, reservation_id, owner_user_id, *, apply):
+    entitlement, job, reservation = lock_reservation_scope(session, reservation_id, owner_user_id=owner_user_id)
+    if reservation is None:
+        return CreditDecision(reservation_id, "identity_unverified")
+    decision = CreditDecision(
+        reservation.id, "execution_unverified", reservation.job_id,
+        execution_active=None if job is None else job.status not in TERMINAL_JOB_STATUSES,
+    )
+    if reservation.state not in ACTIVE_STATES:
+        return replace(decision, reason="already_closed", review_required=False)
+    if not _closed_execution(session, job, reservation):
+        return decision
+    operations = session.scalars(select(ProviderOperation).where(
+        ProviderOperation.reservation_id == reservation.id,
+    ).order_by(ProviderOperation.id).with_for_update().execution_options(populate_existing=True)).all()
+    if any((row.project_id, row.user_id) != (reservation.project_id, reservation.user_id) for row in operations):
+        return replace(decision, reason="operation_identity_mismatch")
+    if any(row.state in UNRESOLVED_STATES for row in operations):
+        return replace(decision, reason="unresolved_provider_operation")
+    if any(not _verified_no_send(session, row) for row in operations):
+        return replace(decision, reason="provider_work_requires_review")
+    held = session.scalar(select(func.count()).select_from(AnalysisReservation).where(
+        AnalysisReservation.user_id == reservation.user_id, AnalysisReservation.state.in_(ACTIVE_STATES),
+    ))
+    settled = session.scalar(select(UsageEvent.id).where(
+        UsageEvent.reference_id == reservation.id,
+        UsageEvent.kind.in_(("analysis_failed", "analysis_cancelled", "analysis_expired", "analysis_completed")),
+    ).limit(1))
+    if settled is not None or not 0 < held == entitlement.reserved or entitlement.reserved + entitlement.consumed > entitlement.granted:
+        return replace(decision, reason="financial_ledger_mismatch")
+    if not apply:
+        return replace(decision, reason="eligible", review_required=False)
+    settle_locked(session, reservation, entitlement, "failed", verified_no_active_work=True)
+    return replace(decision, reason="credit_released", changed=True, review_required=False, credits_released=1)
+
+
+def inspect_failed_reconciliation(reservation_id, *, owner_user_id):
+    with database_session() as session:
+        return _credit_decision(session, reservation_id, owner_user_id, apply=False)
+
+
+def reconcile_failed_reservation(reservation_id, *, owner_user_id):
+    """Release one eligible analysis credit after revalidating a complete, closed ledger."""
+    try:
+        with database_session() as session:
+            decision = _credit_decision(session, reservation_id, owner_user_id, apply=True)
+    except Exception as exc:
+        report("RECONCILIATION_TRANSACTION_FAILED", reservation_id, exc=exc, level=logging.ERROR)
+        raise
+    report(decision.reason.upper(), reservation_id, job_id=decision.job_id)
+    return decision
+
+
+def _expire_extraction(session, job, reservation):
+    """Apply T02 fencing to an exact expired extraction under its existing locks."""
+    if (job is None or job.status not in {Status.EXTRACTING_METADATA, Status.EXTRACTING_TRANSCRIPT}
+            or job.execution_generation < 1 or job.execution_deadline_at is None or job.lease_expires_at is None
+            or session.get(DispatchOutbox, f"index:{job.id}", populate_existing=True) is not None):
+        return False
+    claim = ExecutionClaim(job.id, job.project_id, reservation.id, reservation.user_id,
+                           "extraction", job.execution_generation)
+    outbox = matching_outbox(session, claim, lock=True)
+    if outbox is None or outbox.state != "claimed":
+        return False
+    if database_now(session) < min(_utc(job.lease_expires_at), _utc(job.execution_deadline_at)):
+        report("LIVE_EXECUTION_PROTECTED", reservation.id, job_id=job.id, level=logging.DEBUG)
+        return False
+    end_execution(session, job, claim, "EXECUTION_EXPIRED")
+    return True
+
+
+def mark_uncertain_operations(session, *, now=None, after_seconds=None, limit=None):
+    """Keep the existing dispatch hook safe. Only exact expired authority can be fenced."""
+    settings = get_settings()
+    after_seconds = max(settings.reconciliation_after_seconds, after_seconds or 0)
+    limit = settings.reconciliation_batch_size if limit is None else max(1, min(limit, settings.reconciliation_batch_size))
+    cutoff = (now or datetime.now(UTC)) - timedelta(seconds=max(600, after_seconds))
     candidates = session.execute(select(
-        ProviderOperation.id, ProviderOperation.user_id,
-        ProviderOperation.project_id, ProviderOperation.reservation_id,
-    ).where(ProviderOperation.state.in_(["admitted", "running"]),
-            ProviderOperation.created_at < cutoff).limit(limit)).all()
+        ProviderOperation.id, ProviderOperation.user_id, ProviderOperation.project_id,
+        ProviderOperation.reservation_id, ProviderOperation.kind,
+    ).where(ProviderOperation.state.in_(("admitted", "running")), ProviderOperation.created_at < cutoff).limit(limit)).all()
+
     marked = 0
-    for operation_id, user_id, project_id, reservation_id in candidates:
-        if lock_entitlement(session, user_id, skip_locked=True) is None:
+    for operation_id, owner, project_id, reservation_id, kind in candidates:
+        _, job, reservation = lock_reservation_scope(
+            session, reservation_id, owner_user_id=owner, skip_locked=True, system=True,
+        )
+        if reservation is None or reservation.project_id != project_id:
             continue
-        job = _lock_linked_job(session, reservation_id)
-        operation = session.get(ProviderOperation, operation_id, populate_existing=True,
-                                with_for_update={"skip_locked": True})
-        if operation is None or operation.state not in {"admitted", "running"}:
+        # The entitlement lock serializes dispatch, outcomes, job completion and this scan.
+        operation = session.get(ProviderOperation, operation_id, populate_existing=True)
+        if (operation is None or operation.state not in ("admitted", "running")
+                or (operation.user_id, operation.project_id, operation.reservation_id, operation.kind)
+                != (owner, project_id, reservation_id, kind)):
             continue
-        operation.state="needs_reconciliation"
-        if operation.provider_details:
-            operation.provider_details=dict(operation.provider_details,settlement="needs_reconciliation",cost_status="unknown_outcome_reserved",estimated_cost_usd=None)
-        reservation = _lock_active_reservation(session, reservation_id, user_id, project_id, job)
-        if reservation and reservation.state in {"reserved", "processing"}:
-            if job and operation.kind in {"extraction", "extraction_metadata"}:
-                _fail_stalled_ingestion(session,reservation)
-            reservation.state = "needs_reconciliation"
-        event(session,operation.user_id,"provider_needs_reconciliation",operation.id,{"reason":"No confirmed outcome within the review interval; no refund or paid replay."})
-        marked += 1
-    # A crash after the worker claim but before the first provider admission also
-    # needs durable review; duplicate outbox delivery must never replay that work.
-    claims=session.scalars(select(UsageEvent).where(UsageEvent.kind=="ingestion_claimed",UsageEvent.created_at<cutoff).limit(limit)).all()
+        if job and job.status not in TERMINAL_JOB_STATUSES:
+            if kind not in EXTRACTION_KINDS or not _expire_extraction(session, job, reservation):
+                continue
+        operation = session.get(ProviderOperation, operation_id, with_for_update=True, populate_existing=True)
+        if kind in EXTRACTION_KINDS:
+            decision = _settle_no_send(session, operation, job, reservation)
+            if decision.changed:
+                marked += 1
+                report("PROVIDER_NO_SEND_VERIFIED", reservation.id, job_id=reservation.job_id, operation_id=operation.id)
+                continue
+        marked += flag_uncertain(session, operation, reservation, event_prefix="provider")
+
+    claims = session.scalars(select(UsageEvent).where(
+        UsageEvent.kind == "ingestion_claimed", UsageEvent.created_at < cutoff,
+    ).limit(limit)).all()
     for claim in claims:
         outbox = session.get(DispatchOutbox, claim.reference_id, populate_existing=True)
-        if (not outbox or outbox.state != "claimed" or outbox.argument != outbox.id
-                or outbox.task_name != "creatorlens.ingest_project"):
+        if not outbox or outbox.state != "claimed":
             continue
-        if lock_entitlement(session, claim.user_id, skip_locked=True) is None:
+        _, job, reservation = lock_reservation_scope(
+            session, outbox.reservation_id, owner_user_id=claim.user_id, skip_locked=True, system=True,
+        )
+        if (reservation is None or reservation.state != "processing" or job is None
+                or job.id != claim.reference_id or not _expire_extraction(session, job, reservation)):
             continue
-        job = _lock_linked_job(session, outbox.reservation_id)
-        if not job or job.id != outbox.id or session.get(DispatchOutbox, "index:" + outbox.id):
-            continue
-        lease = job.lease_expires_at
-        if lease is not None and database_now(session) < (lease if lease.tzinfo else lease.replace(tzinfo=UTC)):
-            continue
-        reservation = _lock_active_reservation(session, outbox.reservation_id, claim.user_id, job.project_id, job)
-        if not reservation or reservation.state != "processing":
-            continue
-        _fail_stalled_ingestion(session,reservation)
-        reservation.state="needs_reconciliation"
-        event(session,reservation.user_id,"ingestion_needs_reconciliation",outbox.id,{"reason":"Claimed ingestion did not durably hand off to indexing; no automatic replay."})
+        reservation.state = "needs_reconciliation"
+        event(session, reservation.user_id, "ingestion_needs_reconciliation", job.id)
     return marked
-
-
-def _lock_linked_job(session, reservation_id):
-    reservation = session.get(AnalysisReservation, reservation_id, populate_existing=True)
-    if reservation and reservation.job_id:
-        return JobRepository(session).get_for_update(reservation.job_id)
-    return None
-
-
-def _lock_active_reservation(session, reservation_id, user_id, project_id, job):
-    reservation = session.get(AnalysisReservation, reservation_id, with_for_update=True, populate_existing=True)
-    project = session.get(Project, project_id, populate_existing=True)
-    if not reservation or not project or project.owner_user_id != user_id:
-        return None
-    if reservation.user_id != user_id or reservation.project_id != project_id:
-        return None
-    if reservation.job_id and (
-        not job or job.id != reservation.job_id or job.project_id != project_id
-        or job.status in TERMINAL_JOB_STATUSES
-    ):
-        return None
-    return reservation
-
-
-def _fail_stalled_ingestion(session,reservation):
-    job = JobRepository(session).fail(reservation.job_id,error_code="NEEDS_RECONCILIATION",error_message="Stalled extraction requires provider/worker review; no automatic paid replay or credit refund.")
-    job.lease_expires_at = None

@@ -230,13 +230,11 @@ def test_reconciliation_respects_terminal_winner(db_session, indexed, finish_fir
         assert account_usage.balance(db_session, principal.user_id)["completed"] == 1
     else:
         mark_uncertain_operations(db_session, now=review_time)
-        terminal = JobRepository.to_record(job)
-        with pytest.raises(HTTPException, match="different terminal result"):
-            job_runtime.complete_indexed_job(job.id, pid, target)
-        assert terminal == JobRepository.to_record(job)
-        assert job.status == "FAILED" and job.error_code == "NEEDS_RECONCILIATION"
-        assert reservation.state == "needs_reconciliation" and db_session.get(Project, pid).status == "indexing"
-        assert account_usage.balance(db_session, principal.user_id)["reserved"] == 1
+        assert job.status == "INDEXING" and job.completed_at is None
+        assert reservation.state == "processing" and db_session.get(Project, pid).status == "indexing"
+        job_runtime.complete_indexed_job(job.id, pid, target)
+        assert job.status == "PARTIAL_READY" and reservation.state == "completed"
+        assert account_usage.balance(db_session, principal.user_id)["completed"] == 1
 
 
 @pytest.mark.parametrize("complete", [False, True])

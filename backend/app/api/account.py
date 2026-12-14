@@ -3,10 +3,12 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.access import require_principal,owned_project,insert_once
-from app.db.models.account import AppUser,UsageEvent,RevokedSession,AnalysisReservation,ProviderOperation
+from app.db.models.account import AppUser,UsageEvent,RevokedSession,ProviderOperation
 from app.db.session import database_session
 from app.db.repositories._utils import utc_now
-from app.services.account_usage import balance,latest_reservation,complete_owned_analysis
+from app.services.account_usage import (
+    balance, complete_owned_analysis, execution_counts, reservation_disposition, reservation_executions,
+)
 
 router=APIRouter(tags=["Account and usage"])
 
@@ -16,7 +18,8 @@ def account():
     principal=require_principal()
     with database_session() as session:
         user=session.get(AppUser,principal.user_id)
-        return {"id":user.id,"email":user.email,"display_name":user.display_name,"avatar_url":user.avatar_url,"role":user.role,"plan":"free","usage":balance(session,user.id)}
+        return {"id":user.id,"email":user.email,"display_name":user.display_name,"avatar_url":user.avatar_url,"role":user.role,"plan":"free","usage":balance(session,user.id),
+                **execution_counts(reservation_executions(session, user.id, held_only=True))}
 
 
 @router.get("/api/account/usage")
@@ -24,8 +27,14 @@ def usage():
     principal=require_principal()
     with database_session() as session:
         events=session.scalars(select(UsageEvent).where(UsageEvent.user_id==principal.user_id).order_by(UsageEvent.created_at.desc()).limit(50)).all()
-        reservations=session.scalars(select(AnalysisReservation).where(AnalysisReservation.user_id==principal.user_id).order_by(AnalysisReservation.created_at.desc()).limit(50)).all()
-        return {"balance":balance(session,principal.user_id),"events":[{"kind":e.kind,"reference_id":e.reference_id,"created_at":e.created_at} for e in events],"analyses":[{"id":r.id,"project_id":r.project_id,"state":r.state,"completion_mode":r.completion_mode} for r in reservations]}
+        reservations = reservation_executions(session, principal.user_id, limit=50)
+        return {
+            "balance": balance(session, principal.user_id),
+            **execution_counts(reservation_executions(session, principal.user_id, held_only=True)),
+            "events": [{"kind": e.kind, "reference_id": e.reference_id, "created_at": e.created_at} for e in events],
+            "analyses": [{"id": r.id, "project_id": r.project_id, "state": r.state, "completion_mode": r.completion_mode,
+                          **reservation_disposition(r, status)} for r, status in reservations],
+        }
 
 
 @router.post("/api/account/logout")
@@ -57,8 +66,10 @@ def project_usage(project_id:str):
     principal=require_principal()
     with database_session() as session:
         owned_project(session,project_id,principal)
-        reservation=latest_reservation(session,project_id)
+        records = reservation_executions(session, principal.user_id, project_id=project_id, limit=1)
+        reservation, status = records[0] if records else (None, None)
         operations=session.scalars(select(ProviderOperation).where(ProviderOperation.project_id==project_id,ProviderOperation.user_id==principal.user_id)).all()
         from app.extraction.accounting import public_operation
         extraction_operations=[public_operation(op) for op in operations if op.kind in {"extraction","extraction_metadata"} and op.provider_details]
-        return {"extraction_operations":extraction_operations,"analysis_state":reservation.state if reservation else "not_started","completion_mode":reservation.completion_mode if reservation else None,"assistant_remaining":max(0,get_settings().assistant_admissions_per_analysis-sum(op.kind=="assistant" for op in operations if reservation and op.reservation_id==reservation.id)),"semantic_remaining":{slot:max(0,get_settings().semantic_attempts_per_slot-sum(op.kind=="semantic" and op.slot==slot for op in operations if reservation and op.reservation_id==reservation.id)) for slot in ("content_1","content_2")}}
+        return {"extraction_operations":extraction_operations,"analysis_state":reservation.state if reservation else "not_started","completion_mode":reservation.completion_mode if reservation else None,"assistant_remaining":max(0,get_settings().assistant_admissions_per_analysis-sum(op.kind=="assistant" for op in operations if reservation and op.reservation_id==reservation.id)),"semantic_remaining":{slot:max(0,get_settings().semantic_attempts_per_slot-sum(op.kind=="semantic" and op.slot==slot for op in operations if reservation and op.reservation_id==reservation.id)) for slot in ("content_1","content_2")},
+                **(reservation_disposition(reservation, status) if reservation else {})}

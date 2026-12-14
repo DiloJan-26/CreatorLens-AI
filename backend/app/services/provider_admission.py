@@ -103,15 +103,12 @@ def admit(session,principal,project_id,kind,*,slot="",snapshot_id=None,settings=
 
 def finish(operation_id,*,known_response,known_not_invoked=False):
     if operation_id is None:return
+    from app.services.provider_settlement import settle_general_operation
+
     with database_session() as session:
-        operation=session.get(ProviderOperation,operation_id)
-        if not operation or operation.state!="admitted":return
-        operation.state="not_invoked" if known_not_invoked else "completed" if known_response else "needs_reconciliation"
-        # Keep the entire ceiling charged against lifetime budget; never treat unknown billing as zero.
-        event(session,operation.user_id,"provider_"+operation.state,operation.id)
-        if not known_response and not known_not_invoked:
-            reservation=session.get(AnalysisReservation,operation.reservation_id)
-            if reservation.state!="completed":reservation.state="needs_reconciliation"
+        return settle_general_operation(
+            session, operation_id, known_response=known_response, known_not_invoked=known_not_invoked,
+        )
 
 
 def admit_current(project_id,kind,**kwargs):
