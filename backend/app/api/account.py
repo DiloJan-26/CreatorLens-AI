@@ -6,11 +6,23 @@ from app.core.access import require_principal,owned_project,insert_once
 from app.db.models.account import AppUser,UsageEvent,RevokedSession,ProviderOperation
 from app.db.session import database_session
 from app.db.repositories._utils import utc_now
+from app.schemas.ingestion import AnalysisVisibilityResponse
+from app.services.analysis_lifecycle import set_analysis_visibility
 from app.services.account_usage import (
     balance, complete_owned_analysis, execution_counts, reservation_disposition, reservation_executions,
 )
 
 router=APIRouter(tags=["Account and usage"])
+
+
+@router.post("/api/projects/{project_id}/analyses/{reservation_id}/archive", response_model=AnalysisVisibilityResponse)
+def archive_analysis(project_id: str, reservation_id: str) -> AnalysisVisibilityResponse:
+    return set_analysis_visibility(project_id, reservation_id, archived=True)
+
+
+@router.post("/api/projects/{project_id}/analyses/{reservation_id}/restore", response_model=AnalysisVisibilityResponse)
+def restore_analysis(project_id: str, reservation_id: str) -> AnalysisVisibilityResponse:
+    return set_analysis_visibility(project_id, reservation_id, archived=False)
 
 
 @router.get("/api/account")

@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from app.models.video import Platform, VideoMetadata
+from app.schemas.ingestion import AnalysisLifecycle
 
 
 ProjectStatus = Literal[
@@ -54,8 +55,13 @@ class ProjectRecord(BaseModel):
     updated_at: str
 
 
+class WorkspaceProject(ProjectRecord):
+    analysis: AnalysisLifecycle | None = None
+    is_latest_attempt: bool | None = None
+
+
 class ProjectListResponse(BaseModel):
-    projects: list[ProjectRecord]
+    projects: list[WorkspaceProject]
 
 
 class ProjectDetailResponse(BaseModel):

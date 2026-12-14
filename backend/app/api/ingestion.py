@@ -1,6 +1,7 @@
 from fastapi import Request, APIRouter, HTTPException, Query, status
 
-from app.schemas.ingestion import IngestionStartResponse, IngestionStatusResponse
+from app.schemas.ingestion import CancellationResponse, IngestionStartResponse, IngestionStatusResponse
+from app.services.analysis_lifecycle import cancel_analysis
 from app.services.ingestion_service import (
     ExistingIngestionJobError,
     IngestionJobNotFoundError,
@@ -13,6 +14,11 @@ from app.services.ingestion_service import (
 
 
 router = APIRouter(prefix="/api/projects", tags=["2. Async Ingestion"])
+
+
+@router.post("/{project_id}/jobs/{job_id}/cancel", response_model=CancellationResponse)
+def cancel_ingestion_endpoint(project_id: str, job_id: str) -> CancellationResponse:
+    return cancel_analysis(project_id, job_id)
 
 
 @router.post(

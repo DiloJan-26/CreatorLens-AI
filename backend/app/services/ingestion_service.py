@@ -15,6 +15,7 @@ from app.schemas.ingestion import (
     IngestionJobStatus,
     IngestionStartResponse,
     IngestionStatusResponse,
+    terminal_reason,
 )
 
 
@@ -83,6 +84,7 @@ def get_project_ingestion_status(
         retry_count=int(record["retry_count"]),
         error_code=record["error_code"],
         error_message=record["error_message"],
+        terminal_reason=terminal_reason(status, record["error_code"]),
         created_at=record["created_at"],
         updated_at=record["updated_at"],
         started_at=record["started_at"],

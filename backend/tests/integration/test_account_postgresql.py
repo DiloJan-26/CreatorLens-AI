@@ -46,7 +46,9 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             ), {"job": historical_job, "project": historical})
             connection.commit();command.upgrade(config,"head")
             assert tuple(connection.execute(text("SELECT granted,consumed,reserved FROM user_entitlements WHERE user_id=:id"),{"id":legacy_user}).one())==(5,2,0)
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261214_0018"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261214_0019"
+            assert next(col for col in inspect(connection).get_columns("analysis_reservations")
+                        if col["name"] == "archived_at")["nullable"]
             assert inspect(connection).has_table("maintenance_claims")
             assert connection.execute(text("SELECT COUNT(*) FROM extraction_receipts")).scalar_one() == 0
             assert connection.execute(text(
@@ -62,6 +64,7 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             ), {"job": historical_job}).one() == ("READY", 2, 0, None, None)
             connection.commit();command.downgrade(config,"20261115_0014")
             assert not inspect(connection).has_table("maintenance_claims")
+            assert "archived_at" not in {col["name"] for col in inspect(connection).get_columns("analysis_reservations")}
             assert "next_attempt_at" not in {col["name"] for col in inspect(connection).get_columns("dispatch_outbox")}
             assert not inspect(connection).has_table("extraction_receipts")
             assert "index_publication_digest" not in {column["name"] for column in inspect(connection).get_columns("ingestion_jobs")}

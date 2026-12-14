@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 def test_execution_migration_adds_authority_without_attributing_legacy_records():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
-    assert scripts.get_heads() == ["20261214_0018"]
+    assert scripts.get_heads() == ["20261214_0019"]
     revision = scripts.get_revision("20261210_0015")
     assert revision.down_revision == "20261115_0014"
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -46,6 +46,42 @@ def test_execution_migration_adds_authority_without_attributing_legacy_records()
         assert connection.execute(text("SELECT * FROM provider_operations")).one() == ("historical-operation", "needs_reconciliation")
         assert connection.execute(text("SELECT status, completed_at FROM ingestion_jobs WHERE id = 'legacy-terminal'")).one() == (
             "READY", "historical",
+        )
+    engine.dispose()
+
+
+def test_analysis_visibility_migration_round_trip():
+    from app.db.models.account import AnalysisReservation
+
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
+    revision = scripts.get_revision("head")
+    assert (revision.revision, revision.down_revision) == ("20261214_0019", "20261214_0018")
+    archived = AnalysisReservation.__table__.c.archived_at
+    assert archived.nullable and archived.type.timezone and archived.server_default is None
+    for dialect in ("sqlite", "postgresql"):
+        sql = StringIO()
+        context = MigrationContext.configure(dialect_name=dialect, opts={"as_sql": True, "output_buffer": sql})
+        with Operations.context(context):
+            revision.module.upgrade()
+            revision.module.downgrade()
+        assert "ADD COLUMN archived_at" in sql.getvalue()
+        assert "DROP COLUMN archived_at" in sql.getvalue()
+        if dialect == "postgresql":
+            assert "TIMESTAMP WITH TIME ZONE" in sql.getvalue()
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE analysis_reservations (id TEXT PRIMARY KEY, state TEXT NOT NULL)"))
+        connection.execute(text("INSERT INTO analysis_reservations VALUES ('historical', 'needs_reconciliation')"))
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.upgrade()
+        assert connection.execute(text("SELECT * FROM analysis_reservations")).one() == (
+            "historical", "needs_reconciliation", None,
+        )
+        connection.execute(text("UPDATE analysis_reservations SET archived_at = CURRENT_TIMESTAMP"))
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.module.downgrade()
+        assert connection.execute(text("SELECT * FROM analysis_reservations")).one() == (
+            "historical", "needs_reconciliation",
         )
     engine.dispose()
 
@@ -134,7 +170,7 @@ def test_recovery_migration_preserves_financial_and_execution_history():
 
 def test_maintenance_migration_round_trip_preserves_history():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
-    revision = scripts.get_revision("head")
+    revision = scripts.get_revision("20261214_0018")
     assert (revision.revision, revision.down_revision) == ("20261214_0018", "20261211_0017")
     engine = create_engine("sqlite+pysqlite:///:memory:")
     with engine.begin() as connection:

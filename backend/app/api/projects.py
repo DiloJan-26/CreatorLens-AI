@@ -27,6 +27,7 @@ from app.rag.retrieval_service import (
     retrieve_project_chunks,
 )
 from app.schemas.retrieval import RetrievalRunListResponse
+from app.services.analysis_lifecycle import WorkspaceVisibility
 from app.services.qdrant_service import QdrantConfigurationError
 from app.services.project_service import (
     build_and_store_project_chunks,
@@ -64,12 +65,14 @@ def create_project_endpoint(
     response_model=ProjectListResponse,
     tags=["1. Projects"],
     summary="List recent projects",
-    description="Returns persisted comparison projects, newest first.",
+    description="Returns current owned projects by default, or exact attempts using archived or history visibility.",
 )
 def list_projects_endpoint(
     limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=2147483647),
+    visibility: WorkspaceVisibility = Query(default="active"),
 ) -> ProjectListResponse:
-    return list_projects(limit=limit)
+    return list_projects(limit=limit, offset=offset, visibility=visibility)
 
 
 @router.get(

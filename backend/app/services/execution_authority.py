@@ -280,13 +280,15 @@ def invalidate_execution(session, claim: ExecutionClaim, *, expired_only: bool =
     return True
 
 
-def end_execution(session, job, claim, code):
+def end_execution(session, job, claim, code, *, message="Execution ended. Financial review is independent.",
+                  log_invalidation=True):
     """Close a revalidated, locked nonterminal job while preserving financial state."""
-    JobRepository(session).fail(job.id, error_code=code, error_message="Execution ended. Financial review is independent.")
+    JobRepository(session).fail(job.id, error_code=code, error_message=message)
     job.execution_generation += 1
     job.lease_expires_at = None
-    report_failure(
-        logger, "execution.invalidated", Failure(code, "execution", "execution_invalidation", "Execution authority revoked."),
-        level=logging.INFO, job_id=claim.job_id, project_id=claim.project_id, reservation_id=claim.reservation_id,
-        outbox_id=claim.outbox_id, execution_phase=claim.phase, execution_generation=claim.generation,
-    )
+    if log_invalidation:
+        report_failure(
+            logger, "execution.invalidated", Failure(code, "execution", "execution_invalidation", "Execution authority revoked."),
+            level=logging.INFO, job_id=claim.job_id, project_id=claim.project_id, reservation_id=claim.reservation_id,
+            outbox_id=claim.outbox_id, execution_phase=claim.phase, execution_generation=claim.generation,
+        )

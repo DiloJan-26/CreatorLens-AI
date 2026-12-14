@@ -12,6 +12,8 @@ from app.core.config import get_settings
 from app.services.execution_authority import ExecutionRejected, current_execution
 from app.core.failures import Failure
 from app.core.logging import report_failure
+from app.db.session import database_session
+from app.services.analysis_lifecycle import WorkspaceVisibility, list_workspace
 from app.services.evidence_quality import validate_extraction
 from app.models.project import (
     MetadataAvailabilityItem,
@@ -44,7 +46,6 @@ from app.services.storage_compat_service import (
     get_transcript_preview,
     get_video_by_project_slot,
     list_video_records,
-    list_project_records,
     replace_rag_chunks,
     replace_transcript_segments,
     update_project_status,
@@ -736,8 +737,6 @@ def _seed_metric_sources(project_id: str) -> None:
         return
 
 
-def list_projects(limit: int = 20) -> ProjectListResponse:
-    records = list_project_records(limit=limit)
-    return ProjectListResponse(
-        projects=[ProjectRecord(**record) for record in records],
-    )
+def list_projects(limit: int = 20, offset: int = 0, visibility: WorkspaceVisibility = "active") -> ProjectListResponse:
+    with database_session() as session:
+        return ProjectListResponse(projects=list_workspace(session, limit=limit, offset=offset, visibility=visibility))

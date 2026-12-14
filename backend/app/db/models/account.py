@@ -51,6 +51,7 @@ class AnalysisReservation(Base):
     state: Mapped[str] = mapped_column(String(32), default="reserved", nullable=False)
     completion_mode: Mapped[str | None] = mapped_column(String(32))
     job_id: Mapped[str | None] = mapped_column(String(36))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     __table_args__ = (UniqueConstraint("user_id", "idempotency_key"),

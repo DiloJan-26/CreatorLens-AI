@@ -427,7 +427,7 @@ def test_additive_migration_renders_postgresql_sql_and_one_head():
     from alembic.operations import Operations
     root=Path(__file__).parents[2]
     config=Config(str(root/"alembic.ini"));config.set_main_option("script_location",str(root/"alembic"))
-    assert ScriptDirectory.from_config(config).get_heads()==["20261214_0018"]
+    assert ScriptDirectory.from_config(config).get_heads()==["20261214_0019"]
     spec=importlib.util.spec_from_file_location("extraction_revision",root/"alembic/versions/20261114_0013_extraction_accounting.py")
     revision=importlib.util.module_from_spec(spec);spec.loader.exec_module(revision)
     output=StringIO()
