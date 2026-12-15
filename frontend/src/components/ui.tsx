@@ -203,7 +203,7 @@ export function Dialog({
       ref={ref}
       className={drawer ? "ui-dialog navigation-drawer" : "ui-dialog"}
       aria-label={title}
-      onCancel={onClose}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
       onKeyDown={(event) => {
         if (event.key !== "Tab") return;
         const targets = Array.from(

@@ -1,5 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextRequest, NextResponse } from "next/server";
+import { isInvalidSession } from "./lib/auth-failure";
 export async function proxy(request: NextRequest) {
   const url=process.env.NEXT_PUBLIC_SUPABASE_URL,key=process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
   if (!url || !key) return new NextResponse("Authentication configuration is incomplete.",{status:503});
@@ -19,6 +20,9 @@ export async function proxy(request: NextRequest) {
     for (const {name,value,options} of values) response.cookies.set(name,value,{...options,sameSite:"lax",secure:process.env.NODE_ENV==="production"});
   }}});
   const {data,error}=await supabase.auth.getClaims();
+  if (error && !isInvalidSession(error)) {
+    return new NextResponse("Authentication verification is temporarily unavailable.",{status:503,headers:{"Cache-Control":"private, no-store"}});
+  }
   if (error || !data?.claims) {
     const destination=new URL("/login",origin);
     const redirect=NextResponse.redirect(destination);

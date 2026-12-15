@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { getMetadataAvailability } from "@/lib/api";
+import { describeApiError, timedSignal } from "@/lib/lifecycle";
 import type { ContentItem, MetadataAvailabilityResponse } from "@/types/project";
 import { Icon, Notice } from "./ui";
 import { PlatformIcon } from "./PlatformIcon";
@@ -12,12 +13,12 @@ export function MetadataAvailabilityPanel({projectId, contents = []}: {projectId
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    let active = true;
-    if (projectId) getMetadataAvailability(projectId).then(response => {
+    const controller = new AbortController();
+    if (projectId) getMetadataAvailability(projectId, timedSignal(controller.signal)).then(response => {
       if (response.project_id !== projectId) throw new Error("Sources do not match this comparison.");
-      if (active) {setData(response); setError(null);}
-    }).catch(error => {if (active) setError(error instanceof Error ? error.message : "Could not load source coverage.");});
-    return () => {active = false;};
+      if (!controller.signal.aborted) {setData(response); setError(null);}
+    }).catch(error => {if (!controller.signal.aborted) setError(describeApiError(error, "Could not load source coverage."));});
+    return () => controller.abort();
   }, [projectId, attempt]);
   const current = data?.project_id === projectId ? data : null;
   return <section className="ui-panel evidence-coverage">

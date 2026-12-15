@@ -2,6 +2,7 @@
 import {useEffect,useState} from "react";
 import {getCreatorInsightSummary} from "@/lib/api";
 import {setComparisonObjective} from "@/lib/app-session";
+import {describeApiError,timedSignal} from "@/lib/lifecycle";
 import {comparisonValue,outcomeLabel} from "@/lib/intelligence-copy";
 import type {CreatorInsightSummaryResponse} from "@/types/project";
 import {Icon} from "./ui";
@@ -9,9 +10,9 @@ import {ResultBanner} from "./ResultBanner";
 const OPTIONS=[["reach","Reach","trend"],["engagement","Like rate","target"]] as const;
 export function GoalComparisonPanel({summary,onChange,objective="reach"}:{summary:CreatorInsightSummaryResponse;onChange?:(value:CreatorInsightSummaryResponse)=>void;onCreativeReview?:()=>void;creativeBusy?:boolean;objective?:"reach"|"engagement"|"creative_quality"}){
  const [selected,setSelected]=useState<"reach"|"engagement">(objective==="engagement"?"engagement":"reach"),[error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false);
- useEffect(()=>{if(!onChange)return;let active=true;const timer=setTimeout(()=>{setComparisonObjective(summary.project_id,selected);
- if(summary.goal_comparison?.selected_objective!==selected){setBusy(true);getCreatorInsightSummary(summary.project_id,selected).then(value=>{if(active){onChange(value);setError(null);}}).catch(()=>{if(active)setError("Comparison unavailable. Try again.");}).finally(()=>{if(active)setBusy(false);});}else setBusy(false);
- },0);return()=>{active=false;clearTimeout(timer);};},[summary.project_id,summary.goal_comparison?.selected_objective,selected,onChange]);
+ useEffect(()=>{if(!onChange)return;const controller=new AbortController();const timer=setTimeout(()=>{setComparisonObjective(summary.project_id,selected);
+ if(summary.goal_comparison?.selected_objective!==selected){setBusy(true);getCreatorInsightSummary(summary.project_id,selected,timedSignal(controller.signal)).then(value=>{if(!controller.signal.aborted&&value.project_id===summary.project_id){onChange(value);setError(null);}}).catch(error=>{if(!controller.signal.aborted)setError(describeApiError(error,"Comparison unavailable. Try again."));}).finally(()=>{if(!controller.signal.aborted)setBusy(false);});}else setBusy(false);
+ },0);return()=>{controller.abort();clearTimeout(timer);};},[summary.project_id,summary.goal_comparison?.selected_objective,selected,onChange]);
  const observed=summary.intelligence;
  if(observed){
  const current=observed.decisions[selected==="reach"?"reach":"like_rate"];

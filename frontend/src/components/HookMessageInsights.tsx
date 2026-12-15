@@ -2,19 +2,20 @@ import Link from "next/link";
 import type {HookMessageAssessment, ObservedContent, ObservedRecommendation} from "@/types/project";
 import {Icon} from "./ui";
 
-export function HookMessageInsights({contents,recommendations}: {
-  contents: ObservedContent[]; recommendations: ObservedRecommendation[];
+export function HookMessageInsights({contents,recommendations,projectId}: {
+  contents: ObservedContent[]; recommendations: ObservedRecommendation[]; projectId: string;
 }) {
+  const evidenceHref = `/analyze?${new URLSearchParams({project:projectId})}#evidence`;
   return <section aria-labelledby="hook-message-title">
     <div className="insight-section-heading"><Icon name="bulb" size={23}/><div>
       <h2 id="hook-message-title">Hook &amp; Message Insights</h2>
       <p>How each video introduces its topic and viewer takeaway.</p>
     </div></div>
-    <div className="video-insight-grid">{contents.map(content => <HookMessageCard key={content.content_id} content={content} recommendations={recommendations.filter(r => r.target_content_id===content.content_id && r.target_slot===content.slot)}/>)}</div>
+    <div className="video-insight-grid">{contents.map(content => <HookMessageCard key={content.content_id} content={content} recommendations={recommendations.filter(r => r.target_content_id===content.content_id && r.target_slot===content.slot)} evidenceHref={evidenceHref}/>)}</div>
   </section>;
 }
 
-function HookMessageCard({content,recommendations}: {content:ObservedContent;recommendations:ObservedRecommendation[]}) {
+function HookMessageCard({content,recommendations,evidenceHref}: {content:ObservedContent;recommendations:ObservedRecommendation[];evidenceHref:string}) {
   const analysis=content.hook_message;
   const assessments=analysis?.assessments ?? [];
   // Compatibility data can still be read, but is not relabeled as the new policy.
@@ -47,7 +48,7 @@ function HookMessageCard({content,recommendations}: {content:ObservedContent;rec
           <div><Icon name="bulb" size={15}/><strong>Suggested experiment</strong><span>{r.priority.label} priority</span></div>
           <p>{r.experiment}</p><small>Optional wording test; no performance outcome is established.</small>
         </div>)}
-        <Link className="source-link hook-source-link" href="/analyze#evidence"><Icon name="evidence" size={14}/>View source evidence</Link>
+        <Link className="source-link hook-source-link" href={evidenceHref}><Icon name="evidence" size={14}/>View source evidence</Link>
       </div>;
     })}
     {!analysis && <p className="hook-coverage-note">Refresh this comparison to load Hook &amp; Message Insights.</p>}

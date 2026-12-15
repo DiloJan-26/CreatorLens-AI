@@ -39,11 +39,45 @@ export type IngestionStatusResponse = {
   retry_count: number;
   error_code?: string | null;
   error_message?: string | null;
+  terminal_reason?: TerminalReason | null;
   created_at: string;
   updated_at: string;
   started_at?: string | null;
   completed_at?: string | null;
 };
+
+export type TerminalReason = "ready" | "partial_ready" | "failed" | "expired" | "cancelled";
+export type ExecutionState = "active" | "terminal" | "unverified";
+export type CreditDisposition = "held" | "consumed" | "released";
+export type WorkspaceVisibility = "active" | "archived" | "history";
+export type AnalysisDisposition = {
+  job_id: string | null;
+  job_status: IngestionJobStatus | null;
+  execution_state: ExecutionState;
+  credit_disposition: CreditDisposition;
+  reconciliation_required: boolean;
+};
+export type AnalysisLifecycle = AnalysisDisposition & {
+  project_id: string;
+  reservation_id: string;
+  reservation_state: string;
+  visibility: "active" | "archived";
+  archived_at: string | null;
+  error_code: string | null;
+  terminal_reason: TerminalReason | null;
+  cancel_eligible: boolean;
+  archive_eligible: boolean;
+  restore_eligible: boolean;
+};
+export type WorkspaceProject = ProjectRecord & {
+  analysis?: AnalysisLifecycle | null;
+  is_latest_attempt?: boolean | null;
+};
+export type CancellationResponse = AnalysisLifecycle & {
+  cancellation_applied: boolean;
+  financial_state_verified: boolean;
+};
+export type AnalysisVisibilityResponse = AnalysisLifecycle & { visibility_changed: boolean };
 
 export type ExtractionStatus =
   | "pending"
