@@ -5,6 +5,8 @@ from decimal import Decimal
 import logging
 from typing import Any
 
+from app.core.failures import Failure
+from app.core.logging import report_failure
 from app.db.repositories.cost_repository import CostRepository
 from app.db.repositories.llm_run_repository import LlmRunRepository
 from app.db.session import database_session, is_database_configured
@@ -14,6 +16,12 @@ from app.services.storage_compat_service import get_project_detail_record
 
 
 logger = logging.getLogger(__name__)
+
+
+def _telemetry_failed(stage, exc, **fields):
+    report_failure(logger, "llm.telemetry_failed", Failure(
+        "LLM_TELEMETRY_FAILED", "llm_observability", stage, "Optional LLM telemetry could not be recorded."),
+        exc, level=logging.WARNING, **fields)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,11 +36,8 @@ class ProjectRuntimeSignals:
 def get_project_runtime_signals(project_id: str) -> ProjectRuntimeSignals:
     try:
         project = get_project_detail_record(project_id) or {}
-    except Exception:
-        logger.exception(
-            "Could not load project runtime signals project_id=%s",
-            project_id,
-        )
+    except Exception as exc:
+        _telemetry_failed("signal_read", exc, project_id=project_id)
         return ProjectRuntimeSignals(None, None, None, None, None)
     items = [
         item
@@ -85,8 +90,8 @@ def start_llm_run(**kwargs: Any) -> str | None:
         kwargs["telemetry"] = {**({"deployment_revision": revision} if revision else {}), **(kwargs.get("telemetry") or {})}
         with database_session() as session:
             return LlmRunRepository(session).start(**kwargs).id
-    except Exception:
-        logger.exception("Could not start LLM observability run.")
+    except Exception as exc:
+        _telemetry_failed("run_start", exc)
         return None
 
 
@@ -96,8 +101,8 @@ def complete_llm_run(run_id: str | None, **kwargs: Any) -> bool:
     try:
         with database_session() as session:
             return LlmRunRepository(session).complete(run_id, **kwargs)
-    except Exception:
-        logger.exception("Could not complete LLM observability run run_id=%s", run_id)
+    except Exception as exc:
+        _telemetry_failed("run_complete", exc, llm_run_id=run_id)
         return False
 
 
@@ -111,8 +116,8 @@ def fail_llm_run(run_id: str | None, *, error_code: str, **kwargs: Any) -> bool:
                 error_code=error_code,
                 **kwargs,
             )
-    except Exception:
-        logger.exception("Could not fail LLM observability run run_id=%s", run_id)
+    except Exception as exc:
+        _telemetry_failed("run_failure", exc, llm_run_id=run_id)
         return False
 
 
@@ -170,8 +175,8 @@ def record_cost_event(
                 event_key=(llm_run_id+":inference") if details is not None else None,
             )
         return True
-    except Exception:
-        logger.exception("Could not record cost event llm_run_id=%s", llm_run_id)
+    except Exception as exc:
+        _telemetry_failed("cost_record", exc, llm_run_id=llm_run_id)
         return False
 
 

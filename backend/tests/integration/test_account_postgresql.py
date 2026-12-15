@@ -38,9 +38,38 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             legacy_user=str(uuid4())
             connection.execute(text("INSERT INTO app_users (id,status,role,created_at,updated_at) VALUES (:id,'active','user',now(),now())"),{"id":legacy_user})
             connection.execute(text("INSERT INTO user_entitlements (user_id,granted,consumed,reserved) VALUES (:id,5,2,0)"),{"id":legacy_user})
+            connection.commit();command.upgrade(config,"20261115_0014")
+            historical_job = str(uuid4())
+            connection.execute(text(
+                "INSERT INTO ingestion_jobs (id,project_id,status,retry_count,created_at,updated_at,completed_at) "
+                "VALUES (:job,:project,'READY',2,now(),now(),now())"
+            ), {"job": historical_job, "project": historical})
             connection.commit();command.upgrade(config,"head")
             assert tuple(connection.execute(text("SELECT granted,consumed,reserved FROM user_entitlements WHERE user_id=:id"),{"id":legacy_user}).one())==(5,2,0)
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261115_0014"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()=="20261214_0019"
+            assert next(col for col in inspect(connection).get_columns("analysis_reservations")
+                        if col["name"] == "archived_at")["nullable"]
+            assert inspect(connection).has_table("maintenance_claims")
+            assert connection.execute(text("SELECT COUNT(*) FROM extraction_receipts")).scalar_one() == 0
+            assert connection.execute(text(
+                "SELECT extraction_generation FROM ingestion_jobs WHERE id=:job"
+            ), {"job": historical_job}).scalar_one() is None
+            assert "next_attempt_at" in {col["name"] for col in inspect(connection).get_columns("dispatch_outbox")}
+            assert connection.execute(text(
+                "SELECT index_publication_digest FROM ingestion_jobs WHERE id=:job"
+            ), {"job": historical_job}).scalar_one() is None
+            assert connection.execute(text(
+                "SELECT status,retry_count,execution_generation,lease_expires_at,execution_deadline_at "
+                "FROM ingestion_jobs WHERE id=:job"
+            ), {"job": historical_job}).one() == ("READY", 2, 0, None, None)
+            connection.commit();command.downgrade(config,"20261115_0014")
+            assert not inspect(connection).has_table("maintenance_claims")
+            assert "archived_at" not in {col["name"] for col in inspect(connection).get_columns("analysis_reservations")}
+            assert "next_attempt_at" not in {col["name"] for col in inspect(connection).get_columns("dispatch_outbox")}
+            assert not inspect(connection).has_table("extraction_receipts")
+            assert "index_publication_digest" not in {column["name"] for column in inspect(connection).get_columns("ingestion_jobs")}
+            assert "execution_generation" not in {column["name"] for column in inspect(connection).get_columns("ingestion_jobs")}
+            connection.commit();command.upgrade(config,"head")
             assert connection.execute(text("SELECT owner_user_id FROM projects WHERE id=:id"),{"id":historical}).scalar() is None
             assert connection.execute(text("SELECT COUNT(*) FROM llm_runs WHERE id=:id AND project_id IS NULL"),{"id":diagnostic_id}).scalar()==1
             assert inspect(connection).has_table("semantic_snapshots") and inspect(connection).has_table("cost_events")
@@ -85,6 +114,13 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             _verify_extraction_admission_race(scoped,principal,project,monkeypatch)
             _verify_configured_grants_and_parallel_admission(scoped,monkeypatch)
             _verify_automatic_completion_race(scoped,monkeypatch)
+            _verify_conflicting_terminal_transitions(scoped,monkeypatch)
+            from tests.integration.execution_race_cases import verify_execution_races
+            verify_execution_races(scoped, monkeypatch)
+            from tests.integration.maintenance_race_cases import verify_maintenance_races
+            verify_maintenance_races(scoped, monkeypatch)
+            from tests.integration.operator_race_cases import verify_operator_races
+            verify_operator_races(scoped, monkeypatch)
             _verify_evaluation_publication_race(scoped,monkeypatch)
             _verify_index_publication_race(scoped, project, monkeypatch)
         finally:scoped.dispose()
@@ -104,6 +140,8 @@ def _verify_extraction_admission_race(engine,principal,project_id,monkeypatch):
     from app.db.models.project import Project
     from app.db.repositories.job_repository import JobRepository
     from app.extraction import accounting,policy
+    from app.core.access import current_principal
+    from app.services.execution_authority import claim_phase, execution_scope, initialize_deadlines
     s=SimpleNamespace(provider_emergency_stop=False,
         extraction_max_concurrent_operations=1,extraction_max_video_seconds=300,
         extraction_max_url_bytes=2048,extraction_max_response_bytes=16384,
@@ -114,20 +152,25 @@ def _verify_extraction_admission_race(engine,principal,project_id,monkeypatch):
         provider_operation_ceiling_usd=".01",user_budget_usd="1",global_budget_usd="10")
     monkeypatch.setattr(accounting,"configuration",lambda settings:policy.configuration(settings))
     monkeypatch.setattr(policy,"observed_price",lambda *args:None)
+    monkeypatch.setattr("app.services.provider_admission.paid_configuration", lambda *_: Decimal(".01"))
     with Session(engine) as session,session.begin():
         project=session.get(Project,project_id)
         project.content_1_url="https://www.youtube.com/watch?v=bounded_one"
         project.content_2_url="https://www.youtube.com/watch?v=bounded_two"
         reservation=session.scalar(select(AnalysisReservation).where(AnalysisReservation.project_id==project_id))
         job=JobRepository(session).create(project_id);reservation.job_id=job.id
-        session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="claimed"))
+        initialize_deadlines(session, job, s)
+        session.add(DispatchOutbox(id=job.id,reservation_id=reservation.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"))
+        execution = claim_phase(session, job, reservation, "extraction", s, job.id)
     barrier=Barrier(2)
     def admit(_):
+        token = current_principal.set(principal)
         try:
-            with Session(engine) as session,session.begin():
+            with execution_scope(execution), Session(engine) as session,session.begin():
                 barrier.wait(timeout=10)
                 return accounting.admit(session,principal,project_id,"content_1","https://www.youtube.com/watch?v=bounded_one","youtube","metadata",settings=s,rate=False)
         except HTTPException as exc:return exc.status_code
+        finally:current_principal.reset(token)
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(admit,[1,2]))
     assert sum(isinstance(result,str) for result in results)==1 and 409 in results
     with Session(engine) as session:
@@ -246,6 +289,171 @@ def _verify_automatic_completion_race(engine,monkeypatch):
         assert session.get(AnalysisReservation,reservation_id).state=="completed"
         assert session.get(Project,pid).status=="partial_ready"
         assert len(session.scalars(select(UsageEvent).where(UsageEvent.reference_id==reservation_id,UsageEvent.kind=="analysis_completed")).all())==1
+    _verify_late_failure_with_newer_reservation(engine, principal, pid, job_id, reservation_id, monkeypatch)
+
+
+def _verify_late_failure_with_newer_reservation(engine, principal, pid, job_id, reservation_id, monkeypatch):
+    from contextlib import contextmanager
+
+    from app.core.access import current_principal
+    from app.db.models.account import AnalysisReservation, UserEntitlement
+    from app.db.models.ingestion_job import IngestionJob
+    from app.db.models.project import Project
+    from app.db.repositories.job_repository import JobRepository
+    from app.services.account_usage import reserve
+    from app.workers import job_runtime
+
+    barrier = Barrier(2)
+    with Session(engine) as session:
+        terminal = JobRepository.to_record(session.get(IngestionJob, job_id))
+
+    @contextmanager
+    def database():
+        with Session(engine) as session, session.begin():
+            cached_project = session.get(Project, pid)
+            assert cached_project.status == "partial_ready"
+            barrier.wait(timeout=10)
+            barrier.wait(timeout=10)
+            yield session
+
+    def fail_late():
+        token = current_principal.set(principal)
+        try:
+            return _attempt_worker_failure(job_id, pid)
+        finally:
+            current_principal.reset(token)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(job_runtime, "database_session", database)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late_failure = pool.submit(fail_late)
+            barrier.wait(timeout=10)
+            with Session(engine) as session, session.begin():
+                newer, _ = reserve(session, principal, pid, "newer-after-completion")
+                newer.job_id = JobRepository(session).create(pid).id
+                newer_id = newer.id
+                session.get(Project, pid).status = "extracting"
+            barrier.wait(timeout=10)
+            assert late_failure.result(timeout=10) == "PARTIAL_READY"
+    with Session(engine) as session:
+        assert JobRepository.to_record(session.get(IngestionJob, job_id)) == terminal
+        assert session.get(Project, pid).status == "extracting"
+        assert session.get(AnalysisReservation, reservation_id).state == "completed"
+        assert session.get(AnalysisReservation, newer_id).state == "reserved"
+        entitlement = session.get(UserEntitlement, principal.user_id)
+        assert (entitlement.consumed, entitlement.reserved) == (1, 1)
+
+
+def _attempt_worker_failure(job_id, project_id):
+    from types import SimpleNamespace
+
+    from app.extraction.policy import ExtractionSafetyError
+    from app.workers import job_runtime
+
+    return job_runtime.retry_or_fail_job(
+        SimpleNamespace(), job_id=job_id, project_id=project_id,
+        exc=ExtractionSafetyError("Synthetic terminal failure."),
+        error_code="INGESTION_FAILED", fallback_message="Extraction failed.",
+    )
+
+
+def _verify_conflicting_terminal_transitions(engine, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import UTC, datetime, timedelta
+
+    from app.core.access import current_principal
+    from app.db.models.account import AnalysisReservation, DispatchOutbox, UserEntitlement, UsageEvent
+    from app.db.models.ingestion_job import IngestionJob
+    from app.db.models.project import Project
+    from app.db.repositories.content_item_repository import ContentItemRepository
+    from app.db.repositories.job_repository import JobRepository
+    from app.db.repositories.metadata_repository import MetadataRepository
+    from app.models.video import VideoMetadata
+    from app.schemas.ingestion import IngestionJobStatus
+    from app.services.account_usage import event, reserve
+    from app.services.usage_reconciliation import mark_uncertain_operations
+    from app.workers import job_runtime
+    from tests.unit.test_account_entitlements import account, project
+
+    for reconcile in (False, True):
+        with Session(engine) as session, session.begin():
+            principal = account(session)
+            pid = project(session, principal)
+            session.get(Project, pid).status = "indexing"
+            reservation, _ = reserve(session, principal, pid, "terminal-race")
+            job = JobRepository(session).create(pid)
+            job_id, reservation_id = job.id, reservation.id
+            job.status = "INDEXING"
+            reservation.job_id, reservation.state = job_id, "processing"
+            if reconcile:
+                session.add(DispatchOutbox(id=job_id, reservation_id=reservation_id,
+                                           task_name="creatorlens.ingest_project", argument=job_id, state="claimed"))
+                event(session, principal.user_id, "ingestion_claimed", job_id)
+            for slot in ("content_1", "content_2"):
+                item = ContentItemRepository(session).upsert(
+                    project_id=pid, slot=slot, platform="youtube", url=slot,
+                    extraction_status="partial", transcript_available=False, transcript_segment_count=0,
+                )
+                MetadataRepository(session).create_snapshot(
+                    content_item=item, metadata=VideoMetadata(
+                        platform="youtube", slot=slot, url=slot, views=1000, extraction_status="partial",
+                    ),
+                )
+
+        barrier = Barrier(2)
+
+        @contextmanager
+        def database():
+            with Session(engine) as session, session.begin():
+                # Keep these instances live so the lock queries must refresh preloaded rows.
+                job = session.get(IngestionJob, job_id)
+                reservation = session.get(AnalysisReservation, reservation_id)
+                assert job.status == "INDEXING" and reservation.state == "processing"
+                barrier.wait(timeout=10)
+                yield session
+
+        def compete(success):
+            token = current_principal.set(principal)
+            try:
+                if success:
+                    try:
+                        job_runtime.complete_indexed_job(job_id, pid, IngestionJobStatus.PARTIAL_READY)
+                        return True
+                    except HTTPException as exc:
+                        assert exc.status_code == 409
+                        return False
+                if reconcile:
+                    with database() as session:
+                        mark_uncertain_operations(session, now=datetime.now(UTC) + timedelta(hours=1))
+                else:
+                    try:
+                        assert _attempt_worker_failure(job_id, pid) == "PARTIAL_READY"
+                    except job_runtime.WorkerTaskFailedError as exc:
+                        assert "analysis credit released" in str(exc)
+            finally:
+                current_principal.reset(token)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(job_runtime, "database_session", database)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                completed, _ = pool.map(compete, (True, False))
+
+        with Session(engine) as session:
+            job = session.get(IngestionJob, job_id)
+            entitlement = session.get(UserEntitlement, principal.user_id)
+            reservation = session.get(AnalysisReservation, reservation_id)
+            project_record = session.get(Project, pid)
+            assert job.completed_at is not None
+            if completed:
+                assert (job.status, job.error_code) == ("PARTIAL_READY", None)
+                assert (project_record.status, reservation.state) == ("partial_ready", "completed")
+                assert (entitlement.consumed, entitlement.reserved) == (1, 0)
+            elif reconcile:
+                pytest.fail("Financial age scanning must not invalidate an indexing job.")
+            else:
+                assert (job.status, job.error_code) == ("FAILED", "EXTRACTION_UNAVAILABLE")
+                assert (project_record.status, reservation.state) == ("failed", "failed")
+                assert (entitlement.consumed, entitlement.reserved) == (0, 0)
 
 
 def _verify_evaluation_publication_race(engine,monkeypatch):

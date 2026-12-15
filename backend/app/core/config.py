@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     environment: str = Field(default="local", alias="ENVIRONMENT")
     deployment_version: str | None = Field(default=None, alias="DEPLOYMENT_VERSION", pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
     engineering_access_key: SecretStr | None = Field(default=None, alias="ENGINEERING_ACCESS_KEY", repr=False)
+    operator_preview_key: SecretStr | None = Field(default=None, alias="OPERATOR_PREVIEW_KEY", repr=False)
     engineering_unlock_seconds: int = Field(default=1800, alias="ENGINEERING_UNLOCK_SECONDS", ge=60, le=3600)
 
     @field_validator("engineering_access_key", mode="before")
@@ -50,6 +51,10 @@ class Settings(BaseSettings):
     extraction_max_url_bytes: int = Field(default=2048, alias="EXTRACTION_MAX_URL_BYTES", ge=0, le=8192)
     extraction_max_response_bytes: int = Field(default=2097152, alias="EXTRACTION_MAX_RESPONSE_BYTES", ge=0, le=16777216)
     extraction_timeout_seconds: int = Field(default=30, alias="EXTRACTION_TIMEOUT_SECONDS", ge=0, le=120)
+    ingestion_queue_deadline_seconds: int = Field(default=300, alias="INGESTION_QUEUE_DEADLINE_SECONDS", ge=1, le=86400)
+    ingestion_extraction_lease_seconds: int = Field(default=600, alias="INGESTION_EXTRACTION_LEASE_SECONDS", ge=1, le=86400)
+    ingestion_index_lease_seconds: int = Field(default=300, alias="INGESTION_INDEX_LEASE_SECONDS", ge=1, le=86400)
+    ingestion_execution_deadline_seconds: int = Field(default=900, alias="INGESTION_EXECUTION_DEADLINE_SECONDS", ge=1, le=86400)
     # Legacy/optional reporting metadata only; never required to admit extraction.
     supadata_billing_tier: str = Field(default="", alias="SUPADATA_BILLING_TIER")
     supadata_prepaid_verified: bool = Field(default=False, alias="SUPADATA_PREPAID_VERIFIED")
@@ -85,6 +90,8 @@ class Settings(BaseSettings):
     celery_publish_max_retries: int = Field(default=2, alias="CELERY_PUBLISH_MAX_RETRIES", ge=0, le=5)
     outbox_batch_size: int = Field(default=20, alias="OUTBOX_BATCH_SIZE", ge=1, le=1000)
     outbox_max_attempts: int = Field(default=5, alias="OUTBOX_MAX_ATTEMPTS", ge=1, le=100)
+    outbox_retry_base_seconds: int = Field(default=2, alias="OUTBOX_RETRY_BASE_SECONDS", ge=1, le=30)
+    indexing_recovery_max_attempts: int = Field(default=2, alias="INDEXING_RECOVERY_MAX_ATTEMPTS", ge=0, le=10)
     reconciliation_after_seconds: int = Field(default=600, alias="RECONCILIATION_AFTER_SECONDS", ge=600, le=604800)
     reconciliation_batch_size: int = Field(default=100, alias="RECONCILIATION_BATCH_SIZE", ge=1, le=1000)
     youtube_metadata_timeout_seconds: int = Field(default=15, alias="YOUTUBE_METADATA_TIMEOUT_SECONDS", ge=1, le=120)

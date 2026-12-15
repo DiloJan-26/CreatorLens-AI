@@ -9,6 +9,21 @@ from app.services.hash_service import hash_payload
 EVIDENCE_POLICY_VERSION = "transcript-integrity-1"
 
 
+def has_usable_analysis_evidence(item, raw_metadata: dict) -> bool:
+    views = raw_metadata.get("views")
+    confirmed_views = (
+        not isinstance(views, bool) and isinstance(views, (int, float))
+        and math.isfinite(views) and views >= 0 and int(views) == views
+    )
+    evidence = raw_metadata.get("transcript_evidence") or {}
+    validated_transcript = (
+        item.transcript_available and item.transcript_segment_count > 0
+        and evidence.get("policy_version") == EVIDENCE_POLICY_VERSION
+        and evidence.get("status") in {"valid", "partial"}
+    )
+    return confirmed_views or validated_transcript
+
+
 def language_code(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None

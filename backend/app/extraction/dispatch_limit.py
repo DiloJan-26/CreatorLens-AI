@@ -1,5 +1,6 @@
 """Shared provider request pacing; Redis failure cannot enable extraction."""
 from app.core.config import setting_value
+from app.core.failures import Failure
 import time
 from app.core.request_limits import client
 from app.extraction.policy import ExtractionSafetyError
@@ -18,6 +19,10 @@ def enforce_provider_rate(settings, *, connection=None):
             if redis.set(key, "busy", nx=True, px=interval):
                 return
             time.sleep(min(.1, max(0, deadline-time.monotonic())))
-    except Exception:
-        raise ExtractionSafetyError("Provider pacing admission is unavailable; no external request sent.") from None
-    raise ExtractionSafetyError("Provider pacing deadline reached; no external request sent.")
+    except Exception as exc:
+        error = ExtractionSafetyError("Provider pacing admission is unavailable; no external request sent.")
+        error.failure = Failure("ADMISSION_UNAVAILABLE", "redis", "provider_pacing", str(error))
+        raise error from exc
+    error = ExtractionSafetyError("Provider pacing deadline reached; no external request sent.")
+    error.failure = Failure("PROVIDER_PACING_LIMIT", "redis", "provider_pacing", str(error))
+    raise error

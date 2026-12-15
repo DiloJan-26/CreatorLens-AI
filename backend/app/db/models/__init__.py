@@ -3,6 +3,7 @@ from app.db.models.semantic_snapshot import SemanticSnapshot
 from app.db.models.chat import ChatCitation, ChatMessage, ChatSession
 from app.db.models.content_item import ContentItem
 from app.db.models.evidence_chunk import EvidenceChunk
+from app.db.models.extraction_receipt import ExtractionReceipt
 from app.db.models.evaluation import (
     EvaluationCase,
     EvaluationDataset,
@@ -10,6 +11,7 @@ from app.db.models.evaluation import (
     EvaluationRun,
 )
 from app.db.models.ingestion_job import IngestionJob
+from app.db.models.maintenance import MaintenanceClaim
 from app.db.models.llm_observability import CostEvent, LlmRun
 from app.db.models.metadata_snapshot import MetadataSnapshot
 from app.db.models.metric_source import MetricSource
@@ -24,11 +26,13 @@ __all__ = [
     "ChatSession",
     "ContentItem",
     "EvidenceChunk",
+    "ExtractionReceipt",
     "EvaluationCase",
     "EvaluationDataset",
     "EvaluationResult",
     "EvaluationRun",
     "IngestionJob",
+    "MaintenanceClaim",
     "CostEvent",
     "LlmRun",
     "MetadataSnapshot",

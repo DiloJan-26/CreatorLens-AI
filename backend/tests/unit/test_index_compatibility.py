@@ -100,13 +100,16 @@ def test_collection_distance_and_named_vector_are_rejected(offline_vector_index)
         state.client.delete_collection(name)
 
 
-def test_partial_upsert_stays_unpublished_and_retry_reuses_verified_points(offline_vector_index, monkeypatch):
+def test_partial_upsert_stays_unpublished_and_retry_reuses_verified_points(offline_vector_index, monkeypatch, caplog):
     state = offline_vector_index
     original = indexing_service.upsert_chunk_vectors
     with monkeypatch.context() as patch:
         patch.setattr(indexing_service, "upsert_chunk_vectors", lambda chunks, vectors: original(chunks[:1], vectors[:1]))
         assert _index(state).status == "failed"
         assert state.sql == [] and _status(state) == "pending"
+        diagnostic = next(entry for entry in caplog.records if entry.msg == "indexing.failed")
+        assert diagnostic.failure.code == "INDEX_VERIFICATION_FAILED"
+        assert diagnostic.failure.stage == "vector_readback"
     assert _index(state).status == "indexed"
     assert state.embeddings == [chunk.text for chunk in state.chunks] + [state.chunks[1].text]
     assert _status(state) == "ready"
@@ -208,3 +211,22 @@ def test_wrong_remote_payload_under_current_id_blocks_readiness(offline_vector_i
     assert not _retrieve(state, "evidence_search").results
     assert _index(state).status == "indexed"
     assert _status(state) == "ready"
+
+
+
+@pytest.mark.parametrize(("boundary", "code", "stage"), [
+    ("upsert_chunk_vectors", "INDEX_UPSERT_FAILED", "vector_upsert"),
+    ("publish_rag_index", "INDEX_PUBLICATION_FAILED", "sql_publication"),
+])
+def test_index_failure_events_do_not_change_failure_or_publish(
+        offline_vector_index, monkeypatch, caplog, boundary, code, stage):
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic private dependency details")
+    monkeypatch.setattr(indexing_service, boundary, fail)
+    response = _index(offline_vector_index)
+    assert response.status == "failed"
+    assert not offline_vector_index.publications
+    event = next(entry for entry in caplog.records if entry.msg == "indexing.failed")
+    assert event.failure.code == code and event.failure.stage == stage
+    assert event.diagnostic_exceptions[0]["exception_type"] == "RuntimeError"
+    assert "synthetic private dependency details" not in caplog.text

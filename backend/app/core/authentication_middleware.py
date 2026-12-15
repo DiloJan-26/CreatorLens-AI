@@ -1,10 +1,17 @@
 """Permanent authenticated API boundary; process health is the sole public API."""
+import logging
 from starlette.responses import JSONResponse
+from app.core.failures import Failure, classify_failure
+from app.core.http_errors import http_error
+from app.core.logging import report_failure
+
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 from app.core.config import get_settings
 from app.core.access import current_principal
 from app.core.authenticated_access import authenticate_request
+
+logger = logging.getLogger(__name__)
 
 
 class AuthenticationMiddleware:
@@ -20,7 +27,11 @@ class AuthenticationMiddleware:
         try:
             principal=await run_in_threadpool(authenticate_request,scope,get_settings())
         except HTTPException as exc:
-            return await JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers={**(exc.headers or {}),"Cache-Control":"private, no-store"})(scope,receive,send)
+            if exc.status_code >= 500:
+                failure = classify_failure(exc, Failure("DEPENDENCY_UNAVAILABLE", "auth", "verification",
+                                                        "Sign-in verification is unavailable."))
+                report_failure(logger, "auth.dependency_unavailable", failure, exc, level=logging.WARNING)
+            return await http_error(exc, private=True)(scope, receive, send)
         scope["state"]={**scope.get("state",{}),"principal":principal}
         token=current_principal.set(principal)
         async def private_send(message):

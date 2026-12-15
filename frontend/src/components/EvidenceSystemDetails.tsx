@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { getProjectEvidenceChunks } from "@/lib/api";
+import { describeApiError, timedSignal } from "@/lib/lifecycle";
 import type { ContentItem, StoredEvidenceChunk, VectorIndexStatus } from "@/types/project";
 import { RetrievalTestPanel, evidenceBelongsToContent } from "./RetrievalTestPanel";
 import { AssistantLinkBar } from "./AssistantLinkBar";
@@ -27,7 +28,7 @@ export function EvidenceSystemDetails({ projectId, contents }: {
 
   useEffect(() => {
     const controller = new AbortController();
-    getProjectEvidenceChunks(projectId, controller.signal).then(data => {
+    getProjectEvidenceChunks(projectId, timedSignal(controller.signal)).then(data => {
       if (data.project_id !== projectId) throw new Error("Evidence does not match this comparison.");
       if (!controller.signal.aborted) {
         setLibrary(data.chunks.filter(chunk => chunk.project_id === projectId && evidenceBelongsToContent(chunk, contents)));
@@ -35,7 +36,10 @@ export function EvidenceSystemDetails({ projectId, contents }: {
         setError(null);
       }
     }).catch(error => {
-      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "Could not load evidence.");
+      if (!controller.signal.aborted) {
+        setIndexStatus(null);
+        setError(describeApiError(error, "Could not load evidence."));
+      }
     });
     return () => controller.abort();
   }, [projectId, attempt, contents]);
@@ -50,6 +54,6 @@ export function EvidenceSystemDetails({ projectId, contents }: {
     {error && <Notice tone="error">{error} <button className="source-link" onClick={refreshIndex}>Retry</button></Notice>}
     <RetrievalTestPanel projectId={projectId} indexReady={indexReady} indexStatus={indexStatus} contents={contents}/>
     <MetadataAvailabilityPanel projectId={projectId} contents={contents}/>
-    <AssistantLinkBar/>
+    <AssistantLinkBar projectId={projectId}/>
   </div>;
 }

@@ -7,14 +7,14 @@ import ts from "typescript";
 import React from "react";
 import {renderToStaticMarkup} from "react-dom/server";
 const root=path.resolve("src");
-let proxyThrows=false,token="synthetic-access-token",callbackError=null,callbackThrows=false,proxyClaims=null;
+let proxyThrows=false,proxyError=null,token="synthetic-access-token",sessionError=null,callbackError=null,callbackThrows=false,proxyClaims=null;
 const cookieJar=()=>{const rows=[];return {set(...args){rows.push(args.length===1?args[0]:{name:args[0],value:args[1],...args[2]});},getAll:()=>rows};};
 const calls=[],events=[];
 const storage=()=>{const data=new Map();return {get length(){return data.size;},key:i=>[...data.keys()][i],getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};};
 globalThis.window={localStorage:storage(),sessionStorage:storage(),dispatchEvent:event=>events.push(event.type),location:{origin:"http://localhost:3000"}};
 globalThis.CustomEvent=class extends Event{constructor(type,init){super(type);this.detail=init?.detail;}};
 let oauthError=null;const oauthCalls=[];
-const sdk={auth:{signInWithOAuth:async options=>{oauthCalls.push(options);return {error:oauthError};},getSession:async()=>({data:{session:token?{access_token:token}:null},error:null})}};
+const sdk={auth:{signInWithOAuth:async options=>{oauthCalls.push(options);return {error:oauthError};},getSession:async()=>({data:{session:token?{access_token:token}:null},error:sessionError})}};
 const cache=new Map();
 function load(file){
   file=path.resolve(file);
@@ -23,7 +23,7 @@ function load(file){
   compiledModule.require=name=>{
     if(name.endsWith("supabase/browser"))return {browserAuth:()=>sdk};
     if(name==="@/lib/supabase/server")return {siteOrigin:()=>"http://localhost:3000",serverAuth:async()=>({auth:{exchangeCodeForSession:async code=>{calls.push({code});if(callbackThrows)throw Error("Synthetic SDK failure");return {error:callbackError};}}})};
-    if(name==="@supabase/ssr")return {createServerClient:(url,key,options)=>({auth:{getClaims:async()=>{if(proxyThrows)throw Error("Synthetic verification outage");options.cookies.setAll([{name:"sb-fixture",value:"synthetic-cookie",options:{path:"/"}}]);return {data:proxyClaims?{claims:proxyClaims}:null,error:null};}}})};
+    if(name==="@supabase/ssr")return {createServerClient:(url,key,options)=>({auth:{getClaims:async()=>{if(proxyThrows)throw Error("Synthetic verification outage");options.cookies.setAll([{name:"sb-fixture",value:"synthetic-cookie",options:{path:"/"}}]);return {data:proxyClaims?{claims:proxyClaims}:null,error:proxyError};}}})};
     if(name==="next/server")return {NextResponse:class {constructor(body,init){this.body=body;this.status=init?.status;}static next(){return {headers:new Headers(),cookies:cookieJar()};}static redirect(location,init){return {location:String(location),headers:init?.headers??new Headers(),cookies:cookieJar()};}}};
     if(name==="next/navigation")return {usePathname:()=>"/login"};
     if(name==="next/image")return function MockImage(props){const imageProps={...props};delete imageProps.unoptimized;delete imageProps.priority;return React.createElement("img",imageProps);};
@@ -56,6 +56,118 @@ await api.streamChatResponse("owned-project",{session_id:"owned-session",message
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:"Session expired"}),{status:401});await assert.rejects(()=>api.getAccount(),error=>error.status===401);assert(events.includes("creatorlens_session_expired"));
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:{code:"analysis_limit_reached",message:"Free analysis limit reached"}}),{status:403});await assert.rejects(()=>api.getAccount(),error=>error.message==="Free analysis limit reached");assert(events.includes("creatorlens_quota_exhausted"));
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:"Try later"}),{status:429,headers:{"Retry-After":"42"}});await assert.rejects(()=>api.getAccount(),error=>error.status===429&&error.retryAfter==="42");
+const activeEventCount=events.length;
+globalThis.fetch=async()=>new Response(JSON.stringify({
+  detail:"Sign-in verification is temporarily unavailable.",
+  code:"AUTH_VERIFICATION_UNAVAILABLE",reference:"request-1",
+}),{status:503,headers:{"Retry-After":"60"}});
+await assert.rejects(()=>api.getAccount(),error=>error.status===503&&error.retryAfter==="60"&&
+  error.code==="AUTH_VERIFICATION_UNAVAILABLE"&&error.reference==="request-1");
+assert.equal(events.length,activeEventCount);
+sessionError={status:503};await assert.rejects(()=>api.getAccount(),error=>error.status===503);
+assert.equal(events.length,activeEventCount);sessionError=null;
+globalThis.fetch=async()=>new Response(JSON.stringify({
+  detail:[{loc:["body","message"],msg:"Field is required."},{msg:"Invalid value."},
+    {loc:["body","<script>"],msg:"Unexpected field."}],code:"INVALID_REQUEST",
+}),{status:422});
+await assert.rejects(()=>api.getAccount(),error=>error.message==="message: Field is required. Invalid value. Unexpected field."&&error.code==="INVALID_REQUEST");
+const input={session_id:"owned-session",message:"explain"};
+let terminal,partial="",errors=[],sent=0;
+const handlers={onDone:()=>{terminal=true;},onToken:text=>{partial+=text;},onError:error=>errors.push(error)};
+globalThis.fetch=async()=>{sent++;return new Response(
+  'event: token\ndata: {"text":"partial"}\n\nevent: done\ndata: {"session_id":"owned-session"}\n',
+);};
+await api.streamChatResponse("owned-project",input,handlers);
+assert.equal(terminal,undefined);assert.equal(partial,"partial");assert.equal(sent,1);
+assert.equal(errors.at(-1).code,"STREAM_INTERRUPTED");
+globalThis.fetch=async()=>new Response(
+  'event: error\ndata: {"message":"Try later","code":"RATE_LIMITED","status":429,"retry_after":"42","reference":"request-2"}\n\n',
+);
+await api.streamChatResponse("owned-project",input,handlers);
+assert.equal(errors.at(-1).status,429);assert.equal(errors.at(-1).retryAfter,"42");assert.equal(errors.at(-1).reference,"request-2");
+const retryDate="Thu, 01 Jan 1970 00:00:04 GMT";
+globalThis.fetch=async()=>new Response('event: error\ndata: '+JSON.stringify({message:"Try later",status:429,retry_after:retryDate})+'\n\n');
+await api.streamChatResponse("owned-project",input,handlers);
+assert.equal(errors.at(-1).retryAfter,retryDate);
+
+let oldReply,started;
+const startedPromise=new Promise(resolve=>{started=resolve;});
+globalThis.fetch=async()=>new Promise(resolve=>{oldReply=resolve;started();});
+const oldAccount=api.getAccount();
+await startedPromise;
+token="replacement-session";transport.observeSession(token);
+const oldExpiredCount=events.filter(event=>event==="creatorlens_session_expired").length;
+oldReply(new Response(JSON.stringify({detail:"Old session expired"}),{status:401}));
+await assert.rejects(oldAccount,{name:"AbortError"});
+assert.equal(events.filter(event=>event==="creatorlens_session_expired").length,oldExpiredCount);
+token="synthetic-access-token";transport.observeSession(token);
+
+globalThis.sessionStorage=window.sessionStorage;
+session.saveAdmissionIntent("owned-user",{phase:"admitting",projectId:"project 1"});
+assert.deepEqual(session.readAdmissionIntent("owned-user"),{phase:"admitting",projectId:"project 1"});
+assert.equal(session.readAdmissionIntent("another-user"),null);
+const requests=[];
+globalThis.fetch=async(url,init)=>{
+  requests.push({ url:new URL(url), method:init.method??"GET", key:init.headers.get("Idempotency-Key") });
+  return new Response("{}",{status:200});
+};
+await api.refreshAccount();
+await api.listOwnedProjects("archived",20,40);
+await api.cancelAnalysis("project 1","job 1");
+await api.setAnalysisVisibility("project 1","reservation 1","archive");
+await api.setAnalysisVisibility("project 1","reservation 1","restore");
+await api.startProjectIngestion("project 1");
+await api.getProjectIngestionStatus("project 1","job 1");
+await api.startProjectIngestion(session.readAdmissionIntent("owned-user").projectId);
+assert.deepEqual(requests.map(({url,method})=>[method,url.pathname+url.search]),[
+  ["POST","/api/account/refresh"],["GET","/api/projects?visibility=archived&limit=20&offset=40"],
+  ["POST","/api/projects/project%201/jobs/job%201/cancel"],["POST","/api/projects/project%201/analyses/reservation%201/archive"],
+  ["POST","/api/projects/project%201/analyses/reservation%201/restore"],["POST","/api/projects/project%201/ingest"],
+  ["GET","/api/projects/project%201/status?job_id=job+1"],["POST","/api/projects/project%201/ingest"],
+]);
+assert.equal(requests[5].key,"ingest-project 1");
+assert.equal(requests[7].key,requests[5].key);
+session.clearAccountWorkspace();
+assert.equal(session.readAdmissionIntent("owned-user"),null);
+
+const lifecycle=load(path.join(root,"lib/lifecycle.ts"));
+const {watchJob}=load(path.join(root,"lib/job-polling.ts"));
+assert.equal(lifecycle.retryAfterMs("42",0),42000);
+assert.equal(lifecycle.retryAfterMs("Thu, 01 Jan 1970 00:00:04 GMT",0),4000);
+const activeAnalysis={credit_disposition:"held",reconciliation_required:false};
+assert.equal(lifecycle.creditLabel(activeAnalysis),"Credit reserved");
+assert.equal(lifecycle.creditLabel({...activeAnalysis,reconciliation_required:true}),"Credit held for review");
+const attempts=Array.from({length:52},(_,n)=>({project_id:"same-project",analysis:{reservation_id:`r-${n}`}}));
+assert.equal(lifecycle.appendWorkspacePage(attempts.slice(0,40),attempts.slice(39)).length,52);
+function job(status,job_id="one"){return {project_id:"parent",job_id,status};}
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+let first,loads=0,observed=[],failures=[];
+const poll=new AbortController();
+watchJob({target:{projectId:"parent",jobId:"one"},
+  load:()=>++loads===1?new Promise(resolve=>{first=resolve;}):Promise.resolve(job("FAILED")),
+  signal:poll.signal,interval:2,failureLimit:3,onStatus:value=>observed.push(value.status),onFailure:error=>failures.push(error),
+});
+await delay(8);assert.equal(loads,1);
+first(job("INDEXING"));await delay(16);
+assert.deepEqual(observed,["INDEXING","FAILED"]);assert.equal(loads,2);assert.equal(failures.length,0);
+const obsolete=new AbortController();let last;
+watchJob({target:{projectId:"parent",jobId:"one"},load:()=>new Promise(resolve=>{last=resolve;}),
+  signal:obsolete.signal,interval:2,failureLimit:3,onStatus:()=>assert.fail("Obsolete status applied"),onFailure:()=>assert.fail("Obsolete error applied")});
+obsolete.abort();last(job("INDEXING"));await delay(5);
+const mismatch=new AbortController();
+watchJob({target:{projectId:"parent",jobId:"one"},load:async()=>job("INDEXING","other"),
+  signal:mismatch.signal,interval:2,failureLimit:3,onStatus:()=>assert.fail("Wrong job applied"),onFailure:error=>failures.push(error)});
+await delay(5);assert.equal(failures.at(-1).code,"JOB_ID_MISMATCH");
+const unknownStatus=new AbortController();
+watchJob({target:{projectId:"parent",jobId:"one"},load:async()=>job(null),
+  signal:unknownStatus.signal,interval:2,failureLimit:3,onStatus:()=>assert.fail("Unknown job state applied"),onFailure:error=>failures.push(error)});
+await delay(5);assert.equal(failures.at(-1).code,"JOB_STATUS_UNVERIFIED");
+const limited=new AbortController();let limitedReads=0;
+watchJob({target:{projectId:"parent",jobId:"one"},load:async()=>{
+  limitedReads++;throw new transport.ApiError(429,"Wait","1","RATE_LIMITED");
+},signal:limited.signal,interval:2,failureLimit:3,onStatus:()=>assert.fail("Unexpected status"),onFailure:()=>assert.fail("Unexpected stop")});
+await delay(15);assert.equal(limitedReads,1);limited.abort();
+console.log("Lifecycle contracts passed: exact identities, stable admission key, session fencing, capacity labels, pagination identity and terminal polling.");
 const {GoogleSignIn}=load(path.join(root,"components/GoogleSignIn.tsx"));const login=renderToStaticMarkup(React.createElement(GoogleSignIn));assert(login.includes("Continue with Google")&&!login.includes('type="password"'));
 const {FreeAnalysisLimitDialog}=load(path.join(root,"components/AccountProvider.tsx"));const dialog=renderToStaticMarkup(React.createElement(FreeAnalysisLimitDialog,{open:true,onClose:()=>{}}));assert(dialog.includes("Free analysis limit reached")&&dialog.includes("Your existing analyses remain available.")&&dialog.includes("Subscription plans are coming soon.")&&!dialog.includes("checkout"));
 const callback=load(path.join(root,"app/auth/callback/route.ts"));let response=await callback.GET({nextUrl:new URL("http://localhost:3000/auth/callback?code=fixture-code&next=https://attacker.invalid")});assert.equal(response.location,"http://localhost:3000/workspace");assert.equal(response.headers["Cache-Control"],"private, no-store");
@@ -68,6 +180,7 @@ const {proxy}=load(path.join(root,"proxy.ts"));
 const request={nextUrl:new URL("https://untrusted.invalid/analyze?next=https://attacker.invalid"),cookies:{getAll:()=>[],set:()=>{}}};
 response=await proxy(request);assert.equal(response.location,"https://creatorlens.example/login");assert.equal(response.headers.get("Cache-Control"),"private, no-store");assert.equal(response.cookies.getAll()[0].name,"sb-fixture");
 proxyClaims={sub:"synthetic-user"};response=await proxy(request);assert.equal(response.location,undefined);assert.equal(response.headers.get("Cache-Control"),"private, no-store");
+proxyError={status:503};response=await proxy(request);assert.equal(response.status,503);assert.equal(response.location,undefined);proxyError=null;
 process.env.NEXT_PUBLIC_SITE_URL="";response=await proxy(request);assert.equal(response.status,503);
 proxyThrows=true;response=await proxy(request);assert.equal(response.status,503);proxyThrows=false;
 console.log("Proxy contracts passed: verified-claim gating, refresh-cookie propagation, trusted-origin redirect and missing-configuration denial. SDK mocked.");

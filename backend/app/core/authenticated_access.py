@@ -2,6 +2,7 @@
 import re
 from starlette.requests import Request
 from fastapi import HTTPException
+from app.core.failures import OperationalHTTPError
 from app.core.access import provision, owned_project, require_admin, authorize_resource
 from app.core.identity import verifier
 from app.core.request_limits import enforce_rate
@@ -20,7 +21,10 @@ def authenticate_request(scope, settings):
         raise HTTPException(401,"Sign in with Google to continue.",headers={"WWW-Authenticate":"Bearer"})
     from app.core.config import validate_verification_configuration
     try:validate_verification_configuration(settings)
-    except ValueError:raise HTTPException(503,"Authentication verification is not configured.") from None
+    except ValueError as exc:
+        raise OperationalHTTPError(503, "Authentication verification is not configured.",
+                                   code="AUTH_CONFIGURATION_UNAVAILABLE", subsystem="identity",
+                                   stage="configuration") from exc
     principal=verifier.verify(token,settings)
     path = request.url.path.rstrip("/")
     enforce_rate(settings,principal.user_id)
@@ -51,6 +55,9 @@ def authenticate_request(scope, settings):
             require_engineering(settings,principal)
         elif path in {"/api/engineering/access","/api/engineering/unlock","/api/engineering/lock"}:
             if request.method != ("GET" if path.endswith("/access") else "POST"):
+                raise HTTPException(405,"Method not allowed.")
+        elif path == "/api/account/refresh":
+            if request.method != "POST":
                 raise HTTPException(405,"Method not allowed.")
         elif path.startswith("/health/") or path in {"/docs","/redoc","/openapi.json"}:
             require_admin(session,principal)

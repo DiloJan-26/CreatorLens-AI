@@ -6,7 +6,9 @@ from sqlalchemy import case, delete, select
 from sqlalchemy.orm import Session
 
 from app.db.models.evidence_chunk import EvidenceChunk
+from app.db.models.project import Project
 from app.db.repositories._utils import utc_now
+from app.db.repositories.retired_vectors import check_vector_links
 from app.models.rag import RagChunk
 
 
@@ -15,6 +17,12 @@ class EvidenceChunkRepository:
         self.session = session
 
     def replace(self, project_id: str, chunks: list[RagChunk]) -> None:
+        if any(chunk.project_id != project_id for chunk in chunks):
+            raise ValueError("Evidence links must belong to the publication project.")
+        if any(chunk.qdrant_point_id or getattr(chunk, "publication_id", None) for chunk in chunks):
+            self.session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+            check_vector_links(self.session, (getattr(chunk, "publication_id", None) for chunk in chunks),
+                               (chunk.qdrant_point_id for chunk in chunks))
         self.session.execute(
             delete(EvidenceChunk).where(EvidenceChunk.project_id == project_id)
         )
@@ -42,6 +50,7 @@ class EvidenceChunkRepository:
                     embedding_model_version=chunk.embedding_model_version,
                     citation_label=chunk.citation_label,
                     qdrant_point_id=chunk.qdrant_point_id,
+                    publication_id=getattr(chunk, "publication_id", None),
                     created_at=timestamp,
                 )
                 for chunk in chunks
@@ -76,6 +85,12 @@ class EvidenceChunkRepository:
         chunk = self.session.get(EvidenceChunk, chunk_id)
         if chunk is None:
             return False
+        project_id = chunk.project_id
+        self.session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+        chunk = self.session.get(EvidenceChunk, chunk_id, populate_existing=True)
+        if chunk is None or chunk.project_id != project_id:
+            return False
+        check_vector_links(self.session, (chunk.publication_id,), (point_id,))
         chunk.qdrant_point_id = point_id
         self.session.flush()
         return True
@@ -99,7 +114,7 @@ class EvidenceChunkRepository:
 
     @staticmethod
     def to_record(chunk: EvidenceChunk) -> dict[str, Any]:
-        return {
+        record = {
             "chunk_id": chunk.id,
             "project_id": chunk.project_id,
             "content_id": chunk.content_item_id,
@@ -121,3 +136,6 @@ class EvidenceChunkRepository:
             "citation_label": chunk.citation_label,
             "qdrant_point_id": chunk.qdrant_point_id,
         }
+        if chunk.publication_id is not None:
+            record["publication_id"] = chunk.publication_id
+        return record

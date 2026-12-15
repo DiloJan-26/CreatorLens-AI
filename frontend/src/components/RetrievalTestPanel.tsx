@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { describeApiError, timedSignal } from "@/lib/lifecycle";
 import { retrieveProjectChunks } from "@/lib/api";
 import type { ContentItem, ContentPlatform, ContentSlot, RetrievedChunk, RetrieveProjectChunksRequest, RetrieveResponse, VectorIndexStatus } from "@/types/project";
 import { Icon, Notice } from "./ui";
@@ -43,14 +44,14 @@ export function RetrievalTestPanel({ projectId, indexReady, indexStatus, content
     setSearching(true); setError(null); setResult(null); setVisible(6);
     try {
       const response = await retrieveProjectChunks(projectId, {purpose: "evidence_search", query: query.trim(), top_k: 8,
-        platform: platform === "all" ? null : platform, slot: slot === "all" ? null : slot, source_type: source === "all" ? null : source}, active.signal);
+        platform: platform === "all" ? null : platform, slot: slot === "all" ? null : slot, source_type: source === "all" ? null : source}, timedSignal(active.signal));
       if (active.signal.aborted) return;
       if (response.project_id !== projectId || response.results.some(chunk => !evidenceBelongsToContent(chunk, contents) ||
         platform !== "all" && chunk.platform !== platform || slot !== "all" && chunk.slot !== slot || source !== "all" && chunk.source_type !== source))
         throw new Error("Returned evidence does not match the selected sources.");
       setResult(response);
     } catch (error) {
-      if (!active.signal.aborted) setError(error instanceof Error ? error.message : "Could not search evidence.");
+      if (!active.signal.aborted) setError(describeApiError(error, "Could not search evidence."));
     } finally { if (!active.signal.aborted) setSearching(false); }
   }
   const chunks = result?.results ?? [];

@@ -66,7 +66,13 @@ const semantic = render(SemanticAnalysisPanel, { projectId: "synthetic-ui", slot
 assert(semantic.includes("Creative review") && !semantic.includes("<details") && !semantic.includes("Review this video"));
 const {IngestionProgressPanel}=load(path.join(sourceRoot,"components/IngestionProgressPanel.tsx"));
 const status={job_id:"synthetic-job",status:"PARTIAL_READY",progress_percent:100,retry_count:0};
-assert.equal(render(IngestionProgressPanel,{status,isPolling:false}),"");
+assert.equal(render(IngestionProgressPanel,{status:{...status,status:"READY"},isPolling:false}),"");
+const partialProgress=render(IngestionProgressPanel,{status,isPolling:false});
+assert(partialProgress.includes("ready with limitations")&&partialProgress.includes("timing evidence")&&!partialProgress.includes("100%"));
+for(const [terminal_reason,label] of [["failed","interrupted"],["cancelled","cancelled"],["expired","expired"]]){
+  const stopped=render(IngestionProgressPanel,{status:{...status,status:"FAILED",terminal_reason},isPolling:false});
+  assert(stopped.includes("Analysis "+label)&&!stopped.includes("100%")&&!stopped.includes('role="progressbar"'));
+}
 const active=render(IngestionProgressPanel,{status:{...status,status:"INDEXING",progress_percent:80},isPolling:true});
 assert(active.includes('aria-valuenow="80"') && !active.includes("<details"));
 const chatSource=fs.readFileSync(path.join(sourceRoot,"components/CreatorChatPanel.tsx"),"utf8");
@@ -116,7 +122,7 @@ assert(!workspace.includes("TranscriptPreviewPanel")&&!overviewSection.includes(
 assert(overviewSection.includes("ContentCard"));
 const contentCardSource=fs.readFileSync(path.join(sourceRoot,"components/ContentCard.tsx"),"utf8");
 assert(contentCardSource.includes("Content details & provenance")&&contentCardSource.includes('label="Transcript"'));
-assert(workspace.includes('activeTab === "evidence" && projectDetail'));
+assert.match(workspace,/activeTab\s*===\s*"evidence"\s*&&[\s\S]*<EvidenceSystemDetails/);
 console.log("Evidence UI contracts passed: owned source filtering, escaped excerpts, honest timestamps, visible citations, read-only explorer, no separate transcript view and preserved content provenance.");
 
 const {RetrievalSummary,EvidenceText}=load(path.join(sourceRoot,"components/RetrievalTestPanel.tsx"));
@@ -136,6 +142,7 @@ console.log("Retrieval explorer contracts passed: explicit search purpose, actua
 const {hookMessageFixture}=await import('./hook-message-fixture.mjs');
 const {HookMessageInsights}=load(path.join(sourceRoot,'components/HookMessageInsights.tsx'));
 const hookFixture=hookMessageFixture();
+hookFixture.projectId="synthetic-ui";
 const hookHtml=render(HookMessageInsights,hookFixture);
 assert(hookHtml.includes('Hook &amp; Message Insights'));
 assert(hookHtml.includes('Partial review')&&hookHtml.includes('Inspected speech 0-5s'));
@@ -144,7 +151,7 @@ assert(hookHtml.includes('Matching segment: 0-8s.'));
 assert.equal((hookHtml.match(/data-recommendation-id="experiment-a"/g)||[]).length,1);
 assert.equal((hookHtml.match(/<blockquote>/g)||[]).length,2,'One excerpt per owned source, without repeated recommendations');
 assert(!hookHtml.includes('<details')&&!hookHtml.includes('<select')&&!hookHtml.includes('No title-derived topic terms matched'));
-assert(hookHtml.includes('href="/analyze#evidence"'));
+assert(hookHtml.includes('href="/analyze?project=synthetic-ui#evidence"'));
 const swapped=structuredClone(hookFixture);swapped.recommendations[0].target_content_id='video-2';
 assert(!render(HookMessageInsights,swapped).includes('data-recommendation-id="experiment-a"'));
 const injected=structuredClone(hookFixture);injected.contents[0].hook_message.assessments[1].excerpt='<script>untrusted source</script>';
@@ -155,9 +162,9 @@ console.log('Hook & Message UI contracts passed: explicit partial scope, owned f
 // Assistant entry points share the same direct route; no intermediate chat panel.
 const {EvidenceSystemDetails}=load(path.join(sourceRoot,'components/EvidenceSystemDetails.tsx'));
 const evidencePage=render(EvidenceSystemDetails,{projectId:'project-a',indexReady:true,contents:contentItems});
-assert(evidencePage.includes('Ask the Assistant')&&evidencePage.includes('href="/chat"'));
-assert(insights.includes('Ask the Assistant')&&insights.includes('href="/chat"'));
-assert(workspace.includes('id === "chat" ? (')&&workspace.includes('<Link key={id} href="/chat">'));
+assert(evidencePage.includes('Ask the Assistant')&&evidencePage.includes('href="/chat?project=project-a"'));
+assert(insights.includes('Ask the Assistant')&&insights.includes('href="/chat?project=synthetic-ui"'));
+assert(workspace.includes('/chat?')&&workspace.includes('>Ask AI</Link>'));
 assert(workspace.includes('router.replace("/chat")'));
 assert(!workspace.includes('id="chat"')&&!workspace.includes('Open AI Assistant'));
 assert(workspace.includes('showResponseCount={false}'));
@@ -181,9 +188,9 @@ console.log("Multi-platform UI contracts passed: canonical public video URLs, al
 // Completion is automatic; neither Insights nor chat displays a manual save prompt.
 const allowanceSource=fs.readFileSync(path.join(sourceRoot,"components/AnalysisAllowancePanel.tsx"),"utf8");
 assert(!allowanceSource.includes("Save analysis")&&!allowanceSource.includes("Unlock AI explanations")&&!allowanceSource.includes("<button"));
-assert(allowanceSource.includes('if(ready && ["reserved","processing"].includes(value.analysis_state))'));
-assert(allowanceSource.includes('await completeAnalysis(projectId,false)'));
-assert(workspace.includes('ready={ingestionStatus?.status==="READY"||ingestionStatus?.status==="PARTIAL_READY"}'));
+assert(allowanceSource.includes('if(ready && matchingCompletion && ["reserved","processing"].includes(value.analysis_state))'));
+assert(allowanceSource.includes('await completeAnalysis(projectId,false,timedSignal(controller.signal))'));
+assert(workspace.includes('ready={completed}')&&workspace.includes('jobId={status?.job_id}'));
 console.log("Automatic completion UI contracts passed: no manual save step, ready-only compatibility completion and no inference action.");
 
 // Unified read-only evaluation, genuine release provenance and honest denominators.

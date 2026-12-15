@@ -1,5 +1,10 @@
 """Manual Engineering diagnostic; no free-form prompts, retries or background checks."""
 from datetime import datetime, UTC
+import logging
+
+from httpx import NetworkError, TimeoutException
+from app.core.failures import Failure
+from app.core.logging import report_failure
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 from app.core.access import require_principal
@@ -9,19 +14,24 @@ from app.services import provider_admission as admission
 from app.services.llm_service import get_llm, _tracked_diagnostic_invoke, _message_text, LLMConfigurationError
 
 PROMPT = "Reply with OK."
+logger = logging.getLogger(__name__)
 
 
 def provider_failure(error):
     """Classify structured status codes, never disclose raw SDK errors or credentials."""
-    if isinstance(error, TimeoutError):return "timeout", "The LLM check timed out."
-    if isinstance(error,(ConnectionError,OSError)):return "network_error", "The check could not connect to the provider."
+    if isinstance(error, (TimeoutError, TimeoutException)):return "timeout", "The LLM check timed out."
+    if isinstance(error, (ConnectionError, OSError, NetworkError)):return "network_error", "The check could not connect to the provider."
     # Provider adapters may wrap SDK failures; inspect only bounded structured causes.
     code=None;current=error;seen=set()
     for _ in range(4):
         if current is None or id(current) in seen:break
         seen.add(id(current))
         code=getattr(current,"status_code",None) or getattr(current,"code",None) or getattr(getattr(current,"response",None),"status_code",None)
-        if callable(code):code=code()
+        if callable(code):
+            try:
+                code = code()
+            except Exception:
+                code = None
         if code is not None:break
         current=getattr(current,"__cause__",None) or getattr(current,"__context__",None)
     code=str(getattr(code,"name",code)).upper()
@@ -58,10 +68,22 @@ async def check_availability(project_id):
             if _message_text(response).strip().rstrip(".! ").upper()!="OK":
                 return complete("failed","unexpected_response","The LLM returned an unexpected diagnostic response.")
             return complete("reachable","response_received","The last check received a valid Gemini response.")
-    except (LLMConfigurationError,HTTPException):
+    except (LLMConfigurationError, HTTPException) as error:
+        invoked = result["provider_invocation_count"] > 0
+        report_failure(logger, "llm_diagnostic.configuration_blocked", Failure(
+            "PROVIDER_CONFIGURATION_UNAVAILABLE", "llm", "diagnostic_configuration",
+            "Local provider configuration blocked this check.", dispatch="unknown" if invoked else "not_sent",
+            response_received=getattr(error, "provider_response_received", False),
+            provider="gemini", provider_operation_id=operation), error, level=logging.WARNING)
         return complete("blocked","configuration_blocked","Local provider configuration blocked this check.")
     except Exception as error:
         reason,message=provider_failure(error)
+        received = getattr(error, "provider_response_received", False) or getattr(error, "response", None) is not None
+        report_failure(logger, "llm_diagnostic.provider_failed", Failure(
+            "PROVIDER_TIMEOUT" if reason == "timeout" else "NATIVE_GENERATION_FAILED",
+            "llm", "diagnostic_generation", message, dispatch="sent" if received else "unknown",
+            response_received=received, provider="gemini", provider_operation_id=operation),
+            error, level=logging.WARNING)
         return complete("failed",reason,message)
     finally:
         await run_in_threadpool(admission.finish,operation,known_response=known_response)

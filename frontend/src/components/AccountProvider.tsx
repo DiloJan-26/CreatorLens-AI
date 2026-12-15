@@ -4,50 +4,117 @@ import { usePathname,useRouter } from "next/navigation";
 import Link from "next/link";
 import { browserAuth } from "@/lib/supabase/browser";
 import { clearAccountWorkspace } from "@/lib/app-session";
-import { getAccount,revokeApplicationSession,type Account } from "@/lib/api";
+import { getAccount,refreshAccount,revokeApplicationSession,type Account } from "@/lib/api";
+import { ApiError, invalidateSessionRequests, observeSession, withAbort } from "@/lib/auth-transport";
+import { isInvalidSession } from "@/lib/auth-failure";
+import { describeApiError, timedSignal } from "@/lib/lifecycle";
 import { Dialog } from "./ui";
 import Image from "next/image";
 import { GoogleSignInButton } from "./GoogleSignIn";
 
-type AccountState={account:Account|null;loading:boolean;refresh:()=>Promise<void>;logout:()=>Promise<void>};
-const Context=createContext<AccountState>({account:null,loading:false,refresh:async()=>{},logout:async()=>{}});
+type AccountState={account:Account|null;loading:boolean;refresh:()=>Promise<void>;maintain:()=>Promise<void>;logout:()=>Promise<void>};
+const Context=createContext<AccountState>({account:null,loading:false,refresh:async()=>{},maintain:async()=>{},logout:async()=>{}});
 export function useAccount(){return useContext(Context);}
 export function AccountProvider({children}:{children:ReactNode}){
   const pathname=usePathname(),router=useRouter();
   const [account,setAccount]=useState<Account|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState<string|null>(null),[exhausted,setExhausted]=useState(false);
-  const revision=useRef(0);
-  const refresh=useCallback(async()=>{
-    const version=++revision.current;
-    try {
-      const {data,error}=await browserAuth().auth.getClaims();
-      if(version!==revision.current)return;
-      if(error || !data?.claims){clearAccountWorkspace();setAccount(null);return;}
-      const id=String(data.claims.sub);
-      if(sessionStorage.getItem("creatorlens_account")!==id){clearAccountWorkspace();sessionStorage.setItem("creatorlens_account",id);}
-      const value=await getAccount();
-      if(version!==revision.current || value.id!==id)return;
-      setAccount(value);setError(null);
-    }catch(e){if(version===revision.current){setAccount(null);setError(e instanceof Error?e.message:"Account unavailable.");}}
-    finally{if(version===revision.current)setLoading(false);}
+  const [unavailable,setUnavailable]=useState(false);
+  const [workspaceKey,setWorkspaceKey]=useState(0);
+  const request=useRef<AbortController|null>(null);
+  const maintenance=useRef<Promise<void>|null>(null);
+  const signingOut=useRef(false);
+  const verifiedSession=useRef<string|null>(null);
+
+  const clearIdentity=useCallback(()=>{
+    request.current?.abort();
+    invalidateSessionRequests();
+    verifiedSession.current=null;
+    clearAccountWorkspace();
+    setAccount(null);setLoading(false);setUnavailable(false);setExhausted(false);
+    setWorkspaceKey(key=>key+1);
   },[]);
+
+  const load=useCallback(async(explicit:boolean)=>{
+    request.current?.abort();
+    const active=new AbortController();
+    request.current=active;
+    try {
+      const claimsResult: Awaited<ReturnType<ReturnType<typeof browserAuth>["auth"]["getClaims"]>> =
+        await withAbort(browserAuth().auth.getClaims(),timedSignal(active.signal,10000));
+      const {data,error:claimsError}=claimsResult;
+      if(active.signal.aborted)return;
+      if(claimsError) {
+        if(isInvalidSession(claimsError)) {
+          clearIdentity();
+          setError("Your session expired. Sign in again.");
+          if(explicit)throw new ApiError(401,"Your session expired. Sign in again.");
+          return;
+        }
+        throw new ApiError(503,"Sign-in verification is temporarily unavailable.");
+      }
+      const claims=data?.claims;
+      const id=claims?.sub;
+      if(!claims || typeof id!=="string" || !id) {clearIdentity();setError(null);return;}
+      const session=typeof claims.session_id==="string"?claims.session_id:id;
+      if(sessionStorage.getItem("creatorlens_account")!==id || (verifiedSession.current!==null && verifiedSession.current!==session)){
+        clearAccountWorkspace();sessionStorage.setItem("creatorlens_account",id);
+        setAccount(null);setExhausted(false);setWorkspaceKey(key=>key+1);
+      }
+      verifiedSession.current=session;
+      const signal=timedSignal(active.signal,30000);
+      const value=await (explicit?refreshAccount(signal):getAccount(signal));
+      if(active.signal.aborted)return;
+      if(value.id!==id){
+        clearIdentity();
+        setUnavailable(true);
+        const mismatch=new ApiError(503,"Account identity could not be verified.");
+        setError(mismatch.message);
+        if(explicit)throw mismatch;
+        return;
+      }
+      setAccount(value);setError(null);setUnavailable(false);
+    }catch(e){
+      if(!active.signal.aborted){
+        if(isInvalidSession(e))clearIdentity();
+        else if(!explicit) {
+          setUnavailable(true);
+          setError(describeApiError(e,"Account information is temporarily unavailable."));
+        }
+      }
+      if(explicit)throw e;
+    }finally{
+      if(request.current===active && !active.signal.aborted){request.current=null;setLoading(false);}
+    }
+  },[clearIdentity]);
+  const refresh=useCallback(async()=>{if(!signingOut.current && !maintenance.current)await load(false);},[load]);
+  const maintain=useCallback(()=>{
+    if(maintenance.current)return maintenance.current;
+    const task=load(true).finally(()=>{if(maintenance.current===task)maintenance.current=null;});
+    maintenance.current=task;
+    return task;
+  },[load]);
   useEffect(()=>{
     let cancelled=false;
     const timer=setTimeout(()=>void refresh(),0);
     let client:ReturnType<typeof browserAuth>;
     try{client=browserAuth();}catch{return ()=>clearTimeout(timer);}
     const {data}=client.auth.onAuthStateChange((event:import("@supabase/supabase-js").AuthChangeEvent,session:import("@supabase/supabase-js").Session|null)=>{
-      revision.current++;
-      if(session?.user?.id && session.user.id!==sessionStorage.getItem("creatorlens_account")){clearAccountWorkspace();setAccount(null);setLoading(true);}
-      if(event==="SIGNED_OUT"){clearAccountWorkspace();setAccount(null);setLoading(false);}
-      else setTimeout(()=>{if(!cancelled)void refresh();},0);
+      if(signingOut.current)return;
+      observeSession(session?.access_token??null);
+      if(event==="SIGNED_OUT"){clearIdentity();setError(null);return;}
+      if(session?.user?.id && session.user.id!==sessionStorage.getItem("creatorlens_account")){
+        clearIdentity();maintenance.current=null;observeSession(session.access_token);setLoading(true);
+      }
+      setTimeout(()=>{if(!cancelled)void refresh();},0);
     });
-    const expired=()=>{revision.current++;clearAccountWorkspace();setAccount(null);setError("Your session expired. Sign in again.");};
+    const expired=()=>{clearIdentity();setError("Your session expired. Sign in again.");};
     const quota=()=>setExhausted(true);
     window.addEventListener("creatorlens_session_expired",expired);window.addEventListener("creatorlens_quota_exhausted",quota);
-    return ()=>{cancelled=true;clearTimeout(timer);data.subscription.unsubscribe();window.removeEventListener("creatorlens_session_expired",expired);window.removeEventListener("creatorlens_quota_exhausted",quota);};
-  },[refresh]);
+    return ()=>{cancelled=true;request.current?.abort();clearTimeout(timer);data.subscription.unsubscribe();window.removeEventListener("creatorlens_session_expired",expired);window.removeEventListener("creatorlens_quota_exhausted",quota);};
+  },[refresh,clearIdentity]);
   async function logout(){
-    revision.current++;
+    signingOut.current=true;
+    clearIdentity();
     // Revoke this application's session first. If unavailable, still clear browser credentials;
     // backend revocation failure is shown rather than claiming immediate remote invalidation.
     let revoked=false;
@@ -55,13 +122,13 @@ export function AccountProvider({children}:{children:ReactNode}){
     let signedOut=false;
     try{const {error}=await browserAuth().auth.signOut();signedOut=!error;}
     catch{signedOut=false;}
-    finally{revision.current++;clearAccountWorkspace();setAccount(null);setLoading(false);setExhausted(false);}
+    finally{clearIdentity();signingOut.current=false;}
     if(!signedOut || !revoked){setError("Workspace cleared; sign-out could not be fully confirmed. Please retry.");return;}
     router.replace("/");router.refresh();
   }
   const isPublic=pathname==="/" || pathname.startsWith("/auth/") || pathname==="/login";
-  return <Context.Provider value={{account,loading,refresh,logout}}>
-    {!isPublic && loading ? <main className="page-container" role="status">Restoring your session...</main> : !isPublic && !account ? <main className="page-container"><h1 className="text-2xl font-semibold">Sign in to your workspace</h1><p className="mt-3" role="alert">{error??"Continue with Google to access your own analyses."}</p><GoogleSignInButton className="button-primary mt-5"/></main> : <div key={account?.id??"public"}>{children}</div>}
+  return <Context.Provider value={{account,loading,refresh,maintain,logout}}>
+    {!isPublic && loading ? <main className="page-container" role="status">Restoring your session...</main> : !isPublic && !account ? <main className="page-container"><h1 className="text-2xl font-semibold">{unavailable?"Workspace temporarily unavailable":"Sign in to your workspace"}</h1><p className="mt-3" role="alert">{error??"Continue with Google to access your own analyses."}</p>{unavailable?<button className="button-secondary mt-5" onClick={()=>void refresh()}>Check again</button>:<GoogleSignInButton className="button-primary mt-5"/>}</main> : <div key={`${account?.id??"public"}:${workspaceKey}`}>{!isPublic&&unavailable&&error&&<p className="auth-status-notice" role="status">{error} <button className="source-link" onClick={()=>void refresh()}>Check again</button></p>}{children}</div>}
     {isPublic&&error&&<p className="auth-status-notice" role="alert">{error}</p>}
     <FreeAnalysisLimitDialog open={exhausted} onClose={()=>setExhausted(false)}/>
   </Context.Provider>;

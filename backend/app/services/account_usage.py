@@ -1,11 +1,14 @@
 """Transactional credit accounting; no refund or external call inside a DB lock."""
 from hashlib import sha256
 from uuid import uuid4
-from sqlalchemy import select, func
+from sqlalchemy import and_, select, func
 from fastapi import HTTPException
 from app.db.models.account import AppUser, UserEntitlement, AnalysisReservation, UsageEvent, ProviderOperation, DispatchOutbox, ACTIVE_STATES
 from app.db.repositories._utils import utc_now
 from app.core.access import owned_project, insert_once
+from app.db.models.ingestion_job import IngestionJob
+from app.db.models.project import Project
+from app.schemas.ingestion import TERMINAL_JOB_STATUSES
 
 
 def event(session, user_id, kind, reference, details=None):
@@ -18,11 +21,49 @@ def balance(session,user_id):
     return dict(granted=entitlement.granted,completed=entitlement.consumed,reserved=entitlement.reserved,available=entitlement.granted-entitlement.consumed-entitlement.reserved)
 
 
+def reservation_executions(session, user_id, *, held_only=False, project_id=None, limit=None):
+    query = (
+        select(AnalysisReservation, IngestionJob.status)
+        .outerjoin(Project, and_(Project.id == AnalysisReservation.project_id, Project.owner_user_id == user_id))
+        .outerjoin(IngestionJob, and_(
+            IngestionJob.id == AnalysisReservation.job_id, IngestionJob.project_id == Project.id,
+        ))
+        .where(AnalysisReservation.user_id == user_id)
+    )
+    if held_only:
+        query = query.where(AnalysisReservation.state.in_(ACTIVE_STATES))
+    if project_id is not None:
+        query = query.where(AnalysisReservation.project_id == project_id)
+    if limit is not None:
+        query = query.order_by(AnalysisReservation.created_at.desc(), AnalysisReservation.id.desc()).limit(limit)
+    return session.execute(query.execution_options(populate_existing=True)).all()
+
+
+def execution_counts(rows):
+    return {
+        "active_executions": sum(status is not None and status not in TERMINAL_JOB_STATUSES for _, status in rows),
+        "unverified_executions": sum(status is None for _, status in rows),
+    }
+
+
+def reservation_disposition(reservation, status):
+    held = reservation.state in ACTIVE_STATES
+    return {
+        "job_id": reservation.job_id,
+        "job_status": status,
+        "execution_state": "unverified" if status is None else "terminal" if status in TERMINAL_JOB_STATUSES else "active",
+        "credit_disposition": "held" if held else "consumed" if reservation.state == "completed" else "released",
+        "reconciliation_required": held and (
+            reservation.state == "needs_reconciliation" or status is None or status in TERMINAL_JOB_STATUSES
+        ),
+    }
+
+
 def reserve(session,principal,project_id,idempotency_key):
     if not idempotency_key or not 8 <= len(idempotency_key) <= 128:
         raise HTTPException(422,"An 8-128 character Idempotency-Key is required.")
     project=owned_project(session,project_id,principal)
-    entitlement=session.scalar(select(UserEntitlement).where(UserEntitlement.user_id==principal.user_id).with_for_update())
+    entitlement=lock_entitlement(session, principal.user_id)
     if not entitlement: raise HTTPException(403,"No entitlement.")
     fingerprint=sha256((project.id+"\n"+project.content_1_url+"\n"+project.content_2_url).encode()).hexdigest()
     existing=session.scalar(select(AnalysisReservation).where(AnalysisReservation.user_id==principal.user_id,AnalysisReservation.idempotency_key==idempotency_key))
@@ -30,8 +71,10 @@ def reserve(session,principal,project_id,idempotency_key):
         if existing.fingerprint != fingerprint: raise HTTPException(409,"Idempotency key belongs to a different analysis.")
         return existing,False
     from app.core.config import get_settings
-    active = session.scalars(select(AnalysisReservation).where(AnalysisReservation.user_id==principal.user_id,AnalysisReservation.state.in_(ACTIVE_STATES))).all()
-    if any(value.project_id == project_id for value in active) or len(active) >= get_settings().concurrent_analyses_per_user:
+    held = reservation_executions(session, principal.user_id, held_only=True)
+    counts = execution_counts(held)
+    occupied = counts["active_executions"] + counts["unverified_executions"]
+    if any(value.project_id == project_id for value, _ in held) or occupied >= get_settings().concurrent_analyses_per_user:
         raise HTTPException(409,"An analysis is already active or the configured concurrent allowance is exhausted. Reopen it or reconcile its status.")
     if entitlement.consumed+entitlement.reserved >= entitlement.granted:
         raise HTTPException(403,{"code":"analysis_limit_reached","message":"Free analysis limit reached"})
@@ -42,15 +85,49 @@ def reserve(session,principal,project_id,idempotency_key):
     return reservation,True
 
 
-def latest_reservation(session,project_id):
-    return session.scalar(select(AnalysisReservation).where(AnalysisReservation.project_id==project_id).order_by(AnalysisReservation.created_at.desc()).limit(1))
+def latest_reservation(session, project_id, *, populate_existing=False):
+    return session.scalar(
+        select(AnalysisReservation).where(AnalysisReservation.project_id == project_id)
+        .order_by(AnalysisReservation.created_at.desc()).limit(1)
+        .execution_options(populate_existing=populate_existing)
+    )
+
+
+def lock_entitlement(session, user_id, *, skip_locked=False):
+    return session.get(
+        UserEntitlement, user_id, with_for_update={"skip_locked": skip_locked},
+        populate_existing=True,
+    )
+
+
+def lock_job_reservation(session, job, user_id, *, reservation_id=None):
+    """Resolve the exact reservation after locking the entitlement and job."""
+    reservations = session.scalars(
+        select(AnalysisReservation).where(
+            AnalysisReservation.job_id == job.id,
+            AnalysisReservation.project_id == job.project_id,
+            AnalysisReservation.user_id == user_id,
+        ).limit(2).with_for_update().execution_options(populate_existing=True)
+    ).all()
+    if len(reservations) != 1:
+        return None
+    reservation = reservations[0]
+    if reservation_id is not None and reservation.id != reservation_id:
+        return None
+    return reservation
 
 
 def settle(session,reservation_id,target,*,completion_mode=None,verified_no_active_work=False):
     reservation=session.get(AnalysisReservation,reservation_id)
     if reservation is None: raise HTTPException(404,"Reservation not found.")
-    entitlement=session.scalar(select(UserEntitlement).where(UserEntitlement.user_id==reservation.user_id).with_for_update())
-    session.refresh(reservation)
+    entitlement=lock_entitlement(session, reservation.user_id)
+    session.refresh(reservation, with_for_update=True)
+    return settle_locked(session,reservation,entitlement,target,completion_mode=completion_mode,
+                         verified_no_active_work=verified_no_active_work)
+
+
+def settle_locked(session,reservation,entitlement,target,*,completion_mode=None,verified_no_active_work=False):
+    """Apply existing settlement policy after the entitlement and reservation are locked."""
     if reservation.state not in ACTIVE_STATES: return reservation
     if target == "needs_reconciliation":
         reservation.state=target
@@ -73,32 +150,48 @@ def settle(session,reservation_id,target,*,completion_mode=None,verified_no_acti
 
 def complete_owned_analysis(session,principal,project_id,metrics_only):
     project=owned_project(session,project_id,principal)
-    reservation=latest_reservation(session,project_id)
+    if lock_entitlement(session, principal.user_id) is None:
+        raise HTTPException(403, "No entitlement.")
+    reservation=latest_reservation(session, project_id, populate_existing=True)
     if not reservation or reservation.user_id != principal.user_id: raise HTTPException(404,"Reservation not found.")
-    if reservation.state not in {"reserved","processing","completed"}:
-        raise HTTPException(409,"Unresolved or closed analysis cannot be completed.")
     if reservation.job_id:
-        from app.db.models.ingestion_job import IngestionJob
-        job=session.get(IngestionJob,reservation.job_id)
+        from app.db.repositories.job_repository import JobRepository
+        job=JobRepository(session).get_for_update(reservation.job_id)
         if not job or job.project_id!=project_id or job.status not in {"READY","PARTIAL_READY"}:
             raise HTTPException(409,"Wait for the admitted ingestion job to finish before completing this analysis.")
+        reservation=lock_job_reservation(session, job, principal.user_id, reservation_id=reservation.id)
+        if reservation is None:
+            raise HTTPException(409, "Analysis reservation no longer matches the completed job.")
+        if job.execution_deadline_at is not None and reservation.state in {"reserved", "processing"}:
+            from app.db.repositories.extraction_receipt_repository import verify_completion
+            from app.services.execution_authority import ExecutionClaim, lock_execution_project
+            claim = ExecutionClaim(job.id, project_id, reservation.id, principal.user_id, "index",
+                                   job.execution_generation, job.extraction_generation)
+            project = lock_execution_project(session, claim, "analysis_completion")
+            verify_completion(session, claim, job, project, job.status)
+    else:
+        session.refresh(reservation, with_for_update=True)
+    session.refresh(project)
+    return complete_reserved_analysis(session, project, reservation, metrics_only)
+
+
+def complete_reserved_analysis(session, project, reservation, metrics_only):
+    """Validate evidence and settle the caller's locked, authorized reservation."""
+    if reservation.state not in {"reserved","processing","completed"}:
+        raise HTTPException(409,"Unresolved or closed analysis cannot be completed.")
     # Only terminal ingestion plus validated persisted evidence can complete.
     from app.db.models.content_item import ContentItem
     from app.db.repositories.metadata_repository import MetadataRepository
-    items=session.scalars(select(ContentItem).where(ContentItem.project_id==project_id)).all()
+    items=session.scalars(select(ContentItem).where(ContentItem.project_id==project.id)).all()
     if project.status.lower() not in {"ready","partial_ready"} or len(items)!=2 or {item.slot for item in items}!={"content_1","content_2"} or any(item.extraction_status not in {"ready","partial"} for item in items):
         raise HTTPException(409,"Both content items must have usable evidence after ingestion.")
     from math import isfinite
-    from app.services.evidence_quality import EVIDENCE_POLICY_VERSION
+    from app.services.evidence_quality import has_usable_analysis_evidence
     snapshots={item.id:MetadataRepository(session).latest_for_item(item.id) for item in items}
     for item in items:
         snapshot=snapshots[item.id]
         raw=snapshot.raw_payload if snapshot else {}
-        views=raw.get("views")
-        confirmed_views=not isinstance(views,bool) and isinstance(views,(int,float)) and isfinite(views) and views>=0 and int(views)==views
-        evidence=raw.get("transcript_evidence") or {}
-        validated_transcript=bool(item.transcript_available and item.transcript_segment_count>0 and evidence.get("policy_version")==EVIDENCE_POLICY_VERSION and evidence.get("status") in {"valid","partial"})
-        if not confirmed_views and not validated_transcript:
+        if not has_usable_analysis_evidence(item, raw):
             raise HTTPException(409,"Each content needs usable validated transcript evidence or confirmed public views; a partial status alone cannot complete an analysis.")
     # Full completion now uses deterministic evidence; historical modes remain stored.
     # Retain the explicit metrics-only requirement for older clients.

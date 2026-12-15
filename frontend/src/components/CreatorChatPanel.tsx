@@ -9,6 +9,8 @@ import { PlatformIcon } from "./PlatformIcon";
 
 import { StructuredAnswerCard } from "@/components/StructuredAnswerCard";
 import { getChatHistory, streamChatResponse } from "@/lib/api";
+import { ApiError } from "@/lib/auth-transport";
+import { describeApiError, timedSignal } from "@/lib/lifecycle";
 import {
   clearChatSessionId,
   getChatDraft,
@@ -28,6 +30,7 @@ const SUGGESTED_QUESTIONS = ["Which video has more views?", "Which has higher en
 type CreatorChatPanelProps = {
   projectId: string | null;
   indexReady: boolean;
+  allowLimited?: boolean;
   allowance?: ReactNode;
   onResponseComplete?: () => void;
 };
@@ -35,6 +38,7 @@ type CreatorChatPanelProps = {
 export function CreatorChatPanel({
   projectId,
   indexReady,
+  allowLimited = false,
   allowance,
   onResponseComplete,
 }: CreatorChatPanelProps) {
@@ -49,15 +53,17 @@ export function CreatorChatPanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const followRef = useRef(true);
+  const activeStream = useRef<AbortController | null>(null);
   const [showLatest, setShowLatest] = useState(false);
   useEffect(() => {
     if (followRef.current && scrollRef.current)
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [messages, isStreaming]);
-  const canChat = Boolean(projectId && indexReady && !isRestoringSession);
+  const canChat = Boolean(projectId && (indexReady || allowLimited) && !isRestoringSession);
 
   useEffect(() => {
     let isActive = true;
+    const historyRequest = new AbortController();
     const restoreTimer = window.setTimeout(() => {
       setSessionId(null);
       setMessages([]);
@@ -83,7 +89,7 @@ export function CreatorChatPanel({
 
       setIsRestoringSession(true);
 
-      getChatHistory(projectId, restoredSessionId)
+      getChatHistory(projectId, restoredSessionId, timedSignal(historyRequest.signal))
         .then((history) => {
           if (!isActive) {
             return;
@@ -96,16 +102,18 @@ export function CreatorChatPanel({
               .map(chatHistoryMessage),
           );
         })
-        .catch(() => {
+        .catch((error) => {
           if (!isActive) {
             return;
           }
 
-          setError(
-            "Previous messages could not be restored. A new conversation will start when you send a question.",
-          );
-          clearChatSessionId(projectId);
-          setSessionId(null);
+          setError(describeApiError(error, "Previous messages could not be restored."));
+          if (error instanceof ApiError && error.status === 404) {
+            clearChatSessionId(projectId);
+            setSessionId(null);
+          } else {
+            setSessionId(restoredSessionId);
+          }
           setMessages([]);
         })
         .finally(() => {
@@ -117,6 +125,9 @@ export function CreatorChatPanel({
 
     return () => {
       isActive = false;
+      historyRequest.abort();
+      activeStream.current?.abort();
+      activeStream.current = null;
       window.clearTimeout(restoreTimer);
     };
   }, [projectId]);
@@ -137,17 +148,19 @@ export function CreatorChatPanel({
       return;
     }
 
-    if (!indexReady) {
-      setError("The evidence index must be ready before starting cited chat.");
+    if (!canChat) {
+      setError("Verify the comparison before sending a question.");
       return;
     }
 
     const question = input.trim();
 
-    if (!question || isStreaming) {
+    if (!question || activeStream.current) {
       return;
     }
 
+    const controller = new AbortController();
+    activeStream.current = controller;
     followRef.current = true;
     setInput("");
     setError(null);
@@ -206,10 +219,11 @@ export function CreatorChatPanel({
               }),
             );
           },
-          onError: (message) => {
-            setError(message);
+          onError: (error) => {
+            setError(getErrorMessage(error));
           },
         },
+        controller.signal,
       );
       if (!streamCompleted)
         setError(
@@ -218,10 +232,13 @@ export function CreatorChatPanel({
             "The response ended before completion. Review the partial answer or retry.",
         );
     } catch (caughtError) {
-      setError(getErrorMessage(caughtError));
+      if (!controller.signal.aborted) setError(getErrorMessage(caughtError));
     } finally {
-      setIsStreaming(false);
-      onResponseComplete?.();
+      if (activeStream.current === controller) {
+        activeStream.current = null;
+        setIsStreaming(false);
+        onResponseComplete?.();
+      }
     }
   }
 
@@ -614,9 +631,5 @@ function chatHistoryMessage(message: StoredChatMessage): ChatMessage {
 }
 
 function getErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return "Could not stream chat response.";
+  return describeApiError(error, "The Assistant could not complete the request. Review any partial answer before sending another question.");
 }

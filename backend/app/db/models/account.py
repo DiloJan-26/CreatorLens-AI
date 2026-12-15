@@ -36,6 +36,8 @@ class UserEntitlement(Base):
 
 
 ACTIVE_STATES = ("reserved", "processing", "needs_reconciliation")
+HELD_RESERVATION_PREDICATE = text("state IN ('reserved','processing','needs_reconciliation')")
+PENDING_PROVIDER_PREDICATE = text("state IN ('admitted', 'running')")
 
 
 class AnalysisReservation(Base):
@@ -49,9 +51,12 @@ class AnalysisReservation(Base):
     state: Mapped[str] = mapped_column(String(32), default="reserved", nullable=False)
     completion_mode: Mapped[str | None] = mapped_column(String(32))
     job_id: Mapped[str | None] = mapped_column(String(36))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     __table_args__ = (UniqueConstraint("user_id", "idempotency_key"),
+        Index("ix_analysis_reservations_held_recovery", "id",
+              postgresql_where=HELD_RESERVATION_PREDICATE, sqlite_where=HELD_RESERVATION_PREDICATE),
         Index("uq_active_analysis_per_project", "project_id", unique=True,
               postgresql_where=text("state IN ('reserved','processing','needs_reconciliation')"),
               sqlite_where=text("state IN ('reserved','processing','needs_reconciliation')")),)
@@ -93,16 +98,20 @@ class ProviderOperation(Base):
     provider_details: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     __table_args__ = (UniqueConstraint("reservation_id", "kind", "slot", "attempt"),
+        Index("ix_provider_operations_pending_recovery", "id",
+              postgresql_where=PENDING_PROVIDER_PREDICATE, sqlite_where=PENDING_PROVIDER_PREDICATE),
         Index("uq_provider_operations_operation_key","operation_key",unique=True),
         CheckConstraint("reserved_quantity IS NULL OR reserved_quantity >= 0",name="provider_quantity_nonnegative"),)
 
 
 class DispatchOutbox(Base):
     __tablename__ = "dispatch_outbox"
+    __table_args__ = (Index("ix_dispatch_outbox_due", "state", "next_attempt_at", "created_at"),)
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     reservation_id: Mapped[str] = mapped_column(ForeignKey("analysis_reservations.id"), nullable=False)
     task_name: Mapped[str] = mapped_column(String(64), nullable=False)
     argument: Mapped[str] = mapped_column(String(64), nullable=False)
     state: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)

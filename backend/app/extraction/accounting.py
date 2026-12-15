@@ -1,72 +1,85 @@
 """Owned provider attempts and conservative USD reservations; history is preserved."""
 from app.core.config import setting_value
+from dataclasses import replace
 from datetime import datetime, UTC
 from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid4
 from sqlalchemy import select, func
-from fastapi import HTTPException
+from app.core.failures import OperationalHTTPError
+from app.core.logging import bind_diagnostics
 from app.core.access import owned_project, require_principal
 from app.core.config import get_settings
 from app.core.request_limits import enforce_rate
 from app.db.session import database_session
-from app.db.models.account import AppUser, UserEntitlement, BudgetAccount, ProviderOperation, AnalysisReservation, DispatchOutbox
-from app.services.account_usage import latest_reservation, event
+from app.db.models.account import AnalysisReservation, BudgetAccount, ProviderOperation, UsageEvent
+from app.services.account_usage import event
+from app.services.execution_authority import (
+    STAGES, _utc, check_live_deadline, current_execution, database_now, fence,
+    lock_execution_job, matching_outbox, reject, require_execution, validate_locked_execution,
+)
+from app.services.provider_settlement import (
+    EXTRACTION_KINDS, OPEN_FOR_REVIEW, ProviderDecision, financial_review_required, lock_provider_operation,
+    record_confirmed_outcome, report,
+)
 from app.extraction.policy import configuration, input_url, source_key, SLOTS, POLICY_VERSION, SUPPORTED_PLATFORMS, ExtractionSafetyError
+
+
+
+def extraction_denial(status, message, code):
+    return OperationalHTTPError(status, message, code=code, subsystem="extraction",
+                                stage="provider_admission", dispatch="not_sent",
+                                response_received=False)
 
 
 def admit(session, principal, project_id, slot, url, platform, operation, *, settings=None, rate=True):
     if platform not in SUPPORTED_PLATFORMS:
-        raise HTTPException(403,"Unsupported extraction platform.")
+        raise extraction_denial(403, "Unsupported extraction platform.", "UNSUPPORTED_OPERATION")
     settings = settings or get_settings()
     configuration(settings)
     if slot not in SLOTS or operation not in {"metadata", "native_transcript"}:
-        raise HTTPException(403, "Unsupported bounded extraction operation.")
+        raise extraction_denial(403, "Unsupported bounded extraction operation.", "UNSUPPORTED_OPERATION")
     normalized = input_url(url, platform, settings)
     if rate:
         enforce_rate(settings, principal.user_id, "paid")
     project = owned_project(session, project_id, principal)
     expected = getattr(project, slot + "_url")
     if input_url(expected, getattr(project, slot + "_platform"), settings) != normalized:
-        raise HTTPException(409, "Extraction source does not match the admitted content slot.")
+        raise extraction_denial(409, "Extraction source does not match the admitted content slot.", "EXTRACTION_SOURCE_MISMATCH")
     budgets = [session.scalar(select(BudgetAccount).where(BudgetAccount.id == key).with_for_update()) for key in ("global", principal.user_id)]
-    entitlement = session.scalar(select(UserEntitlement).where(UserEntitlement.user_id == principal.user_id).with_for_update())
-    user = session.get(AppUser, principal.user_id, populate_existing=True)
-    reservation = latest_reservation(session, project_id)
-    if not user or user.status != "active" or not entitlement or not reservation or reservation.user_id != principal.user_id or reservation.state not in {"reserved", "processing"}:
-        raise HTTPException(409, "Active owned analysis admission required.")
-    # A task must have claimed this exact durable outbox; an API call cannot borrow its reservation.
-    outbox = session.get(DispatchOutbox, reservation.job_id) if reservation.job_id else None
-    if not outbox or outbox.state != "claimed" or outbox.reservation_id != reservation.id:
-        raise HTTPException(409, "Only authoritative claimed ingestion work can invoke extraction.")
+    execution = require_execution("provider_admission", "extraction")
+    if (execution.project_id, execution.user_id) != (project_id, principal.user_id):
+        reject("EXECUTION_OWNERSHIP_MISMATCH", "provider_admission", execution)
+    job, reservation = fence(session, execution, "provider_admission")
     kind = "extraction_metadata" if operation == "metadata" else "extraction"
     previous = session.scalars(select(ProviderOperation).where(ProviderOperation.reservation_id == reservation.id, ProviderOperation.kind == kind, ProviderOperation.slot == slot).order_by(ProviderOperation.attempt)).all()
     maximum = setting_value(settings,'extraction_metadata_attempts_per_slot') if operation == "metadata" else setting_value(settings,'extraction_transcript_attempts_per_slot')
     if len(previous) >= maximum or previous and previous[-1].state != "safe_failure":
-        raise HTTPException(409, "Slot attempt bound reached or prior outcome is not safely retryable.")
+        raise extraction_denial(409, "Slot attempt bound reached or prior outcome is not safely retryable.", "EXTRACTION_ATTEMPT_LIMIT")
     if operation == "native_transcript":
         preflight = session.scalar(select(ProviderOperation).where(ProviderOperation.reservation_id == reservation.id, ProviderOperation.kind == "extraction_metadata", ProviderOperation.slot == slot, ProviderOperation.state == "completed"))
         if not preflight or (preflight.provider_details or {}).get("source_key") != source_key(principal.user_id, normalized):
-            raise HTTPException(409, "Completed metadata duration preflight required before transcription.")
+            raise extraction_denial(409, "Completed metadata duration preflight required before transcription.", "METADATA_PREFLIGHT_REQUIRED")
         from app.extraction.policy import checked_duration
         checked_duration((preflight.provider_details or {}).get("verified_duration_seconds"), settings)
     in_flight = session.scalar(select(func.count()).select_from(ProviderOperation).where(ProviderOperation.kind.in_(["extraction", "extraction_metadata"]), ProviderOperation.state.in_(["admitted", "running", "needs_reconciliation"])))
     if in_flight >= settings.extraction_max_concurrent_operations:
-        raise HTTPException(409, "Approved extraction concurrency bound reached.")
+        raise extraction_denial(409, "Approved extraction concurrency bound reached.", "EXTRACTION_CONCURRENCY_LIMIT")
     key = source_key(principal.user_id, normalized)
     # Recreating a project cannot erase unknown/failed billing or buy free retries.
     historical = session.scalars(select(ProviderOperation).where(ProviderOperation.user_id == principal.user_id, ProviderOperation.reservation_id != reservation.id, ProviderOperation.provider_details["source_key"].as_string() == key)).all()
     if any(op.state != "safe_failure" and session.get(AnalysisReservation, op.reservation_id).state != "completed" for op in historical):
-        raise HTTPException(409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.")
+        raise extraction_denial(409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.", "HISTORICAL_EXTRACTION_REVIEW")
     # Provider account allowance is enforced by Supadata. Keep durable attempts
     # and conservative USD reservations; do not invent a prepaid credit balance.
     from app.extraction.policy import observed_price
     price = observed_price(settings, operation)
     ceiling = Decimal(settings.provider_operation_ceiling_usd)
     if price and Decimal(price["allocated_unit_usd"]) > ceiling:
-        raise HTTPException(403,"Known extraction price exceeds the configured operation ceiling.")
+        raise extraction_denial(403, "Known extraction price exceeds the configured operation ceiling.", "EXTRACTION_PRICE_CEILING")
     if any(b is None for b in budgets) or budgets[0].reserved_usd + ceiling > Decimal(settings.global_budget_usd) or budgets[1].reserved_usd + ceiling > Decimal(settings.user_budget_usd):
-        raise HTTPException(403, "Estimated USD spending allowance exhausted.")
+        raise extraction_denial(403, "Estimated USD spending allowance exhausted.", "EXTRACTION_BUDGET_EXHAUSTED")
+    check_live_deadline(session, job, execution, "provider_admission")
     for budget in budgets:
         budget.reserved_usd += ceiling
     attempt = len(previous) + 1
@@ -77,7 +90,7 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
                    estimated_cost_usd=price["allocated_unit_usd"] if price else None,
                    actual_billed_cost_usd=None, reported_usage=None, estimated_quantity=1,
                    cost_status="bounded_prepaid_estimate" if price else "pricing_unavailable",
-                   settlement="reserved", provider_request_id=None)
+                   settlement="reserved", provider_request_id=None, execution_generation=execution.generation)
     row = ProviderOperation(id=str(uuid4()), reservation_id=reservation.id, project_id=project_id,
                             user_id=principal.user_id, kind=kind, slot=slot, attempt=attempt,
                             state="admitted", ceiling_usd=ceiling, operation_key=operation_key,
@@ -89,28 +102,59 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
 
 
 def claim(session, operation_id, principal):
-    row = session.scalar(select(ProviderOperation).where(ProviderOperation.id == operation_id).with_for_update())
-    if not row or row.user_id != principal.user_id:
+    execution = require_execution("provider_dispatch", "extraction")
+    if execution.user_id != principal.user_id:
         raise ExtractionSafetyError("Provider operation is not owned by this worker.")
-    owned_project(session, row.project_id, principal)
-    user = session.get(AppUser, row.user_id, populate_existing=True)
-    reservation = session.get(AnalysisReservation, row.reservation_id, populate_existing=True)
-    if not user or user.status != "active" or reservation.state not in {"reserved", "processing"} or row.state != "admitted":
+    job = lock_execution_job(session, execution, "provider_dispatch")
+    reservation = validate_locked_execution(session, execution, job, "provider_dispatch")
+    row = session.scalar(select(ProviderOperation).where(
+        ProviderOperation.id == operation_id,
+        ProviderOperation.reservation_id == execution.reservation_id,
+        ProviderOperation.project_id == execution.project_id,
+        ProviderOperation.user_id == execution.user_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if (not row or row.state != "admitted"
+            or (row.provider_details or {}).get("execution_generation") != execution.generation):
         raise ExtractionSafetyError("Provider work is revoked, duplicate or requires reconciliation.")
+    check_live_deadline(session, job, execution, "provider_dispatch")
     row.state = "running"
     event(session, row.user_id, "extraction_started", row.id)
+    bind_diagnostics(job_id=reservation.job_id, reservation_id=row.reservation_id)
     return dict(row.provider_details)
 
 
-def finish(session, operation_id, state, *, response_status=None, request_id=None, verified_duration=None, latency_ms=None):
+def settle_outcome(session, operation_id, state, *, response_status=None, request_id=None,
+                   verified_duration=None, latency_ms=None, require_live_result=False):
+    """Stage authenticated adapter evidence in the caller's transaction."""
     if state not in {"completed", "unavailable", "safe_failure", "needs_reconciliation"}:
         raise ValueError("Invalid provider settlement.")
-    row = session.scalar(select(ProviderOperation).where(ProviderOperation.id == operation_id).with_for_update())
-    # Late responses cannot revive uncertain work or double-settle a terminal operation.
-    if not row or row.state not in {"admitted", "running"}:
-        return False
-    row.state = state
+    row, job, reservation = lock_provider_operation(session, operation_id)
+    if row is None or row.kind not in EXTRACTION_KINDS:
+        report("SETTLEMENT_IDENTITY_UNVERIFIED", None, operation_id=operation_id)
+        return ProviderDecision(operation_id, "identity_unverified", review_required=True)
+    previous = row.state
     details = dict(row.provider_details or {})
+    review_required = financial_review_required(job, reservation)
+    if state == "needs_reconciliation":
+        if previous not in {"admitted", "running"}:
+            return ProviderDecision(operation_id, "unchanged", review_required=previous == state or review_required)
+    else:
+        # An admitted Supadata operation has no durable dispatch transition.
+        if previous == "admitted":
+            return ProviderDecision(operation_id, "dispatch_unverified", review_required=True)
+        if previous == "needs_reconciliation" and (
+            not dispatch_recorded(session, row)
+            or (state != "safe_failure" and type(response_status) is not int)
+        ):
+            return ProviderDecision(operation_id, "dispatch_unverified", review_required=True)
+        decision = record_confirmed_outcome(
+            session, row, job, state, provenance="supadata_adapter",
+            response_status=response_status, verified_duration=verified_duration,
+        )
+        decision = replace(decision, review_required=decision.review_required or review_required)
+        if decision.decision != "recorded" or previous not in {"running", "needs_reconciliation"}:
+            return decision
+    row.state = state
     details.update(settlement=state, response_status=response_status,
                    finished_at=datetime.now(UTC).isoformat(), provider_request_id=request_id, latency_ms=latency_ms)
     if verified_duration is not None and details.get("operation") == "metadata":
@@ -119,14 +163,52 @@ def finish(session, operation_id, state, *, response_status=None, request_id=Non
         details.update(cost_status="known_no_request_sent",estimated_cost_usd="0",estimated_quantity=0,known_billable_quantity=0)
     if state == "needs_reconciliation":
         details.update(cost_status="unknown_outcome_reserved", estimated_cost_usd=None)
-        reservation = session.get(AnalysisReservation, row.reservation_id)
-        if reservation.state in {"reserved", "processing"}:
+        if reservation.state in OPEN_FOR_REVIEW:
             reservation.state = "needs_reconciliation"
+    elif previous == "needs_reconciliation" and state != "safe_failure":
+        details["cost_status"] = "ended_cost_unconfirmed"
     row.provider_details = details
     # Full credit and USD reservations remain counted even after known failures.
     event(session, row.user_id, "extraction_" + state, row.id,
           {"provider": "supadata", "operation": details.get("operation"), "response_status": response_status})
-    return True
+    if state == "needs_reconciliation":
+        return ProviderDecision(operation_id, "uncertain", True, review_required=True, response_accepted=True)
+    accepted = previous == "running" and (
+        not require_live_result or state == "safe_failure" or _response_can_be_used(session, row, job, reservation)
+    )
+    if not accepted:
+        report("LATE_PROVIDER_OUTCOME_RECORDED", reservation.id, job_id=job.id if job else None,
+               operation_id=row.id)
+    return replace(decision, capacity_released=True, response_accepted=accepted)
+
+
+def _response_can_be_used(session, row, job, reservation):
+    claim = current_execution.get()
+    if (claim is None or job is None or claim.phase != "extraction"
+            or (claim.job_id, claim.reservation_id, claim.project_id, claim.user_id) !=
+            (job.id, reservation.id, reservation.project_id, reservation.user_id)
+            or claim.generation != job.execution_generation
+            or claim.generation != (row.provider_details or {}).get("execution_generation")
+            or job.status not in STAGES["extraction"] or reservation.state != "processing"
+            or job.lease_expires_at is None or job.execution_deadline_at is None):
+        return False
+    outbox = matching_outbox(session, claim)
+    return bool(outbox and outbox.state == "claimed"
+                and database_now(session) < min(_utc(job.lease_expires_at), _utc(job.execution_deadline_at)))
+
+
+def dispatch_recorded(session, row):
+    return has_operation_event(session, row, "extraction_started")
+
+
+def has_operation_event(session, row, kind):
+    return session.scalar(select(UsageEvent.id).where(
+        UsageEvent.event_key == f"{kind}:{row.id}", UsageEvent.user_id == row.user_id,
+    )) is not None
+
+
+def finish(session, operation_id, state, **kwargs):
+    return settle_outcome(session, operation_id, state, **kwargs).response_accepted
 
 
 def begin_current(project_id, slot, url, platform, operation):
@@ -138,9 +220,14 @@ def begin_current(project_id, slot, url, platform, operation):
     return identifier
 
 
-def finish_current(identifier, state, **kwargs):
+def settle_current_outcome(identifier, state, **kwargs):
+    """Return the adapter decision only after the settlement transaction commits."""
     with database_session() as session:
-        return finish(session, identifier, state, **kwargs)
+        return settle_outcome(session, identifier, state, require_live_result=True, **kwargs)
+
+
+def finish_current(identifier, state, **kwargs):
+    return settle_current_outcome(identifier, state, **kwargs).response_accepted
 
 
 def public_operation(row):

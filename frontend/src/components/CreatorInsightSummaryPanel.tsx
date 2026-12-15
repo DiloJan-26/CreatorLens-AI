@@ -25,7 +25,7 @@ export function CreatorInsightSummaryPanel({projectId,initialSummary,onSummaryLo
  {!visible.length&&<p>Public metrics were not returned. Available text observations appear below.</p>}
  <div className="comparison-highlights"><div className="highlight-grid">{Object.values(data.decisions).filter(d=>d.status==="eligible"||d.status==="descriptive").map(d=><article className="highlight-card" key={d.dimension}><Icon name={d.dimension==="reach"?"trend":"target"} size={20}/><div><h3>{d.dimension.replaceAll("_"," ")}</h3><p>{d.outcome==="tie"?"Within the comparison threshold":d.winner_slot?`Content ${d.winner_slot.slice(-1)} leads`:"Descriptive comparison"}</p></div></article>)}</div></div>
  <p className="insight-footnote">{crossPlatform ? "Cross-platform counts use different view and audience definitions." : "Lifetime counts reflect different audiences and publishing periods."} Likes and comments do not establish audience sentiment.</p></section>
- <HookMessageInsights contents={data.contents} recommendations={data.recommendations}/>
- <AssistantLinkBar/>
+ <HookMessageInsights contents={data.contents} recommendations={data.recommendations} projectId={summary.project_id}/>
+ <AssistantLinkBar projectId={summary.project_id}/>
  </div>;
 }

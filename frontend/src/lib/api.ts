@@ -1,8 +1,12 @@
-import { authorizedHeaders,ApiError,sessionExpired } from "./auth-transport";
+import { authorizedRequest, ApiError, obsoleteRequest, sessionExpired } from "./auth-transport";
 import { getComparisonObjective } from "./app-session";
+import { retryAfterMs } from "./lifecycle";
 import type { ComparisonObjective, SemanticAnalysis, ProviderStatus } from "@/types/project";
 import type {
   EvidenceChunkListResponse,
+  AnalysisDisposition,
+  AnalysisVisibilityResponse,
+  CancellationResponse,
   ChatCitation,
   ChatHistoryResponse,
   ChatStreamRequest,
@@ -27,6 +31,8 @@ import type {
   StructuredAnswerPayload,
   TranscriptPreviewResponse,
   VerifiedMetricInput,
+  WorkspaceProject,
+  WorkspaceVisibility,
 } from "@/types/project";
 import type {
   EvaluationDatasetSummary,
@@ -106,6 +112,7 @@ export async function testLlmGeneration(
 
 export async function createProject(
   payload: ProjectCreateRequest,
+  signal?: AbortSignal,
 ): Promise<ProjectCreateResponse> {
   return request<ProjectCreateResponse>("/api/projects", {
     method: "POST",
@@ -113,6 +120,7 @@ export async function createProject(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
@@ -120,7 +128,7 @@ export async function startProjectIngestion(
   projectId: string,
   init?: Pick<RequestInit, "signal">,
 ): Promise<IngestionStartResponse> {
-  return request<IngestionStartResponse>(`/api/projects/${projectId}/ingest`, {
+  return request<IngestionStartResponse>(`/api/projects/${encodeURIComponent(projectId)}/ingest`, {
     method: "POST",
     headers: {"Idempotency-Key": `ingest-${projectId}`},
     ...init,
@@ -140,7 +148,7 @@ export async function getProjectIngestionStatus(
 
   const query = params.size > 0 ? `?${params.toString()}` : "";
   return request<IngestionStatusResponse>(
-    `/api/projects/${projectId}/status${query}`,
+    `/api/projects/${encodeURIComponent(projectId)}/status${query}`,
     init,
   );
 }
@@ -155,8 +163,9 @@ export async function extractProject(
 
 export async function getProject(
   projectId: string,
+  signal?: AbortSignal,
 ): Promise<ProjectDetailResponse> {
-  return request<ProjectDetailResponse>(`/api/projects/${projectId}`);
+  return request<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}`, { signal });
 }
 
 export async function getTranscriptPreview(
@@ -184,18 +193,22 @@ export async function getTranscriptPreview(
 
 export async function getMetadataAvailability(
   projectId: string,
+  signal?: AbortSignal,
 ): Promise<MetadataAvailabilityResponse> {
   return request<MetadataAvailabilityResponse>(
     `/api/projects/${projectId}/metadata-availability`,
+    { signal },
   );
 }
 
 export async function getCreatorInsightSummary(
   projectId: string,
   objective: ComparisonObjective = getComparisonObjective(projectId),
+  signal?: AbortSignal,
 ): Promise<CreatorInsightSummaryResponse> {
   return request<CreatorInsightSummaryResponse>(
     `/api/projects/${projectId}/insights/summary?objective=${encodeURIComponent(objective)}`,
+    { signal },
   );
 }
 
@@ -251,9 +264,11 @@ export async function saveVerifiedMetrics(
 export async function getChatHistory(
   projectId: string,
   sessionId: string,
+  signal?: AbortSignal,
 ): Promise<ChatHistoryResponse> {
   return request<ChatHistoryResponse>(
     `/api/projects/${projectId}/chat/sessions/${sessionId}`,
+    { signal },
   );
 }
 
@@ -264,7 +279,7 @@ type StreamChatHandlers = {
   onTrace?: (trace: ChatTrace) => void;
   onStructuredAnswer?: (payload: StructuredAnswerPayload) => void;
   onDone?: () => void;
-  onError?: (message: string) => void;
+  onError?: (error: ApiError) => void;
 };
 
 type ParsedSseEvent = {
@@ -276,8 +291,9 @@ export async function streamChatResponse(
   projectId: string,
   payload: ChatStreamRequest,
   handlers: StreamChatHandlers,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const response = await authenticatedFetch(
+  const { response, checkCurrent } = await authenticatedFetch(
     `${API_BASE_URL}/api/projects/${projectId}/chat/stream`,
     {
       method: "POST",
@@ -286,11 +302,12 @@ export async function streamChatResponse(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      signal,
     },
   );
 
   if (!response.ok) {
-    throw new ApiError(response.status,await getErrorMessage(response),response.headers.get("Retry-After"));
+    throw await responseError(response, checkCurrent);
   }
 
   if (!response.body) {
@@ -300,34 +317,38 @@ export async function streamChatResponse(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let terminal = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      checkCurrent();
+      if (done) break;
+      if (terminal) continue;
 
-    if (done) {
-      break;
+      const parsed = parseSseBuffer(buffer + decoder.decode(value, { stream: true }));
+      buffer = parsed.remaining;
+      for (const event of parsed.events) {
+        handleStreamEvent(event, handlers);
+        terminal = event.event === "done" || event.event === "error";
+        if (terminal) break;
+      }
     }
-
-    buffer += decoder.decode(value, { stream: true });
-    const parsed = parseSseBuffer(buffer);
-    buffer = parsed.remaining;
-
-    for (const event of parsed.events) {
-      handleStreamEvent(event, handlers);
-    }
+  } catch (error) {
+    if (!terminal) throw error;
+  } finally {
+    if (!terminal) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 
-  buffer += decoder.decode();
-
-  if (buffer.trim()) {
-    for (const event of parseSseBuffer(`${buffer}\n\n`).events) {
-      handleStreamEvent(event, handlers);
-    }
+  if (!terminal) {
+    handlers.onError?.(new ApiError(0, "The response ended before completion. Review the partial answer or retry.",
+                                   null, "STREAM_INTERRUPTED"));
   }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await authenticatedFetch(`${API_BASE_URL}${path}`, {
+  const { response, checkCurrent } = await authenticatedFetch(`${API_BASE_URL}${path}`, {
     cache: "no-store",
     ...init,
   });
@@ -337,25 +358,32 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         (path.startsWith("/api/evaluations/") || path.startsWith("/api/metrics/cost"))) {
       window.dispatchEvent(new Event("creatorlens_engineering_denied"));
     }
-    throw new ApiError(response.status,await getErrorMessage(response),response.headers.get("Retry-After"));
+    throw await responseError(response, checkCurrent);
   }
 
-  return (await response.json()) as T;
+  const data: T = await response.json();
+  checkCurrent();
+  return data;
 }
 
-async function getErrorMessage(response: Response): Promise<string> {
-  try {
-    const data = (await response.json()) as unknown;
-    const detail = extractDetail(data);
+async function responseError(response: Response, checkCurrent: () => void): Promise<ApiError> {
+  const data: unknown = await response.json().catch(() => null);
+  checkCurrent();
+  if (response.status === 401) sessionExpired();
+  if (response.status === 403 && objectValue(objectValue(data, "detail"), "code") === "analysis_limit_reached" &&
+      typeof window !== "undefined") window.dispatchEvent(new Event("creatorlens_quota_exhausted"));
+  return new ApiError(
+    response.status,
+    extractDetail(data) ?? `Service returned HTTP ${response.status}`,
+    response.headers.get("Retry-After"),
+    diagnosticValue(objectValue(data, "detail"), "code") ?? diagnosticValue(data, "code"),
+    diagnosticValue(data, "reference"),
+  );
+}
 
-    if (detail) {
-      return detail;
-    }
-  } catch {
-    // Fall through to a generic HTTP message.
-  }
-
-  return `Service returned HTTP ${response.status}`;
+function diagnosticValue(data: unknown, key: string): string | null {
+  const value = objectValue(data, key);
+  return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value) ? value : null;
 }
 
 function extractDetail(data: unknown): string | null {
@@ -366,8 +394,6 @@ function extractDetail(data: unknown): string | null {
   if ("message" in data && typeof data.message === "string") {
     return data.message;
   }
-
-  if ("detail" in data && data.detail && typeof data.detail === "object") return extractDetail(data.detail);
 
   if ("detail" in data && typeof data.detail === "string") {
     return data.detail;
@@ -382,7 +408,12 @@ function extractDetail(data: unknown): string | null {
           "msg" in item &&
           typeof item.msg === "string"
         ) {
-          return item.msg;
+          const location = objectValue(item, "loc");
+          const path = Array.isArray(location) ? location.slice(1).filter(part =>
+            typeof part === "number" ? Number.isSafeInteger(part) && part >= 0
+              : typeof part === "string" && /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(part),
+          ).join(".") : "";
+          return path ? `${path}: ${item.msg}` : item.msg;
         }
 
         return null;
@@ -392,6 +423,7 @@ function extractDetail(data: unknown): string | null {
     return messages.length > 0 ? messages.join(" ") : null;
   }
 
+  if ("detail" in data && data.detail && typeof data.detail === "object") return extractDetail(data.detail);
   return null;
 }
 
@@ -492,21 +524,28 @@ function handleStreamEvent(
   if (event.event === "done") {
     const sessionId = objectValue(data, "session_id");
 
-    if (typeof sessionId === "string" && sessionId) {
-      handlers.onSession?.(sessionId);
+    const status = objectValue(data, "status");
+    const hasSession = typeof sessionId === "string" && sessionId.length > 0;
+    if (status === "complete" || (status === undefined && hasSession)) {
+      if (hasSession) handlers.onSession?.(sessionId);
+      handlers.onDone?.();
+    } else {
+      handlers.onError?.(new ApiError(0, "The response ended before completion.", null, "STREAM_INTERRUPTED"));
     }
-
-    handlers.onDone?.();
     return;
   }
 
   if (event.event === "error") {
     const message = objectValue(data, "message");
-    handlers.onError?.(
-      typeof message === "string" && message
-        ? message
-        : "Could not stream chat response.",
-    );
+    const status = objectValue(data, "status");
+    const retry = objectValue(data, "retry_after");
+    handlers.onError?.(new ApiError(
+      typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 0,
+      typeof message === "string" && message ? message : "Could not stream chat response.",
+      typeof retry === "string" && retry.length <= 64 && retryAfterMs(retry) !== null ? retry : null,
+      diagnosticValue(data, "code"),
+      diagnosticValue(data, "reference"),
+    ));
   }
 }
 
@@ -592,22 +631,40 @@ export function requestSemanticAnalysis(projectId: string, slot: ContentSlot, re
 }
 
 async function authenticatedFetch(input:RequestInfo|URL, init?:RequestInit) {
-  const response=await fetch(input,{...init,headers:await authorizedHeaders(init?.headers),cache:"no-store",redirect:"error"});
-  if(response.status===401) sessionExpired();
-  if(response.status===403 && typeof window!=="undefined") {
-    const body=await response.clone().json().catch(()=>null);
-    if(body?.detail?.code==="analysis_limit_reached")window.dispatchEvent(new Event("creatorlens_quota_exhausted"));
+  const { headers, isCurrent } = await authorizedRequest(init?.headers, init?.signal ?? undefined);
+  const checkCurrent = () => {
+    init?.signal?.throwIfAborted();
+    if (!isCurrent()) throw obsoleteRequest();
+  };
+  checkCurrent();
+  const response = await fetch(input, { ...init, headers, cache: "no-store", redirect: "error" });
+  try {
+    checkCurrent();
+  } catch (error) {
+    void response.body?.cancel().catch(() => {});
+    throw error;
   }
-  return response;
+  return { response, checkCurrent };
 }
 export type AccountUsage={granted:number;completed:number;reserved:number;available:number};
-export type Account={id:string;email:string|null;display_name:string|null;avatar_url?:string|null;role:string;plan:string;usage:AccountUsage};
-export function getAccount(){return request<Account>("/api/account");}
-export function getAccountUsage(){return request<{balance:AccountUsage;events:{kind:string;reference_id:string;created_at:string}[];analyses:{id:string;project_id:string;state:string;completion_mode:string|null}[]}>("/api/account/usage");}
-export function listOwnedProjects(){return request<{projects: import("@/types/project").ProjectRecord[]}>("/api/projects");}
+type ExecutionCounts = {active_executions:number;unverified_executions:number};
+export type Account={id:string;email:string|null;display_name:string|null;avatar_url?:string|null;role:string;plan:string;usage:AccountUsage} & ExecutionCounts;
+export function getAccount(signal?:AbortSignal){return request<Account>("/api/account",{signal});}
+export function refreshAccount(signal?:AbortSignal){return request<Account>("/api/account/refresh",{method:"POST",signal});}
+export function getAccountUsage(){return request<{balance:AccountUsage;events:{kind:string;reference_id:string;created_at:string}[];analyses:({id:string;project_id:string;state:string;completion_mode:string|null} & AnalysisDisposition)[]} & ExecutionCounts>("/api/account/usage");}
+export function listOwnedProjects(visibility:WorkspaceVisibility="active", limit=20, offset=0, signal?:AbortSignal){
+  const query=new URLSearchParams({visibility,limit:String(limit),offset:String(offset)});
+  return request<{projects:WorkspaceProject[]}>(`/api/projects?${query}`,{signal});
+}
+export function cancelAnalysis(projectId:string,jobId:string,signal?:AbortSignal){
+  return request<CancellationResponse>(`/api/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/cancel`,{method:"POST",signal});
+}
+export function setAnalysisVisibility(projectId:string,reservationId:string,action:"archive"|"restore",signal?:AbortSignal){
+  return request<AnalysisVisibilityResponse>(`/api/projects/${encodeURIComponent(projectId)}/analyses/${encodeURIComponent(reservationId)}/${action}`,{method:"POST",signal});
+}
 export function revokeApplicationSession(){return request("/api/account/logout",{method:"POST"});}
-export function completeAnalysis(projectId:string,metricsOnly:boolean){return request(`/api/projects/${encodeURIComponent(projectId)}/complete`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({metrics_only:metricsOnly})});}
-export function getProjectUsage(projectId:string){return request<{analysis_state:string;completion_mode:string|null;assistant_remaining:number;semantic_remaining:Record<string,number>}>(`/api/projects/${encodeURIComponent(projectId)}/usage`);}
+export function completeAnalysis(projectId:string,metricsOnly:boolean,signal?:AbortSignal){return request(`/api/projects/${encodeURIComponent(projectId)}/complete`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({metrics_only:metricsOnly}),signal});}
+export function getProjectUsage(projectId:string, signal?:AbortSignal){return request<{analysis_state:string;completion_mode:string|null;assistant_remaining:number;semantic_remaining:Record<string,number>} & Partial<AnalysisDisposition>>(`/api/projects/${encodeURIComponent(projectId)}/usage`,{signal});}
 
 
 export type EngineeringAccess = {configured:boolean;unlocked:boolean;expires_in:number;duration_seconds:number};

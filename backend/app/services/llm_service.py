@@ -189,6 +189,7 @@ async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, tim
         operation_type='diagnostic_generation',execution_mode='runtime',provider_invocation_count=0)
     from app.llm.tracing import trace_span
     usage=TokenUsage();started=perf_counter();latency=None;span=None;inference_at=None
+    response = None
     try:
         with trace_span('creatorlens.diagnostic_generation',run_type='llm',inputs={'message_count':1},
             metadata={'operation_type':'diagnostic_generation','operation_version':'1.0.0','execution_mode':'runtime','llm_model':model}) as span:
@@ -207,6 +208,7 @@ async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, tim
         if not _message_text(response).strip():raise ValueError('Empty diagnostic response.')
         valid = expected_text is None or _message_text(response).strip().rstrip(".! ").upper() == expected_text.upper()
         metadata = outcome_metadata("diagnostic_passed" if valid and expected_text is not None else "diagnostic_response" if valid else "diagnostic_failed",failure_category=None if valid else "unexpected_response")
+        metadata["provider_response_received"] = response is not None
         if valid:
             complete_llm_run(run,usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=span.trace_id,telemetry=metadata)
         else:
@@ -216,7 +218,13 @@ async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, tim
         from app.services.llm_diagnostic_service import provider_failure
         category = "cancelled" if isinstance(error, asyncio.CancelledError) else provider_failure(error)[0]
         latency=latency if latency is not None else round((perf_counter()-started)*1000)
-        fail_llm_run(run,error_code='DIAGNOSTIC_GENERATION_FAILED',usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=getattr(span,'trace_id',None),telemetry=outcome_metadata("diagnostic_failed",failure_category=category))
+        # This observing flag is independent of whether the current accounting
+        # policy is allowed to settle the provider operation as completed.
+        error.provider_response_received = response is not None
+        fail_llm_run(run,error_code='DIAGNOSTIC_GENERATION_FAILED',usage=usage,llm_latency_ms=latency,provider_invocation_count=1,langsmith_trace_id=getattr(span,'trace_id',None),telemetry={
+            **outcome_metadata("diagnostic_failed", failure_category=category),
+            "provider_response_received": response is not None,
+        })
         raise
     finally:
         record_cost_event(llm_run_id=run,project_id=project_id,llm_provider='gemini',llm_model=model,usage=usage,provider_invocation_count=1,inference_at=inference_at)

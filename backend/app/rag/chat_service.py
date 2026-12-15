@@ -16,6 +16,9 @@ from httpx import TimeoutException as HttpxTimeout
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.config import get_settings
+from app.core.failures import Failure, classify_failure
+from app.core.http_errors import stream_error
+from app.core.logging import bind_diagnostics, report_failure
 from app.services.llm_observability_service import annotate_operation, intelligence_policy_metadata
 from app.llm.token_usage import TokenUsage, parse_token_usage
 from app.llm.operation_telemetry import outcome_metadata
@@ -100,6 +103,16 @@ async def stream_chat_answer(
     root_trace_context: Any = None
     root_trace: Any = None
     trace_status = "error"
+    settlement_failed = False
+    stage = "session"
+
+    def finalize_optional(event, callback):
+        try:
+            callback()
+        except Exception as exc:
+            report_failure(logger, event, Failure(
+                "CHAT_TELEMETRY_FAILED", "assistant", "finalization", "Optional chat diagnostics could not finish."),
+                exc, level=logging.WARNING, project_id=project_id, chat_session_id=session_id, llm_run_id=llm_run_id)
 
     try:
         question = request.message.strip()
@@ -112,6 +125,7 @@ async def stream_chat_answer(
             session_id=session_id,
         )
         session_id = session.session_id
+        bind_diagnostics(project_id=project_id, chat_session_id=session_id)
         root_trace_context = trace_span(
             "creatorlens.rag_response",
             inputs={"project_id": project_id, "question_length": len(question)},
@@ -125,6 +139,7 @@ async def stream_chat_answer(
         langsmith_trace_id = root_trace.trace_id
 
         # Take the authorized snapshot before appending this turn.
+        stage = "conversation_persistence"
         recent_messages = scoped_history(
             get_recent_messages(project_id=project_id, session_id=session_id, limit=HISTORY_LIMIT),
             project_id,
@@ -136,6 +151,7 @@ async def stream_chat_answer(
             role="user",
             content=question,
         )
+        stage = "context_preparation"
         with trace_span(
             "creatorlens.retrieval",
             run_type="retriever",
@@ -234,6 +250,7 @@ async def stream_chat_answer(
             for token in _direct_answer_tokens(assistant_answer):
                 yield sse_event("token", {"text": token})
 
+            stage = "answer_persistence"
             assistant_message = add_message(
                 project_id=project_id,
                 session_id=session_id,
@@ -344,8 +361,12 @@ async def stream_chat_answer(
             retrieved_chunk_count=rag_context.retrieved_chunk_count,
             source_balance=rag_context.source_balance,
         )
+        stage = "provider_admission"
+        bind_diagnostics(retrieval_run_id=rag_context.retrieval_run_id, llm_run_id=llm_run_id)
         admitted_operation = admit_current(project_id,"assistant")
+        stage = "native_generation"
         provider_handle = active_operation.set(admitted_operation)
+        bind_diagnostics(provider_operation_id=admitted_operation, provider=settings.llm_provider)
         annotate_operation(llm_run_id,telemetry={"provider_operation_id":admitted_operation})
         llm = get_llm(streaming=False, max_retries=0, timeout=setting_value(settings,'llm_timeout_seconds'), max_output_tokens=setting_value(settings,'assistant_max_output_tokens'))
         generation_metadata = {
@@ -407,8 +428,20 @@ async def stream_chat_answer(
                     response = await asyncio.wait_for(invoke(), timeout=setting_value(settings,'llm_timeout_seconds')+setting_value(settings,'inference_deadline_grace_seconds'))
                     provider_response_received = True
             except Exception as provider_error:
-                from app.services.llm_diagnostic_service import provider_failure as classify_failure
-                failure_category = 'timeout' if isinstance(provider_error, HttpxTimeout) else classify_failure(provider_error)[0]
+                from app.services.llm_diagnostic_service import provider_failure as classify_provider_failure
+                failure_category = 'timeout' if isinstance(provider_error, HttpxTimeout) else classify_provider_failure(provider_error)[0]
+                remote_response = getattr(provider_error, "response", None)
+                status = getattr(remote_response, "status_code", None) or getattr(provider_error, "code", None)
+                report_failure(logger, "assistant.provider_attempt_failed", Failure(
+                    "PROVIDER_TIMEOUT" if failure_category == "timeout" else "NATIVE_GENERATION_FAILED",
+                    "assistant", "native_generation", "The provider attempt did not return a usable answer.",
+                    dispatch="sent" if remote_response is not None else "unknown",
+                    response_received=True if remote_response is not None else None,
+                    outcome="unknown", retryable=False, provider=settings.llm_provider,
+                    provider_operation_id=admitted_operation,
+                    provider_status=status if isinstance(status, int) else None),
+                    provider_error, level=logging.WARNING, project_id=project_id,
+                    chat_session_id=session_id, llm_run_id=llm_run_id)
                 if rag_context.intelligence is None:
                     raise
                 provider_failure = True
@@ -433,12 +466,14 @@ async def stream_chat_answer(
             if not context_is_current(rag_context.intelligence):
                 rag_context.intelligence.update(status="evidence_changed",summary=None,citations=[],limitations=["Evidence changed while generating the explanation; retry the question."])
                 citations=[]
+        stage = "response_decoding"
         native = decode_native_answer(response, answer_type)
         generation_metadata.update(native.telemetry())
         validation_inputs = dict(
             citations=citations, canonical_context=rag_context.intelligence,
             question=effective_question, intent=rag_context.intent, resolved_request=resolved_request,
         )
+        stage = "grounding"
         if native.answer is not None and rag_context.intelligence is not None:
             parsed = validate_structured_answer(native.answer, **validation_inputs)
             generation_metadata.update(
@@ -485,6 +520,7 @@ async def stream_chat_answer(
         for token in _direct_answer_tokens(assistant_answer):
             yield sse_event("token", {"text": token})
 
+        stage = "answer_persistence"
         assistant_message = add_message(
             project_id=project_id,
             session_id=session_id,
@@ -550,13 +586,6 @@ async def stream_chat_answer(
             "citations",
             {"citations": [citation.model_dump() for citation in citations]},
         )
-        yield sse_event(
-            "done",
-            {
-                "session_id": session_id,
-                "status": "complete",
-            },
-        )
         trace_status = "complete"
     except (
         ChatProjectNotFoundError,
@@ -620,21 +649,27 @@ async def stream_chat_answer(
         operation_outcome = "rejected"
         failure_category = "admission"
         fail_llm_run(llm_run_id,error_code="USAGE_ADMISSION_DENIED",usage=usage,provider_invocation_count=provider_invocations,llm_latency_ms=llm_latency_ms)
-        yield sse_event("error",{"message":str(exc.detail),"status":exc.status_code,"retry_after":(exc.headers or {}).get("Retry-After")})
-    except Exception:
+        failure = classify_failure(exc, Failure("USAGE_ADMISSION_DENIED", "assistant", "provider_admission",
+                                                "This operation cannot run right now."))
+        yield sse_event("error", stream_error(failure, headers=exc.headers))
+    except Exception as exc:
+        code = {"answer_persistence": "PERSISTENCE_FAILED", "conversation_persistence": "PERSISTENCE_FAILED",
+                "context_preparation": "CONTEXT_PREPARATION_FAILED", "native_generation": "NATIVE_GENERATION_FAILED",
+                "response_decoding": "GENERATION_DECODING_FAILED", "grounding": "GROUNDING_EXECUTION_FAILED"}
+        failure = classify_failure(exc, Failure(code.get(stage, "CHAT_STREAM_FAILED"), "assistant",
+                                                stage, "Could not stream chat answer."))
+        operation_outcome = "failed"
+        failure_category = "application_error"
         fail_llm_run(
             llm_run_id,
-            error_code="CHAT_STREAM_FAILED",
+            error_code=failure.code,
             usage=usage, provider_invocation_count=provider_invocations,
             llm_latency_ms=llm_latency_ms,
             langsmith_trace_id=langsmith_trace_id,
         )
-        logger.exception(
-            "Chat stream failed project_id=%s session_id=%s",
-            project_id,
-            session_id,
-        )
-        yield sse_event("error", {"message": "Could not stream chat answer."})
+        report_failure(logger, "assistant.stream_failed", failure, exc, project_id=project_id,
+                       chat_session_id=session_id, llm_run_id=llm_run_id)
+        yield sse_event("error", stream_error(failure))
     except asyncio.CancelledError:
         operation_outcome = "cancelled"
         failure_category = "cancelled"
@@ -646,27 +681,47 @@ async def stream_chat_answer(
             from app.services.provider_admission import active_operation,finish
             try:
                 finish(admitted_operation,known_response=provider_response_received,known_not_invoked=provider_invocations == 0)
+            except Exception as exc:
+                settlement_failed = True
+                operation_outcome = "failed"
+                failure_category = "application_error"
+                report_failure(logger, "assistant.settlement_failed", Failure(
+                    "PROVIDER_SETTLEMENT_FAILED", "assistant", "provider_settlement",
+                    "Provider usage could not be recorded.", response_received=provider_response_received,
+                    provider_operation_id=admitted_operation), exc, project_id=project_id,
+                    chat_session_id=session_id, llm_run_id=llm_run_id)
             finally:
                 active_operation.reset(provider_handle)
         if llm_run_id is not None:
-            annotate_operation(llm_run_id,usage=usage,provider_invocation_count=provider_invocations,
+            finalize_optional("assistant.telemetry_failed", lambda: annotate_operation(
+                llm_run_id, usage=usage, provider_invocation_count=provider_invocations,
                 telemetry={**outcome_metadata(operation_outcome,failure_category=failure_category or ("application_error" if operation_outcome=="failed" else None),validation=answer_validation),"provider_response_received":provider_response_received,
                            **({"native_generation": generation_metadata} if generation_metadata else {})},
                 context_latency_ms=context_ms,end_to_end_latency_ms=round((perf_counter()-request_started)*1000),
-                deterministic_latency_ms=round((perf_counter()-direct_started)*1000) if direct_started is not None else None)
+                deterministic_latency_ms=round((perf_counter()-direct_started)*1000) if direct_started is not None else None))
             if not cost_recorded:
-                record_cost_event(llm_run_id=llm_run_id,project_id=project_id,llm_provider=settings.llm_provider,
-                    llm_model=settings.llm_model,usage=usage,provider_invocation_count=provider_invocations,inference_at=inference_at)
+                finalize_optional("assistant.cost_telemetry_failed", lambda: record_cost_event(
+                    llm_run_id=llm_run_id, project_id=project_id, llm_provider=settings.llm_provider,
+                    llm_model=settings.llm_model, usage=usage, provider_invocation_count=provider_invocations,
+                    inference_at=inference_at))
         if root_trace is not None:
-            root_trace.set_outputs(
-                {
-                    "status": trace_status,
-                    "llm_run_id": llm_run_id,
-                    "citation_count": len(citations),
-                }
-            )
+            finalize_optional("assistant.trace_output_failed", lambda: root_trace.set_outputs({
+                "status": "error" if settlement_failed else trace_status,
+                "llm_run_id": llm_run_id,
+                "citation_count": len(citations),
+            }))
         if root_trace_context is not None:
-            root_trace_context.__exit__(None, None, None)
+            finalize_optional("assistant.trace_close_failed", lambda: root_trace_context.__exit__(None, None, None))
+
+    # For an analytical turn, required persistence and the existing settlement
+    # attempt both finish before the terminal event. The direct path returns above.
+    if trace_status == "complete":
+        if settlement_failed:
+            yield sse_event("error", stream_error(Failure(
+                "PROVIDER_SETTLEMENT_FAILED", "assistant", "provider_settlement",
+                "The answer was interrupted while recording provider usage.")))
+        else:
+            yield sse_event("done", {"session_id": session_id, "status": "complete"})
 
 
 def sse_event(event: str, data: dict) -> str:

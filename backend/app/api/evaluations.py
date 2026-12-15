@@ -5,6 +5,8 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, status
 
 from app.db.repositories.evaluation_repository import EvaluationRepository
+from app.core.failures import Failure
+from app.core.logging import report_failure
 from app.db.session import DatabaseConfigurationError, database_session
 from app.evaluations.fixture_loader import (
     DATASET_VERSION,
@@ -80,8 +82,9 @@ def create_evaluation_run(payload: EvaluationRunRequest) -> EvaluationRunReport:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Evaluation persistence is not configured.",
         ) from None
-    except Exception:
-        logger.exception("Evaluation run failed.")
+    except Exception as exc:
+        report_failure(logger, "evaluation.request_failed", Failure(
+            "EVALUATION_REQUEST_FAILED", "evaluation", "publish", "Evaluation run failed."), exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Evaluation run failed.",
@@ -116,8 +119,9 @@ def get_evaluation_runs(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Evaluation persistence is not configured.",
         ) from None
-    except Exception:
-        logger.exception("Could not list evaluation runs.")
+    except Exception as exc:
+        report_failure(logger, "evaluation.request_failed", Failure(
+            "EVALUATION_REQUEST_FAILED", "evaluation", "list", "Could not list evaluation runs."), exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not load evaluation runs.",
@@ -167,8 +171,9 @@ def get_evaluation_run(run_id: str) -> EvaluationRunDetail:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Evaluation persistence is not configured.",
         ) from None
-    except Exception:
-        logger.exception("Could not load evaluation run.")
+    except Exception as exc:
+        report_failure(logger, "evaluation.request_failed", Failure(
+            "EVALUATION_REQUEST_FAILED", "evaluation", "read", "Could not load evaluation run."), exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not load evaluation run.",

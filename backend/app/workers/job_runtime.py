@@ -1,16 +1,32 @@
 import logging
-import re
-from typing import Any
 
 from celery import Task
+from fastapi import HTTPException
+from sqlalchemy import select
 
+from app.core.access import owned_project, require_principal
 from app.core.config import get_settings
-from app.db.repositories.job_repository import JobRepository
+from app.core.failures import Failure, classify_failure
+from app.core.logging import report_failure
+from app.db.models.account import ACTIVE_STATES, DispatchOutbox, ProviderOperation
+from app.db.repositories.extraction_receipt_repository import verify_completion
+from app.db.repositories.job_repository import (
+    InvalidIngestionJobTransitionError, JobRepository, report_terminal_job,
+)
 from app.db.repositories.project_repository import ProjectRepository
 from app.db.session import database_session
+from app.extraction.bounded_provider import ProviderReconciliationWriteFailed
+from app.extraction.policy import ExtractionSafetyError
 from app.schemas.ingestion import (
     IngestionJobStatus,
     TERMINAL_JOB_STATUSES,
+)
+from app.services.account_usage import (
+    complete_reserved_analysis, lock_entitlement, lock_job_reservation, settle,
+)
+from app.services.execution_authority import (
+    ExecutionRejected, _utc, check_live_deadline, current_execution, database_now, fence, lock_execution_project, reject, require_execution,
+    validate_locked_execution,
 )
 
 
@@ -19,6 +35,17 @@ logger = logging.getLogger(__name__)
 
 class WorkerTaskFailedError(RuntimeError):
     """Safe exception surfaced to Celery after job failure is persisted."""
+
+    def __init__(self, message, *, operation_error=None, recording_error=None):
+        super().__init__(message)
+        self.operation_error = operation_error
+        self.recording_error = recording_error
+        if operation_error is not None:
+            self.failure = operation_error.failure
+
+
+class ReservationIdentityError(HTTPException):
+    """The terminal write does not match an authorized analysis."""
 
 
 def job_context(job_id: str) -> tuple[str, IngestionJobStatus]:
@@ -30,27 +57,18 @@ def job_context(job_id: str) -> tuple[str, IngestionJobStatus]:
 
 
 def transition_job(job_id: str, target: IngestionJobStatus) -> None:
+    claim = require_execution("job_transition")
+    if claim.job_id != job_id:
+        reject("EXECUTION_OWNERSHIP_MISMATCH", "job_transition", claim)
+    targets = {
+        "extraction": {IngestionJobStatus.EXTRACTING_TRANSCRIPT},
+        "index": {IngestionJobStatus.INDEXING},
+    }
+    if target not in targets[claim.phase]:
+        reject("EXECUTION_PHASE_MISMATCH", "job_transition", claim)
     with database_session() as session:
+        fence(session, claim, "job_transition")
         JobRepository(session).transition(job_id, target)
-
-
-def start_or_restart_job(job_id: str, target: IngestionJobStatus) -> bool:
-    with database_session() as session:
-        repository = JobRepository(session)
-        job = repository.get(job_id)
-        if job is None:
-            raise WorkerTaskFailedError("Persisted ingestion job was not found.")
-        current = IngestionJobStatus(job.status)
-        if current in TERMINAL_JOB_STATUSES:
-            return False
-        if current == IngestionJobStatus.PENDING or (
-            current == IngestionJobStatus.CHUNKING
-            and target == IngestionJobStatus.EMBEDDING
-        ):
-            repository.transition(job_id, target)
-        else:
-            repository.restart_for_retry(job_id, target)
-        return True
 
 
 def set_job_task_id(job_id: str, task_id: str) -> None:
@@ -58,33 +76,79 @@ def set_job_task_id(job_id: str, task_id: str) -> None:
         JobRepository(session).set_task_id(job_id, task_id)
 
 
+def _locked_owned_job(session, job_id, project_id):
+    principal = require_principal()
+    project = owned_project(session, project_id, principal)
+    entitlement = lock_entitlement(session, principal.user_id)
+    job = JobRepository(session).get_for_update(job_id)
+    if entitlement is None or job is None or job.project_id != project_id:
+        _identity_conflict(job_id, project_id)
+    return project, job, principal.user_id
+
+
+def _locked_reservation(session, job, user_id, boundary, phase=None):
+    if job.execution_deadline_at is not None or current_execution.get() is not None:
+        claim = require_execution(boundary, phase)
+        if (claim.job_id, claim.project_id, claim.user_id) != (job.id, job.project_id, user_id):
+            reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim)
+        reservation = validate_locked_execution(session, claim, job, boundary, allow_review=boundary == "job_failure")
+        lock_execution_project(session, claim, boundary)
+        check_live_deadline(session, job, claim, boundary)
+        return reservation
+    # Historical internal terminal recording only. Worker delivery cannot claim these jobs.
+    outbox = session.get(DispatchOutbox, job.id, populate_existing=True)
+    reservation_id = outbox.reservation_id if outbox else None
+    reservation = lock_job_reservation(session, job, user_id, reservation_id=reservation_id)
+    if reservation is None:
+        _identity_conflict(job.id, job.project_id, reservation_id)
+    return reservation
+
+
+def _identity_conflict(job_id, project_id, reservation_id=None):
+    report_failure(
+        logger, "worker.reservation_identity_mismatch",
+        Failure("RESERVATION_IDENTITY_MISMATCH", "worker", "terminal_recording",
+                "The job does not match the owned analysis reservation."),
+        level=logging.WARNING, job_id=job_id, project_id=project_id, reservation_id=reservation_id,
+    )
+    raise ReservationIdentityError(409, "The job does not match the owned analysis reservation.")
+
+
 def complete_indexed_job(job_id: str, project_id: str, target: IngestionJobStatus) -> None:
     """Publish indexed readiness and settle its analysis credit in one transaction."""
-    from fastapi import HTTPException
-    from sqlalchemy import select
-    from app.core.access import require_principal, owned_project
-    from app.db.models.account import UserEntitlement
-    from app.services.account_usage import latest_reservation, complete_owned_analysis
-
     if target not in {IngestionJobStatus.READY, IngestionJobStatus.PARTIAL_READY}:
         raise ValueError("Only successful indexing can complete an analysis.")
-    principal = require_principal()
-    with database_session() as session:
-        owned_project(session, project_id, principal)
-        # Same user lock as API completion; duplicate deliveries cannot consume twice.
-        entitlement = session.scalar(select(UserEntitlement).where(
-            UserEntitlement.user_id == principal.user_id).with_for_update())
-        reservation = latest_reservation(session, project_id)
-        job = JobRepository(session).get_for_project(project_id=project_id, job_id=job_id)
-        if (not entitlement or not reservation or reservation.user_id != principal.user_id
-                or reservation.job_id != job_id or not job):
-            raise HTTPException(409, "Indexing does not match the current owned analysis.")
-        if reservation.state not in {"reserved", "processing", "completed"}:
-            raise HTTPException(409, "Unresolved analysis cannot complete automatically.")
-        if job.status != target.value:
+    reservation_id = None
+    try:
+        with database_session() as session:
+            project, job, user_id = _locked_owned_job(session, job_id, project_id)
+            current = IngestionJobStatus(job.status)
+            if current in TERMINAL_JOB_STATUSES:
+                report_terminal_job(job, duplicate=current == target)
+                if current == target:
+                    return
+                raise HTTPException(409, "The job already has a different terminal result.")
+            reservation = _locked_reservation(session, job, user_id, "job_completion", "index")
+            reservation_id = reservation.id
+            if reservation.state not in {"reserved", "processing"}:
+                raise HTTPException(409, "Unresolved analysis cannot complete automatically.")
+            claim = current_execution.get()
+            if claim is not None:
+                verify_completion(session, claim, job, project, target)
+                check_live_deadline(session, job, claim, "job_completion")
             JobRepository(session).transition(job_id, target)
-        ProjectRepository(session).update_status(project_id, target.value.lower())
-        complete_owned_analysis(session, principal, project_id, False)
+            job.lease_expires_at = None
+            ProjectRepository(session).update_status(project_id, target.value.lower())
+            complete_reserved_analysis(session, project, reservation, False)
+    except (HTTPException, InvalidIngestionJobTransitionError, ExecutionRejected):
+        raise
+    except Exception as exc:
+        report_failure(
+            logger, "worker.completion_recording_failed",
+            Failure("COMPLETION_RECORDING_FAILED", "worker", "indexing", "Job completion could not be recorded."),
+            exc, job_id=job_id, project_id=project_id, reservation_id=reservation_id,
+        )
+        raise
 
 
 def retry_or_fail_job(
@@ -95,47 +159,62 @@ def retry_or_fail_job(
     exc: Exception,
     error_code: str,
     fallback_message: str,
-) -> None:
-    settings = get_settings()
-    safe_message = safe_worker_error(exc, fallback=fallback_message)
-    from app.services.account_usage import latest_reservation,settle
-    with database_session() as session:
-        reservation=latest_reservation(session,project_id)
-        from app.extraction.policy import ExtractionSafetyError
-        from app.db.models.account import ProviderOperation
-        from sqlalchemy import select
-        uncertain = reservation and session.scalar(select(ProviderOperation.id).where(ProviderOperation.reservation_id==reservation.id,ProviderOperation.state.in_(["admitted","running","needs_reconciliation"])))
-        if reservation and isinstance(exc,ExtractionSafetyError) and not uncertain:
-            JobRepository(session).fail(job_id,error_code="EXTRACTION_UNAVAILABLE",error_message="Bounded extraction did not provide usable evidence; no provider work remains active.")
-            ProjectRepository(session).update_status(project_id,"failed")
-            settle(session,reservation.id,"failed",verified_no_active_work=True)
-        elif reservation: settle(session,reservation.id,"needs_reconciliation")
-        if not reservation or reservation.state!="failed":
-            JobRepository(session).fail(job_id,error_code="NEEDS_RECONCILIATION",error_message="Provider/worker outcome requires review; no automatic paid retry.")
-    message="Bounded extraction unavailable; analysis credit released." if reservation and reservation.state=="failed" else "Provider/worker outcome requires reconciliation."
-    raise WorkerTaskFailedError(message) from None
+) -> IngestionJobStatus:
+    if isinstance(exc, ExecutionRejected):
+        raise WorkerTaskFailedError(exc.failure.public_message) from None
+    stage = "indexing" if error_code == "INDEXING_FAILED" else "ingestion"
+    failure = classify_failure(exc, Failure(error_code, "worker", stage, fallback_message))
+    safe_message = safe_worker_error(exc, fallback=failure.public_message)
+    report_failure(logger, "worker.operation_failed", failure, exc, job_id=job_id, project_id=project_id,
+                   task_id=getattr(getattr(task, "request", None), "id", None),
+                   level=logging.WARNING if failure.status and failure.status < 500 else logging.ERROR)
+    message = f"{safe_message} Analysis requires review; no automatic paid retry."
+    operation_error = exc if isinstance(exc, ProviderReconciliationWriteFailed) else None
+    reservation_id = None
+    try:
+        with database_session() as session:
+            _, job, user_id = _locked_owned_job(session, job_id, project_id)
+            current = IngestionJobStatus(job.status)
+            if current in TERMINAL_JOB_STATUSES:
+                report_terminal_job(job, duplicate=current == IngestionJobStatus.FAILED)
+                return current
+            reservation = _locked_reservation(session, job, user_id, "job_failure")
+            reservation_id = reservation.id
+            if reservation.state not in ACTIVE_STATES:
+                _identity_conflict(job_id, project_id, reservation.id)
+            if error_code == "INDEXING_FAILED" and current_execution.get() is not None:
+                require_execution("index_interruption", "index")
+                JobRepository(session).record_retry(
+                    job_id, retry_count=job.retry_count, error_code=failure.code, error_message=safe_message,
+                )
+                job.lease_expires_at = min(database_now(session), _utc(job.execution_deadline_at))
+                message = f"{safe_message} Indexing requires local recovery."
+            elif isinstance(exc, ExtractionSafetyError) and not session.scalar(select(ProviderOperation.id).where(
+                ProviderOperation.reservation_id == reservation.id,
+                ProviderOperation.state.in_(["admitted", "running", "needs_reconciliation"]),
+            )):
+                known_code = failure.code if failure.code != error_code else "EXTRACTION_UNAVAILABLE"
+                known_message = (safe_message if known_code != "EXTRACTION_UNAVAILABLE"
+                                 else "Bounded extraction did not provide usable evidence; no provider work remains active.")
+                JobRepository(session).fail(job_id, error_code=known_code, error_message=known_message)
+                ProjectRepository(session).update_status(project_id, "failed")
+                settle(session, reservation.id, "failed", verified_no_active_work=True)
+                message = "Bounded extraction unavailable; analysis credit released."
+            else:
+                JobRepository(session).fail(job_id, error_code=failure.code, error_message=message)
+                settle(session, reservation.id, "needs_reconciliation")
+            if job.status in TERMINAL_JOB_STATUSES:
+                job.lease_expires_at = None
+    except (ReservationIdentityError, ExecutionRejected):
+        raise WorkerTaskFailedError(safe_message, operation_error=operation_error) from None
+    except Exception as recording_error:
+        report_failure(logger, "worker.failure_recording_failed", Failure(
+            "FAILURE_RECORDING_FAILED", "worker", stage, "Job failure could not be recorded."),
+            recording_error, job_id=job_id, project_id=project_id, reservation_id=reservation_id)
+        raise WorkerTaskFailedError(safe_message, operation_error=operation_error, recording_error=recording_error) from None
+    raise WorkerTaskFailedError(message, operation_error=operation_error) from None
 
 
 def safe_worker_error(exc: Exception, *, fallback: str) -> str:
-    settings = get_settings()
-    raw_message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
-    message = raw_message or fallback
-    secret_values: tuple[Any, ...] = (
-        settings.redis_url,
-        settings.celery_broker_url_override,
-        settings.celery_result_backend_override,
-        settings.database_url,
-        settings.gemini_api_key,
-        settings.qdrant_api_key,
-        settings.qdrant_url,
-        settings.youtube_api_key,
-        settings.apify_api_token,
-        settings.deepgram_api_key,
-    )
-    for secret in secret_values:
-        if secret and str(secret) in message:
-            message = message.replace(str(secret), "[redacted]")
-    message = re.sub(r"https?://\S+", "[external-url]", message)
-    message = re.sub(r"rediss?://\S+", "[redis-url]", message)
-    return message[:500]
-
+    # Public text comes from the originating classification, never from raw upstream errors.
+    return fallback

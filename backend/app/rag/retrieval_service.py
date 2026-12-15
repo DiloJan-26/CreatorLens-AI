@@ -29,6 +29,8 @@ from app.rag.reranker import (
     SOURCE_TYPE_WEIGHT, RankedCandidate, rerank_candidates,
 )
 from app.core.config import get_settings
+from app.core.failures import Failure, classify_failure
+from app.core.logging import report_failure
 from app.services.hash_service import hash_payload
 from app.schemas.retrieval import (
     RetrievalMode,
@@ -162,9 +164,14 @@ def retrieve_project_chunks(
                     platform=request.platform, slot=request.slot, source_type=source_filter,
                     compatibility=compatibility, point_ids=searchable,
                 )
-            except (ApiException, QdrantCollectionError, QdrantConfigurationError):
+            except (ApiException, QdrantCollectionError, QdrantConfigurationError) as exc:
+                exc.failure = Failure("INDEX_INCOMPATIBLE" if isinstance(exc, QdrantCollectionError)
+                                      else "VECTOR_STORE_UNAVAILABLE", "retrieval", "vector_search",
+                                      "Vector search is temporarily unavailable.")
                 if evidence_search:
                     raise
+                report_failure(logger, "retrieval.vector_search_degraded", exc.failure, exc,
+                               level=logging.WARNING, project_id=project_id, retrieval_run_id=run_id)
                 index_status = "unavailable"
 
         raw_match_count = len(semantic_results)
@@ -179,6 +186,8 @@ def retrieve_project_chunks(
             comparative=comparative, embedding_model=model,
         )
         limitations = []
+        if not evidence_search and index_status == "unavailable":
+            limitations.append("Vector retrieval was unavailable. Only compatible lexical and canonical evidence could be considered.")
         if not evidence_search and not ranked:
             limitations.append("No passage met relevance selection for the requested scope.")
         if comparative:
@@ -251,19 +260,17 @@ def retrieve_project_chunks(
             total_results=len(results),
             results=results,
         )
-    except Exception:
+    except Exception as exc:
+        failure = classify_failure(exc, Failure("RETRIEVAL_FAILED", "retrieval", "execute",
+                                                "Could not retrieve project evidence."))
         duration_ms = _duration_ms(started_at)
         fail_retrieval_run(
             run_id,
-            error_code="RETRIEVAL_FAILED",
+            error_code=failure.code,
             duration_ms=duration_ms,
         )
-        logger.exception(
-            "Retrieval failed project_id=%s run_id=%s mode=%s",
-            project_id,
-            run_id,
-            mode.value,
-        )
+        report_failure(logger, "retrieval.failed", failure, exc, project_id=project_id,
+                       retrieval_run_id=run_id, duration_ms=duration_ms)
         raise
 
 
@@ -313,8 +320,9 @@ def _vector_index(
         if not point_ids or not index_points_present(records, compatibility):
             return "reindex_required", compatibility, []
     except Exception as exc:
-        logger.warning("Vector index readiness unavailable project_id=%s exception_type=%s",
-                       project_id, type(exc).__name__)
+        report_failure(logger, "retrieval.readiness_unavailable", classify_failure(exc, Failure(
+            "VECTOR_STORE_UNAVAILABLE", "retrieval", "index_readiness", "Vector index readiness is unavailable.")),
+            exc, level=logging.WARNING, project_id=project_id)
         return "unavailable", None, []
     return "ready", compatibility, point_ids
 

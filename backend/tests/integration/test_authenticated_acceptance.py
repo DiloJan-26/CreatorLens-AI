@@ -16,10 +16,13 @@ from app.core.identity import JwksVerifier
 from app.core.access import current_principal
 from app.core.authentication_middleware import AuthenticationMiddleware
 from app.db.models.account import AnalysisReservation,ProviderOperation,UserEntitlement,DispatchOutbox
+from app.db.models.maintenance import MaintenanceClaim
 from app.db.repositories import storage_repository as storage
 from app.db.repositories.job_repository import JobRepository
 from app.api import projects,account,ingestion,insights,chat
 from app.services import project_service,metric_source_service,admitted_ingestion,semantic_service
+from app.services.account_usage import reserve
+from app.services.execution_authority import database_now, initialize_deadlines
 from app.extraction import accounting,bounded_provider,policy
 from app.workers import owned_execution,dispatch_outbox,indexing_tasks
 from tests.unit.test_bounded_extraction import settings as bounded_settings
@@ -32,6 +35,7 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     import app.core.authentication_middleware as gate
     import app.insights.insight_service as insight_service
     from app.rag import intelligence_context
+    from app.workers import ingestion_tasks
     config=vars(bounded_settings()).copy();config.pop("transcript_fallback_language_list")
     config.update(environment="test",supabase_url="https://auth.example",supabase_jwt_issuer="https://auth.example/auth/v1",supabase_jwks_url="https://auth.example/auth/v1/.well-known/jwks.json",supabase_jwt_audience="authenticated",database_url="postgresql+psycopg://fixture:fixture@localhost/creatorlens_test",redis_url="redis://localhost:6379/15",authenticated_requests_per_minute=60,analysis_requests_per_minute=2,llm_model="gemini-3.5-flash-lite")
     settings=Settings(_env_file=None).model_copy(update=config)
@@ -87,6 +91,10 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
         assert client.get("/api/account",headers=headers[i]).json()["usage"]["granted"]==5
     assert client.get("/api/account",headers={"Authorization":"Bearer "+token(0,True)}).status_code==401
     assert client.get("/api/projects").status_code==401
+    assert client.post("/api/account/refresh").status_code==401
+    assert client.get("/api/account/refresh", headers=headers[0]).status_code==405
+    assert client.get("/health").json()=={"status":"ok","service":"creatorlens-api"}
+    assert db_session.scalars(select(MaintenanceClaim)).all()==[]
     created=client.post("/api/projects",headers=headers[0],json={"content_1_url":urls[0],"content_2_url":urls[1],"owner_user_id":ids[1]})
     assert created.status_code==201,created.text
     project=created.json()["project_id"]
@@ -99,18 +107,42 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     assert replay.json()["job_id"]==start.json()["job_id"]
     assert client.get("/api/account",headers=headers[0]).json()["usage"]["reserved"]==1
     job_id=start.json()["job_id"]
+    other = client.post("/api/projects", headers=headers[1], json={"content_1_url": urls[0], "content_2_url": urls[1]})
+    assert other.status_code == 201
+    from app.core.identity import Principal
+    foreign_project = other.json()["project_id"]
+    foreign_held, _ = reserve(db_session, Principal(ids[1], sessions[1], 0), foreign_project, "expired-refresh-control")
+    foreign_job = JobRepository(db_session).create(foreign_project)
+    initialize_deadlines(db_session, foreign_job, settings)
+    foreign_job.lease_expires_at = database_now(db_session)
+    foreign_held.job_id = foreign_job.id
+    db_session.add(DispatchOutbox(id=foreign_job.id, reservation_id=foreign_held.id,
+                                  task_name="creatorlens.ingest_project", argument=foreign_job.id))
+    db_session.flush()
+    assert client.post("/api/account/refresh", headers=headers[1]).json()["usage"]["reserved"] == 0
+    db_session.refresh(foreign_job)
+    db_session.refresh(foreign_held)
+    assert (foreign_job.status, foreign_held.state) == ("FAILED", "failed")
+    assert client.post("/api/account/refresh", headers=headers[0]).json()["usage"]["reserved"] == 1
     observed=[]
-    @owned_execution.owned_task("extraction")
-    def work(job_id):
+    def work(project_id):
         observed.append(current_principal.get().user_id)
-        result=project_service.extract_project_videos(project)
+        result=project_service.extract_project_videos(project_id)
         assert len(result.content_items)==2
-        # Exercise the real owned index worker and automatic SQL settlement below.
-        JobRepository(db_session).get(job_id).status="CHUNKING";db_session.flush()
-        return {"status":"CHUNKING"}
-    assert work(job_id)["status"]=="CHUNKING"
+        return result
+    monkeypatch.setattr(ingestion_tasks, "extract_project_videos", work)
+    assert ingestion_tasks.ingest_project_task.run(job_id)["status"]=="CHUNKING"
     from types import SimpleNamespace
-    monkeypatch.setattr(indexing_tasks,"index_project",lambda *a,**k:SimpleNamespace(status="indexed",total_chunks=4,message=None))
+    from app.services.execution_authority import current_execution
+    from tests.extraction_receipt_fixtures import owned_chunk
+
+    def index_with_isolated_vectors(project_id):
+        claim = current_execution.get()
+        chunks = [owned_chunk(claim, slot) for slot in ("content_1", "content_2")]
+        assert storage.publish_rag_index(project_id, chunks, [])
+        return SimpleNamespace(status="indexed", total_chunks=len(chunks), message=None)
+
+    monkeypatch.setattr(indexing_tasks, "index_project", index_with_isolated_vectors)
     assert indexing_tasks.index_project_task.run(job_id)["status"]=="PARTIAL_READY"
     assert indexing_tasks.index_project_task.run(job_id)["status"]=="PARTIAL_READY" and observed==[ids[0]]
     usage_after_index=client.get("/api/account",headers=headers[0]).json()["usage"]

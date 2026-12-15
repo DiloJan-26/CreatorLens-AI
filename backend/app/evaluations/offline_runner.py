@@ -21,7 +21,7 @@ def main():
     aliases={k.value.value for n in ast.walk(tree) if isinstance(n,ast.Call) for k in n.keywords if k.arg=='alias' and isinstance(k.value,ast.Constant) and isinstance(k.value.value,str)}
     for key in list(os.environ):
         if key in aliases or key.startswith(('GOOGLE_','OPENAI_','LANGCHAIN_','LANGSMITH_','OTEL_')):os.environ.pop(key,None)
-    os.environ.update(ENVIRONMENT='test',LANGSMITH_TRACING='false',RAGAS_DO_NOT_TRACK='true',DEEPEVAL_TELEMETRY_OPT_OUT='true',HF_HUB_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',OTEL_SDK_DISABLED='true',ANONYMIZED_TELEMETRY='false')
+    os.environ.update(ENVIRONMENT='test',LANGSMITH_TRACING='false',RAGAS_DO_NOT_TRACK='true',DEEPEVAL_TELEMETRY_OPT_OUT='true',DEEPEVAL_DISABLE_DOTENV='1',HF_HUB_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',OTEL_SDK_DISABLED='true',ANONYMIZED_TELEMETRY='false')
     def guard(event,values):
         if event=='socket.connect':
             address=values[1]

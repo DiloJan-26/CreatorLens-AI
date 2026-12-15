@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from fastapi import HTTPException
+from app.core.failures import OperationalHTTPError
 from app.services.url_normalization_service import normalize_content_url
 
 POLICY_VERSION = "bounded-native-1.1.0"
@@ -57,19 +58,19 @@ def price_for(operation, tier, *, provider="supadata", at=None, data=None):
 def configuration(settings, *, at=None):
     """Validate bounded execution; provider account plans are not app entitlements."""
     if getattr(settings,"provider_emergency_stop",True):
-        raise HTTPException(403,"External provider execution is suspended.")
+        raise OperationalHTTPError(403, "External provider execution is suspended.", code="PROVIDER_EMERGENCY_STOP", subsystem="extraction", stage="provider_configuration", dispatch="not_sent")
     if not (getattr(settings,"supadata_api_key",None) or "").strip():
-        raise HTTPException(403,"SUPADATA_API_KEY is required for extraction.")
+        raise OperationalHTTPError(403, "SUPADATA_API_KEY is required for extraction.", code="PROVIDER_CONFIGURATION_UNAVAILABLE", subsystem="extraction", stage="provider_configuration", dispatch="not_sent")
     if getattr(settings,"supadata_transcript_mode","native") != "native":
-        raise HTTPException(403,"Only native caption extraction is supported.")
+        raise OperationalHTTPError(403, "Only native caption extraction is supported.", code="PROVIDER_CONFIGURATION_UNAVAILABLE", subsystem="extraction", stage="provider_configuration", dispatch="not_sent")
     for name in ("extraction_max_concurrent_operations", "extraction_max_video_seconds", "extraction_max_url_bytes", "extraction_max_response_bytes", "extraction_timeout_seconds", "paid_requests_per_minute"):
         if not getattr(settings,name,0):
-            raise HTTPException(403,"Nonzero extraction bounds and rate limits are required.")
+            raise OperationalHTTPError(403, "Nonzero extraction bounds and rate limits are required.", code="PROVIDER_CONFIGURATION_UNAVAILABLE", subsystem="extraction", stage="provider_configuration", dispatch="not_sent")
     bounds=[Decimal(getattr(settings,name,"0")) for name in ("provider_operation_ceiling_usd","user_budget_usd","global_budget_usd")]
     if any(not value.is_finite() or value<=0 for value in bounds):
-        raise HTTPException(403,"Nonzero operation and user/global budget bounds are required.")
+        raise OperationalHTTPError(403, "Nonzero operation and user/global budget bounds are required.", code="PROVIDER_CONFIGURATION_UNAVAILABLE", subsystem="extraction", stage="provider_configuration", dispatch="not_sent")
     if setting_value(settings,'supadata_request_interval_ms') < 1000:
-        raise HTTPException(403,"Supadata requests must be paced at no more than one per second.")
+        raise OperationalHTTPError(403, "Supadata requests must be paced at no more than one per second.", code="PROVIDER_CONFIGURATION_UNAVAILABLE", subsystem="extraction", stage="provider_configuration", dispatch="not_sent")
 
 
 def observed_price(settings, operation):

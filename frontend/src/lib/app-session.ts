@@ -8,9 +8,14 @@ const chatSessionIds = new Map<string, string>();
 const chatDrafts = new Map<string, string>();
 const comparisonObjectives = new Map<string, string>();
 
+function activeProjectKey() {
+  const owner = readSession("creatorlens_account");
+  return owner ? `${ACTIVE_PROJECT_STORAGE_KEY}_${owner}` : ACTIVE_PROJECT_STORAGE_KEY;
+}
+
 export function getActiveProjectId(): string | null {
   if (!activeProjectId && typeof window !== "undefined") {
-    activeProjectId = window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
+    try { activeProjectId = window.localStorage.getItem(activeProjectKey()); } catch {}
   }
 
   return activeProjectId;
@@ -18,13 +23,13 @@ export function getActiveProjectId(): string | null {
 
 export function setActiveProjectId(projectId: string) {
   activeProjectId = projectId;
-  window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, projectId);
+  try { window.localStorage.setItem(activeProjectKey(), projectId); } catch {}
   dispatchProjectChanged();
 }
 
 export function clearActiveProjectId() {
   activeProjectId = null;
-  window.localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+  try { window.localStorage.removeItem(activeProjectKey()); } catch {}
   chatSessionIds.clear();
   chatDrafts.clear();
   dispatchProjectChanged();
@@ -96,6 +101,7 @@ export function setComparisonObjective(projectId: string, objective: import("@/t
 }
 
 export function clearAccountWorkspace() {
+  intentMemory.clear();
   activeProjectId=null;chatSessionIds.clear();chatDrafts.clear();comparisonObjectives.clear();
   if(typeof window!=="undefined") {
     for(const storage of [window.localStorage,window.sessionStorage]) {
@@ -103,4 +109,40 @@ export function clearAccountWorkspace() {
     }
     dispatchProjectChanged();
   }
+}
+
+type AdmissionIntent = { phase: "creating" | "admitting"; projectId: string | null };
+const intentMemory = new Map<string, AdmissionIntent>();
+
+export function readAdmissionIntent(owner: string): AdmissionIntent | null {
+  const value = readSession(`creatorlens_admission_${owner}`);
+  if (!value) return intentMemory.get(owner) ?? null;
+  try {
+    const data: unknown = JSON.parse(value);
+    if (data && typeof data === "object" && "phase" in data && "projectId" in data) {
+      if (data.phase === "creating" && data.projectId === null) return { phase: data.phase, projectId: null };
+      if (data.phase === "admitting" && typeof data.projectId === "string" && data.projectId) {
+        return { phase: data.phase, projectId: data.projectId };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+export function saveAdmissionIntent(owner: string, value: AdmissionIntent | null) {
+  const key = `creatorlens_admission_${owner}`;
+  if (value) intentMemory.set(owner, value);
+  else intentMemory.delete(owner);
+  try {
+    if (value) sessionStorage.setItem(key, JSON.stringify(value));
+    else sessionStorage.removeItem(key);
+  } catch {}
+}
+
+export function getRememberedJob(owner: string, project: string) {
+  return readSession(`creatorlens_job_${owner}_${project}`);
+}
+
+export function rememberJob(owner: string, project: string, job: string) {
+  try { sessionStorage.setItem(`creatorlens_job_${owner}_${project}`, job); } catch {}
 }

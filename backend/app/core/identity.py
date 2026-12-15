@@ -7,6 +7,7 @@ import httpx
 import json
 import jwt
 from fastapi import HTTPException
+from app.core.failures import OperationalHTTPError
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,12 @@ class JwksVerifier:
                     chunks.append(chunk)
                 return json.loads(b"".join(chunks))
 
+    @staticmethod
+    def _unavailable():
+        return OperationalHTTPError(503, "Sign-in verification is temporarily unavailable.",
+                                    code="AUTH_VERIFICATION_UNAVAILABLE", subsystem="identity",
+                                    stage="jwks_refresh")
+
     def verify(self, token, settings):
         try:
             if not isinstance(token, str) or len(token) > 16384:
@@ -61,15 +68,22 @@ class JwksVerifier:
                 if now >= self.expires or kid not in self.keys:
                     if now - self.last_refresh >= 5:
                         self.last_refresh = now
-                        document = self.fetch(self.url)
-                        keys = document.get("keys", [])
-                        if not isinstance(keys, list) or len(keys) > 20:
-                            raise ValueError("Invalid JWKS")
-                        eligible = [key for key in keys if key.get("kty") == "EC" and key.get("crv") == "P-256" and key.get("use", "sig") == "sig" and key.get("alg", "ES256") == "ES256"]
-                        self.keys = {key["kid"]: jwt.PyJWK.from_dict(key, algorithm="ES256").key for key in eligible}
+                        try:
+                            document = self.fetch(self.url)
+                            keys = document.get("keys") if isinstance(document, dict) else None
+                            if (not isinstance(keys, list) or len(keys) > 20
+                                    or any(not isinstance(key, dict) for key in keys)):
+                                raise ValueError("Invalid JWKS")
+                            eligible = [key for key in keys if key.get("kty") == "EC"
+                                        and key.get("crv") == "P-256" and key.get("use", "sig") == "sig"
+                                        and key.get("alg", "ES256") == "ES256"]
+                            self.keys = {key["kid"]: jwt.PyJWK.from_dict(key, algorithm="ES256").key
+                                         for key in eligible}
+                        except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, jwt.PyJWTError) as exc:
+                            raise self._unavailable() from exc
                         self.expires = now + 300
                     if now >= self.expires:
-                        raise ValueError("JWKS expired")
+                        raise self._unavailable()
                 key = self.keys.get(kid)
                 if key is None:
                     raise ValueError("Unknown signing key")

@@ -1,673 +1,306 @@
 "use client";
-import { uiConfig } from "@/lib/ui-config";
 
-import { useAccount } from "./AccountProvider";
-import { ComparisonHighlights } from "./ExecutiveInsightSnapshot";
-import { AnalysisAllowancePanel } from "./AnalysisAllowancePanel";
 import Link from "next/link";
-import { GoalComparisonPanel } from "./GoalComparisonPanel";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
-
+import { useEffect, useRef, useState } from "react";
+import { useAccount } from "./AccountProvider";
+import { AnalysisAllowancePanel } from "./AnalysisAllowancePanel";
+import { ComparisonHighlights } from "./ExecutiveInsightSnapshot";
+import { GoalComparisonPanel } from "./GoalComparisonPanel";
+import { ContentCard } from "./ContentCard";
+import { CreatorInsightSummaryPanel } from "./CreatorInsightSummaryPanel";
+import { IngestionProgressPanel } from "./IngestionProgressPanel";
+import { PageHeading, Notice, Icon } from "./ui";
+import { EvidenceSystemDetails } from "./EvidenceSystemDetails";
+import { VideoUrlForm } from "./VideoUrlForm";
+import { createProject, getCreatorInsightSummary, getProject, getProjectIngestionStatus, startProjectIngestion } from "@/lib/api";
+import { ApiError } from "@/lib/auth-transport";
 import {
-  type AnalysisProgressStep,
-  type ProgressStatus,
-} from "@/components/AnalysisProgress";
-
-import { ContentCard } from "@/components/ContentCard";
-import { CreatorInsightSummaryPanel } from "@/components/CreatorInsightSummaryPanel";
-
-
-import { IngestionProgressPanel } from "@/components/IngestionProgressPanel";
-
-import { PageHeading, Notice, Icon, EmptyState } from "./ui";
-import { EvidenceSystemDetails } from "@/components/EvidenceSystemDetails";
-import { VideoUrlForm } from "@/components/VideoUrlForm";
-import {
-  createProject,
-  getCreatorInsightSummary,
-  getProject,
-  getProjectIngestionStatus,
-  startProjectIngestion,
-} from "@/lib/api";
-import {
-  clearActiveProjectId,
-  getActiveProjectId,
-  setActiveProjectId,
+  clearActiveProjectId, getActiveProjectId, getRememberedJob, readAdmissionIntent,
+  rememberJob, saveAdmissionIntent, setActiveProjectId,
 } from "@/lib/app-session";
-import type {
-  CreatorInsightSummaryResponse,
-  IndexProjectResponse,
-  IngestionJobStatus,
-  IngestionStatusResponse,
-  ProjectCreateResponse,
-  ProjectDetailResponse,
-} from "@/types/project";
-
-const INITIAL_PROGRESS_STEPS: AnalysisProgressStep[] = [
-  { id: "detect", label: "Detecting platforms", status: "pending" },
-  { id: "extract", label: "Extracting metadata", status: "pending" },
-  { id: "transcribe", label: "Pulling transcripts", status: "pending" },
-  { id: "index", label: "Building evidence index", status: "pending" },
-  { id: "insights", label: "Preparing creator insights", status: "pending" },
-  { id: "chat", label: "Ready for AI chat", status: "pending" },
-];
+import { describeApiError, isAmbiguousMutation, isKnownJobStatus, isTerminal, timedSignal } from "@/lib/lifecycle";
+import { watchJob } from "@/lib/job-polling";
+import { uiConfig } from "@/lib/ui-config";
+import type { CreatorInsightSummaryResponse, IngestionStatusResponse, ProjectDetailResponse } from "@/types/project";
 
 export function ComparisonWorkspace() {
-  const {account,refresh}=useAccount();
-  const searchParams = useSearchParams();
+  const { account } = useAccount();
+  const query = useSearchParams();
+  const newComparison = query.get("new") === "1";
+  const project = query.get("project");
+  const job = query.get("job");
+  const historical = query.get("history") === "1";
+  if (!account) return null;
+  return <Comparison key={JSON.stringify([account.id, project, job, newComparison, historical])}
+    owner={account.id} selectedProject={project} selectedJob={job} newComparison={newComparison} historical={historical}/>;
+}
+
+function Comparison({ owner, selectedProject, selectedJob, newComparison, historical }: {
+  owner: string;
+  selectedProject: string | null;
+  selectedJob: string | null;
+  newComparison: boolean;
+  historical: boolean;
+}) {
+  const { refresh } = useAccount();
   const router = useRouter();
   const [activeTab, setActiveTab] = useState("overview");
+  const [content1Url, setContent1Url] = useState("");
+  const [content2Url, setContent2Url] = useState("");
+  const [projectId, setProjectId] = useState<string | null>(selectedProject);
+  const [jobId, setJobId] = useState<string | null>(selectedJob);
+  const [initialized, setInitialized] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
+  const [insightSummary, setInsightSummary] = useState<CreatorInsightSummaryResponse | null>(null);
+  const [ingestionStatus, setIngestionStatus] = useState<IngestionStatusResponse | null>(null);
+  const [statusError, setStatusError] = useState("");
+  const [submitError, setSubmitError] = useState("");
+  const [resultError, setResultError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [resultRevision, setResultRevision] = useState(0);
+  const [intent, setIntent] = useState<ReturnType<typeof readAdmissionIntent>>(null);
+  const [checkedMissing, setCheckedMissing] = useState(false);
+  const [admissionDenied, setAdmissionDenied] = useState(false);
+  const [dismissCreation, setDismissCreation] = useState(false);
+  const operation = useRef<AbortController | null>(null);
+  const terminal = useRef<IngestionStatusResponse | null>(null);
+
   useEffect(() => {
     const sync = () => {
       const raw = window.location.hash.slice(1);
       if (raw === "chat") { router.replace("/chat"); return; }
       const hash = raw === "transcript" ? "overview" : raw;
       if (raw === "transcript") window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#overview`);
-      setActiveTab(
-        ["overview", "insights", "evidence"].includes(
-          hash,
-        )
-          ? hash
-          : "overview",
-      );
+      setActiveTab(hash === "insights" || hash === "evidence" ? hash : "overview");
     };
     sync();
     window.addEventListener("hashchange", sync);
-    window.addEventListener("popstate", sync);
-    return () => {
-      window.removeEventListener("hashchange", sync);
-      window.removeEventListener("popstate", sync);
-    };
+    return () => window.removeEventListener("hashchange", sync);
   }, [router]);
-  const startNew = searchParams.get("new") === "1";
-  const [content1Url, setContent1Url] = useState("");
-  const [content2Url, setContent2Url] = useState("");
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isRestoringProject, setIsRestoringProject] = useState(false);
-  const [, setProgressSteps] = useState(INITIAL_PROGRESS_STEPS);
-  const [, setShowProgress] = useState(false);
-  const [createdProject, setCreatedProject] =
-    useState<ProjectCreateResponse | null>(null);
-  const [projectDetail, setProjectDetail] =
-    useState<ProjectDetailResponse | null>(null);
-  const [indexResult, setIndexResult] = useState<IndexProjectResponse | null>(
-    null,
-  );
-  const [insightSummary, setInsightSummary] =
-    useState<CreatorInsightSummaryResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [partialNotice, setPartialNotice] = useState<string | null>(null);
-  const [ingestionStatus, setIngestionStatus] =
-    useState<IngestionStatusResponse | null>(null);
-  const [activeIngestion, setActiveIngestion] = useState<{
-    projectId: string;
-    jobId: string;
-  } | null>(null);
-  const indexReady =
-    indexResult?.status === "indexed" ||
-    ingestionStatus?.status === "READY" ||
-    ingestionStatus?.status === "PARTIAL_READY";
-  const hasResults = Boolean(projectDetail);
-  const sectionIntro =
-    activeTab === "insights"
-      ? {
-          title: "Creator Insights",
-          description:
-            "Understand opening hooks, creative structure and opportunities to improve.",
-          emptyTitle: "Analyze two videos to unlock creator insights.",
-          emptyDescription:
-            "Start a comparison to review deterministic scores, compare opening hooks and find evidence-backed improvements for your content.",
-          icon: "chart",
-        }
-      : activeTab === "evidence"
-        ? {
-            title: "Evidence Explorer",
-            description: "Inspect the sources behind your comparison.",
-            emptyTitle: "Analyze two videos to explore their evidence.",
-            emptyDescription:
-              "Start a comparison to search source passages, inspect public metadata and review transcript evidence with citations.",
-            icon: "evidence",
-          }
-        : null;
-
-  const resetWorkspaceState = useCallback(() => {
-    setContent1Url("");
-    setContent2Url("");
-    setProgressSteps(resetProgressSteps());
-    setShowProgress(false);
-    setCreatedProject(null);
-    setProjectDetail(null);
-    setIndexResult(null);
-    setInsightSummary(null);
-    setError(null);
-    setPartialNotice(null);
-    setIngestionStatus(null);
-    setActiveIngestion(null);
-  }, []);
-
-  const restoreProject = useCallback(async (activeProjectId: string) => {
-    setIsRestoringProject(true);
-    setError(null);
-    setPartialNotice(null);
-
-    try {
-      const [detail, summary, latestIngestion] = await Promise.all([
-        getProject(activeProjectId),
-        getCreatorInsightSummary(activeProjectId,"reach").catch(() => null),
-        getProjectIngestionStatus(activeProjectId).catch(() => null),
-      ]);
-
-      setProjectDetail(detail);
-      setInsightSummary(summary);
-      setContent1Url(detail.content_1_url ?? "");
-      setContent2Url(detail.content_2_url ?? "");
-      setCreatedProject({
-        project_id: detail.project_id,
-        status: detail.status,
-        message: "Restored the current analysis session.",
-      });
-      setIngestionStatus(latestIngestion);
-
-      if (latestIngestion && !isTerminalStatus(latestIngestion.status)) {
-        setProgressSteps(progressStepsForIngestion(latestIngestion.status));
-        setShowProgress(true);
-        setIsSubmitting(true);
-        setActiveIngestion({
-          projectId: activeProjectId,
-          jobId: latestIngestion.job_id,
-        });
-      } else if (latestIngestion) {
-        setProgressSteps(progressStepsForIngestion(latestIngestion.status));
-        setShowProgress(true);
-
-        if (latestIngestion.status === "FAILED") {
-          setError(
-            latestIngestion.error_message ??
-              "The latest background ingestion job failed.",
-          );
-        } else if (latestIngestion.status === "PARTIAL_READY") {
-          setPartialNotice(
-            "The restored analysis contains partial evidence. Unavailable fields remain clearly marked.",
-          );
-        }
-      } else {
-        setProgressSteps(restoredProgressSteps());
-        setShowProgress(false);
-      }
-    } catch (caughtError) {
-      clearActiveProjectId();
-      setProjectDetail(null);
-      setInsightSummary(null);
-      setCreatedProject(null);
-      setError(getErrorMessage(caughtError));
-    } finally {
-      setIsRestoringProject(false);
-    }
-  }, []);
 
   useEffect(() => {
-    if (!activeIngestion) {
-      return;
-    }
+    const timer = setTimeout(() => {
+      const pending = readAdmissionIntent(owner);
+      const scoped = selectedProject || pending?.projectId || (!newComparison && !pending ? getActiveProjectId() : null);
+      setIntent(pending);
+      setProjectId(scoped || null);
+      setJobId(scoped ? selectedJob || (!historical ? getRememberedJob(owner, scoped) : null) : null);
+      if (scoped && !historical) setActiveProjectId(scoped);
+      else if (newComparison) clearActiveProjectId();
+      setInitialized(true);
+    }, 0);
+    return () => { clearTimeout(timer); operation.current?.abort(); };
+  }, [owner, selectedProject, selectedJob, newComparison, historical]);
 
-    const ingestion = activeIngestion;
+  useEffect(() => {
+    if (!initialized || !projectId) return;
     const controller = new AbortController();
-    let pollTimer: number | null = null;
-    let consecutiveFailures = 0;
-
-    async function poll() {
-      try {
-        const latest = await getProjectIngestionStatus(
-          ingestion.projectId,
-          ingestion.jobId,
-          { signal: controller.signal },
-        );
-
-        if (controller.signal.aborted) {
-          return;
-        }
-
-        consecutiveFailures = 0;
-        setIngestionStatus(latest);
-        setProgressSteps(progressStepsForIngestion(latest.status));
-
-        if (!isTerminalStatus(latest.status)) {
-          pollTimer = window.setTimeout(poll, uiConfig.pollIntervalMs);
-          return;
-        }
-
-        if (latest.status === "FAILED") {
-          setError(
-            latest.error_message ??
-              "Background ingestion failed. Check the worker logs and try again.",
-          );
-          setIsSubmitting(false);
-          setActiveIngestion(null);
-          return;
-        }
-
-        const [detail, summary] = await Promise.all([
-          getProject(ingestion.projectId),
-          getCreatorInsightSummary(ingestion.projectId,"reach").catch(() => null),
-        ]);
-
-        if (controller.signal.aborted) {
-          return;
-        }
-
-        setProjectDetail(detail);
-        setInsightSummary(summary);
-        setContent1Url(detail.content_1_url ?? "");
-        setContent2Url(detail.content_2_url ?? "");
-        setProgressSteps(
-          summary
-            ? restoredProgressSteps()
-            : restoredProgressSteps().map((step) =>
-                step.id === "insights" ? { ...step, status: "failed" } : step,
-              ),
-        );
-
-        if (latest.status === "PARTIAL_READY") {
-          setPartialNotice(
-            "The analysis is ready with partial evidence. Unavailable metadata or transcript fields remain clearly marked.",
-          );
-        } else if (!summary) {
-          setPartialNotice(
-            "The evidence index is ready, but the creator insight summary could not be loaded. Content, evidence, and chat remain available.",
-          );
-        }
-
-        setIsSubmitting(false);
-        setActiveIngestion(null);
-      } catch (caughtError) {
-        if (controller.signal.aborted) {
-          return;
-        }
-
-        consecutiveFailures += 1;
-        if (consecutiveFailures < uiConfig.pollFailureLimit) {
-          pollTimer = window.setTimeout(poll, uiConfig.pollIntervalMs);
-          return;
-        }
-
-        setError(
-          `${getErrorMessage(caughtError)} Automatic status checks stopped after ${uiConfig.pollFailureLimit} attempts. Refresh the page to resume.`,
-        );
-        setIsSubmitting(false);
-        setActiveIngestion(null);
-      }
-    }
-
-    void poll();
-
-    return () => {
-      controller.abort();
-      if (pollTimer !== null) {
-        window.clearTimeout(pollTimer);
+    const load = async () => {
+      setResultError("");
+      const results = await Promise.allSettled([
+        getProject(projectId, timedSignal(controller.signal)),
+        getCreatorInsightSummary(projectId, "reach", timedSignal(controller.signal)),
+      ]);
+      if (controller.signal.aborted) return;
+      const [projectResult, summaryResult] = results;
+      if (projectResult.status === "fulfilled" && projectResult.value.project_id === projectId) setDetail(projectResult.value);
+      else if (projectResult.status === "rejected") setResultError(describeApiError(projectResult.reason, "Stored project results could not be loaded."));
+      if (summaryResult.status === "fulfilled" && summaryResult.value.project_id === projectId) setInsightSummary(summaryResult.value);
+      else if (summaryResult.status === "rejected" && projectResult.status === "fulfilled") {
+        setResultError(describeApiError(summaryResult.reason, "Insights could not be loaded. Stored public metrics remain available."));
       }
     };
-  }, [activeIngestion]);
+    const timer = setTimeout(()=>void load(),0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [projectId, initialized, resultRevision]);
 
+  const pendingProject = intent?.phase === "admitting" ? intent.projectId : null;
   useEffect(() => {
-    const restoreTimer = window.setTimeout(() => {
-      if (startNew) {
-        clearActiveProjectId();
-        resetWorkspaceState();
-        // Consume this one-time action so a later reload restores the new project.
-        window.history.replaceState(null, "", "/analyze");
-        setIsRestoringProject(false);
-        return;
+    if (!initialized || !projectId || (historical && !jobId) ||
+        (terminal.current?.job_id === jobId && terminal.current?.project_id === projectId)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let stopAfterTerminal = false;
+
+    function applyStatus(status: IngestionStatusResponse) {
+      if (signal.aborted || stopAfterTerminal || terminal.current?.job_id === status.job_id) return;
+      setIngestionStatus(status);
+      setStatusError("");
+      setCheckedMissing(false);
+      if (!historical) rememberJob(owner, status.project_id, status.job_id);
+      if (!historical && !jobId && readAdmissionIntent(owner)?.projectId === status.project_id) {
+        saveAdmissionIntent(owner, null);
+        setIntent(null);
+        setSubmitError("");
+        const query = new URLSearchParams({project:status.project_id,job:status.job_id});
+        window.history.replaceState(null, "", `/analyze?${query}${window.location.hash}`);
       }
-
-      const latestProjectId = getActiveProjectId();
-
-      if (!latestProjectId) {
-        setIsRestoringProject(false);
-        return;
+      if (isTerminal(status.status)) {
+        stopAfterTerminal = true;
+        terminal.current = status;
+        setResultRevision(value => value+1);
+        void refresh();
       }
+    }
 
-      void restoreProject(latestProjectId);
-    }, 0);
+    const timer = setTimeout(() => {
+      if (jobId) {
+        watchJob({
+          target: { projectId, jobId }, signal, interval: uiConfig.pollIntervalMs, failureLimit: uiConfig.pollFailureLimit,
+          load: () => getProjectIngestionStatus(projectId, jobId, { signal: timedSignal(signal) }),
+          onStatus: applyStatus,
+          onFailure: error => setStatusError(describeApiError(error, "Status checks paused. Check the analysis again.")),
+        });
+      } else {
+        void getProjectIngestionStatus(projectId, null, { signal: timedSignal(signal) }).then(status => {
+          if (signal.aborted) return;
+          if (status.project_id !== projectId) throw new Error("Unexpected project");
+          if (!isKnownJobStatus(status.status) || !status.job_id) throw new ApiError(0, "Execution status is unverified.", null, "JOB_STATUS_UNVERIFIED");
+          applyStatus(status);
+          setJobId(status.job_id);
+        }).catch(error => {
+          if (signal.aborted) return;
+          if (error instanceof ApiError && error.status === 404) {
+            setCheckedMissing(true);
+            setStatusError(readAdmissionIntent(owner)?.projectId === projectId
+              ? "No job is visible yet. You can retry this same admission." : "No execution is recorded for this comparison.");
+          } else setStatusError(describeApiError(error, "The analysis status could not be verified."));
+        });
+      }
+    },0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [projectId, jobId, revision, owner, historical, initialized, refresh]);
 
-    return () => window.clearTimeout(restoreTimer);
-  }, [resetWorkspaceState, restoreProject, startNew]);
-
-  async function handleAnalyzeContent() {
-    if(account && account.usage.available<=0){window.dispatchEvent(new Event("creatorlens_quota_exhausted"));return;}
-    setIsSubmitting(true);
-    setShowProgress(true);
-    setProgressSteps(resetProgressSteps());
-    setCreatedProject(null);
-    setProjectDetail(null);
-    setIndexResult(null);
-    setInsightSummary(null);
-    setError(null);
-    setPartialNotice(null);
-    setIngestionStatus(null);
-    setActiveIngestion(null);
-
+  async function submit(retry = false) {
+    if (operation.current || !initialized) return;
+    const pending = readAdmissionIntent(owner);
+    if (retry ? pending?.phase !== "admitting" || !pending.projectId || !checkedMissing : pending !== null) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    operation.current = controller;
+    let admittedProject = pending?.projectId ?? null;
+    setBusy(true);
+    setSubmitError("");
+    setStatusError("");
+    setCheckedMissing(false);
+    setAdmissionDenied(false);
     try {
-      setProgressStatus("detect", "running");
-      const created = await createProject({
-        content_1_url: content1Url,
-        content_2_url: content2Url,
-      });
-      setCreatedProject(created);
-      persistLatestProject(created.project_id);
-      setProgressStatus("detect", "complete");
-
-      const started = await startProjectIngestion(created.project_id);
-      await refresh();
-      setActiveIngestion({
-        projectId: created.project_id,
-        jobId: started.job_id,
-      });
-    } catch (caughtError) {
-      failRunningSteps();
-      setError(getErrorMessage(caughtError));
-      setIsSubmitting(false);
+      if (!admittedProject) {
+        const creating = { phase: "creating" as const, projectId: null };
+        saveAdmissionIntent(owner, creating);
+        setIntent(creating);
+        const created = await createProject({ content_1_url: content1Url, content_2_url: content2Url }, timedSignal(signal));
+        signal.throwIfAborted();
+        admittedProject = created.project_id;
+      }
+      const admitting = { phase: "admitting" as const, projectId: admittedProject };
+      saveAdmissionIntent(owner, admitting);
+      setIntent(admitting);
+      setActiveProjectId(admittedProject);
+      const started = await startProjectIngestion(admittedProject, { signal: timedSignal(signal, 30000) });
+      signal.throwIfAborted();
+      if (started.project_id !== admittedProject || !started.job_id) throw new Error("Unexpected admission identity");
+      rememberJob(owner, admittedProject, started.job_id);
+      saveAdmissionIntent(owner, null);
+      setIntent(null);
+      setProjectId(admittedProject);
+      setJobId(started.job_id);
+      window.history.replaceState(null, "", `/analyze?${new URLSearchParams({project:admittedProject,job:started.job_id})}`);
       void refresh();
+    } catch (error) {
+      if (signal.aborted) return;
+      setSubmitError(describeApiError(error, "The request outcome could not be confirmed."));
+      if (admittedProject) {
+        setAdmissionDenied(error instanceof ApiError && [400,403,422,429].includes(error.status));
+        setProjectId(admittedProject);
+        setRevision(value=>value+1);
+      } else if (!isAmbiguousMutation(error)) {
+        saveAdmissionIntent(owner, null);
+        setIntent(null);
+      }
+      void refresh();
+    } finally {
+      if (operation.current === controller) operation.current = null;
+      if (!signal.aborted) setBusy(false);
     }
   }
 
-  function setProgressStatus(stepId: string, status: ProgressStatus) {
-    setProgressSteps((currentSteps) =>
-      currentSteps.map((step) =>
-        step.id === stepId ? { ...step, status } : step,
-      ),
-    );
-  }
+  const stored = detail?.project_id === projectId ? detail : null;
+  const results = Boolean(stored?.content_items.length);
+  const status = ingestionStatus?.project_id === projectId ? ingestionStatus : null;
+  const completed = status?.status === "READY" || status?.status === "PARTIAL_READY";
+  const message = historical || status?.status === "FAILED" || !completed
+    ? "Showing stored project results. These may include partial results or evidence from another attempt."
+    : "Showing the public metrics and evidence currently stored for this project.";
+  const currentUrl = projectId ? `/analyze?${new URLSearchParams({
+    project: projectId, ...(jobId ? {job:jobId} : {}), ...(historical ? {history:"1"} : {}),
+  })}` : "/analyze";
 
-  function failRunningSteps() {
-    setProgressSteps((currentSteps) =>
-      currentSteps.map((step) =>
-        step.status === "running" ? { ...step, status: "failed" } : step,
-      ),
-    );
-  }
-
-  if (!hasResults && sectionIntro) {
-    return (
-      <main className="page-container comparison-workspace">
-        <PageHeading
-          eyebrow="Creator workspace"
-          title={sectionIntro.title}
-          description={sectionIntro.description}
-          icon={sectionIntro.icon}
-        />
-        {isRestoringProject ? (
-          <Notice>Loading your comparison...</Notice>
-        ) : (
-          <div className="ui-panel workspace-prerequisite">
-            <EmptyState
-              title={
-                isSubmitting || createdProject
-                  ? "Your analysis is being prepared."
-                  : sectionIntro.emptyTitle
-              }
-              action={
-                <Link
-                  href="/analyze"
-                  className="button-primary mt-4"
-                  onClick={(event) => {
-                    if (
-                      event.ctrlKey ||
-                      event.metaKey ||
-                      event.shiftKey ||
-                      event.altKey
-                    )
-                      return;
-                    event.preventDefault();
-                    window.history.pushState(null, "", "/analyze");
-                    setActiveTab("overview");
-                    window.dispatchEvent(new HashChangeEvent("hashchange"));
-                  }}
-                >
-                  {isSubmitting || createdProject
-                    ? "View analysis progress"
-                    : "Go to Analysis"}
-                  <Icon name="arrow" size={17} />
-                </Link>
-              }
-            >
-              <p>
-                {isSubmitting || createdProject
-                  ? "Return to Compare to follow processing progress. This section will use the available results once they are ready."
-                  : sectionIntro.emptyDescription}
-              </p>
-            </EmptyState>
-          </div>
-        )}
-        {error && (
-          <div className="mt-4">
-            <Notice tone="error">{error}</Notice>
-          </div>
-        )}
-      </main>
-    );
-  }
-
-  return (
-    <main className="page-container comparison-workspace">
-      <PageHeading
-        eyebrow="Creator workspace"
-        title={
-          sectionIntro?.title ??
-          (hasResults ? "Comparison Result" : "Compare two videos")
-        }
-        icon={sectionIntro?.icon}
-        description={
-          sectionIntro?.description ??
-          (hasResults
-            ? "Inspect the public metrics, creative signals and supporting evidence."
-            : "Bring two public videos. We'll bring the evidence.")
-        }
-        action={
-          hasResults ? (
-            <button
-              className="button-secondary"
-              onClick={() => {
-                clearLatestProject();
-                resetWorkspaceState();
-                setActiveTab("overview");
-                window.history.replaceState(null, "", "/analyze?new=1");
-                window.dispatchEvent(new HashChangeEvent("hashchange"));
-              }}
-            >
-              <Icon name="compare" size={16} /> New comparison
-            </button>
-          ) : undefined
-        }
-      />
-      {!hasResults && !isRestoringProject && (
-        <>
-          <VideoUrlForm
-            content1Url={content1Url}
-            content2Url={content2Url}
-            setContent1Url={setContent1Url}
-            setContent2Url={setContent2Url}
-            onSubmit={handleAnalyzeContent}
-            isSubmitting={isSubmitting}
-          />
-
-        </>
-      )}
-      <div className="analysis-state-region">
-        {isRestoringProject && <Notice>Restoring your comparison...</Notice>}
-        {createdProject && !hasResults && !ingestionStatus && (
-          <Notice>Comparison created. Waiting for processing status...</Notice>
-        )}
-        <IngestionProgressPanel status={ingestionStatus} isPolling={Boolean(activeIngestion)}/>
-        {partialNotice&&<span className="sr-only">{partialNotice}</span>}
-        {error && <Notice tone="error">{error}</Notice>}
-      </div>
-      {hasResults && (
-        <>
-
-
-          <nav className="section-tabs" aria-label="Comparison sections">
-            {[
-              ["overview", "Overview"],
-              ["insights", "Insights"],
-              ["evidence", "Evidence"],
-              ["chat", "Ask AI"],
-            ].map(([id, label]) => id === "chat" ? (
-              <Link key={id} href="/chat">{label}</Link>
-            ) : (
-              <a
-                key={id}
-                href={`#${id}`}
-                aria-current={activeTab === id ? "location" : undefined}
-                onClick={(event) => {
-                  event.preventDefault();
-                  window.history.pushState(null, "", `#${id}`);
-                  setActiveTab(id);
-                  window.dispatchEvent(new HashChangeEvent("hashchange"));
-                }}
-              >
-                {label}
-              </a>
-            ))}
-          </nav>
-          <section
-            id="overview"
-            hidden={activeTab !== "overview"}
-            className="section-panel"
-          >
-            {insightSummary&&<GoalComparisonPanel summary={insightSummary} onChange={activeTab==="overview"?setInsightSummary:undefined} objective="reach"/>}
-            <div className="content-pair">
-              <ContentCard
-                label="Content 1"
-                item={contentItem(projectDetail, "content_1")}
-                isPending={isSubmitting}
-              />
-              <ContentCard
-                label="Content 2"
-                item={contentItem(projectDetail, "content_2")}
-                isPending={isSubmitting}
-              />
-            </div>
-            <ComparisonHighlights summary={insightSummary}/>
-          </section>
-          <section
-            id="insights"
-            hidden={activeTab !== "insights"}
-            className="section-panel"
-          >
-            <CreatorInsightSummaryPanel
-              key={projectDetail?.project_id}
-              projectId={projectDetail?.project_id ?? null}
-              indexReady={indexReady}
-              initialSummary={insightSummary}
-              onSummaryLoaded={setInsightSummary}
-            />
-            {projectDetail&&<AnalysisAllowancePanel projectId={projectDetail.project_id} ready={ingestionStatus?.status==="READY"||ingestionStatus?.status==="PARTIAL_READY"} showResponseCount={false}/>}
-          </section>
-          {activeTab === "evidence" && projectDetail && <section id="evidence" className="section-panel">
-            <EvidenceSystemDetails key={`${projectDetail.project_id}-${indexReady}`} projectId={projectDetail.project_id} contents={projectDetail.content_items}/>
-          </section>}
-
-        </>
-      )}
-    </main>
-  );
-}
-
-function resetProgressSteps(): AnalysisProgressStep[] {
-  return INITIAL_PROGRESS_STEPS.map((step) => ({
-    ...step,
-    status: "pending",
-  }));
-}
-
-function restoredProgressSteps(): AnalysisProgressStep[] {
-  return INITIAL_PROGRESS_STEPS.map((step) => ({
-    ...step,
-    status: "complete",
-  }));
-}
-
-function isTerminalStatus(status: IngestionJobStatus): boolean {
-  return (
-    status === "READY" || status === "PARTIAL_READY" || status === "FAILED"
-  );
-}
-
-function progressStepsForIngestion(
-  status: IngestionJobStatus,
-): AnalysisProgressStep[] {
-  if (status === "READY" || status === "PARTIAL_READY") {
-    return restoredProgressSteps();
-  }
-
-  if (status === "FAILED") {
-    return INITIAL_PROGRESS_STEPS.map((step) => ({
-      ...step,
-      status:
-        step.id === "detect"
-          ? "complete"
-          : step.id === "insights" || step.id === "chat"
-            ? "pending"
-            : "failed",
-    }));
-  }
-
-  const completed = new Set<string>(["detect"]);
-  let runningStep: string | null = status === "PENDING" ? null : "extract";
-
-  if (status === "EXTRACTING_TRANSCRIPT") {
-    completed.add("extract");
-    runningStep = "transcribe";
-  } else if (
-    status === "CHUNKING" ||
-    status === "EMBEDDING" ||
-    status === "INDEXING"
-  ) {
-    completed.add("extract");
-    completed.add("transcribe");
-    runningStep = "index";
-  }
-
-  return INITIAL_PROGRESS_STEPS.map((step) => ({
-    ...step,
-    status: completed.has(step.id)
-      ? "complete"
-      : runningStep !== null && step.id === runningStep
-        ? "running"
-        : "pending",
-  }));
-}
-
-function contentItem(
-  projectDetail: ProjectDetailResponse | null,
-  slot: "content_1" | "content_2",
-) {
-  return (
-    projectDetail?.content_items.find((item) => item.slot === slot) ?? null
-  );
-}
-
-function persistLatestProject(projectId: string) {
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  setActiveProjectId(projectId);
-}
-
-function clearLatestProject() {
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  clearActiveProjectId();
-}
-
-function getErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return "Something went wrong. Please try again.";
+  return <main className="page-container comparison-workspace">
+    <PageHeading eyebrow="Creator workspace" title={results ? "Comparison Result" : "Compare two videos"}
+      description={results ? "Inspect the public metrics, creative signals and supporting evidence." : "Bring two public videos. We'll bring the evidence."}
+      action={projectId && !busy && !intent ? <Link className="button-secondary" href="/analyze?new=1">
+        <Icon name="compare" size={16}/>New comparison</Link> : undefined}/>
+    {!initialized && <Notice>Restoring your comparison…</Notice>}
+    {initialized && !projectId && !intent && <VideoUrlForm content1Url={content1Url} content2Url={content2Url}
+      setContent1Url={setContent1Url} setContent2Url={setContent2Url} onSubmit={()=>void submit()} isSubmitting={busy}/>}
+    <div className="analysis-state-region">
+      {busy && <Notice>Submitting comparison…</Notice>}
+      {submitError && <Notice tone="error">{submitError}</Notice>}
+      {intent?.phase === "creating" && !busy && <Notice>
+        Project creation could not be confirmed. Check <Link href="/workspace">your workspace</Link> for the comparison.
+        The analysis admission was never started from this attempt.
+        {dismissCreation ? <button className="button-secondary" onClick={()=>{
+          saveAdmissionIntent(owner,null);setIntent(null);setDismissCreation(false);setSubmitError("");
+        }}>Clear pending creation</button> : <button className="source-link" onClick={()=>setDismissCreation(true)}>I checked the workspace</button>}
+      </Notice>}
+      {pendingProject && !busy && <Notice>
+        An analysis admission needs verification.
+        {checkedMissing && pendingProject===projectId ? <button className="button-secondary" onClick={()=>void submit(true)}>Retry same admission</button>
+          : <button className="button-secondary" onClick={()=>{
+            if(projectId!==pendingProject) router.push(`/analyze?${new URLSearchParams({project:pendingProject})}`);
+            else setRevision(value=>value+1);
+          }}>Check admission status</button>}
+        {admissionDenied && checkedMissing && pendingProject===projectId && <button className="source-link" onClick={()=>{
+          saveAdmissionIntent(owner,null);setIntent(null);setProjectId(null);setJobId(null);
+          setDetail(null);setInsightSummary(null);setStatusError("");setSubmitError("");
+          clearActiveProjectId();router.replace("/analyze?new=1");
+        }}>Start a different comparison</button>}
+      </Notice>}
+      <IngestionProgressPanel status={status} isPolling={Boolean(jobId && !statusError && !isTerminal(status?.status))}/>
+      {statusError && <Notice tone="error">{statusError} <button className="source-link" onClick={()=>setRevision(value=>value+1)}>Check status</button></Notice>}
+      {historical && !jobId && <Notice>Execution status for this historical attempt is unverified.</Notice>}
+      {resultError && <Notice tone="error">{resultError} <button className="source-link" onClick={()=>setResultRevision(value=>value+1)}>Reload results</button></Notice>}
+      {initialized && projectId && !stored && !resultError && <Notice>Loading stored project data…</Notice>}
+      {stored && !results && <Notice>Public metrics and source evidence are unavailable for this comparison so far.</Notice>}
+      {status && !isTerminal(status.status) && <p className="muted text-sm">Open <Link href="/workspace">Workspace</Link> for available analysis actions.</p>}
+    </div>
+    {results && stored && <>
+      <Notice>{message}</Notice>
+      <nav className="section-tabs" aria-label="Comparison sections">
+        {[["overview","Overview"],["insights","Insights"],["evidence","Evidence"]].map(([id,label])=>
+          <a key={id} href={`#${id}`} aria-current={activeTab===id?"location":undefined}>{label}</a>)}
+        <Link href={`/chat?${new URLSearchParams({project:stored.project_id})}`}>Ask AI</Link>
+      </nav>
+      <section id="overview" className="section-panel" hidden={activeTab!=="overview"}>
+        {insightSummary && <GoalComparisonPanel summary={insightSummary} onChange={activeTab==="overview"?setInsightSummary:undefined} objective="reach"/>}
+        <div className="content-pair">
+          <ContentCard label="Content 1" item={stored.content_items.find(item=>item.slot==="content_1") ?? null} isPending={Boolean(status && !isTerminal(status.status))}/>
+          <ContentCard label="Content 2" item={stored.content_items.find(item=>item.slot==="content_2") ?? null} isPending={Boolean(status && !isTerminal(status.status))}/>
+        </div>
+        <ComparisonHighlights summary={insightSummary}/>
+      </section>
+      <section id="insights" className="section-panel" hidden={activeTab!=="insights"}>
+        {insightSummary ? <CreatorInsightSummaryPanel projectId={stored.project_id} initialSummary={insightSummary}/>
+          : <p className="muted">Insights are currently unavailable.</p>}
+        {!historical && <AnalysisAllowancePanel projectId={stored.project_id} jobId={status?.job_id} ready={completed} showResponseCount={false}/>}
+      </section>
+      {activeTab==="evidence" && <section id="evidence" className="section-panel">
+        <EvidenceSystemDetails key={`${stored.project_id}-${resultRevision}`} projectId={stored.project_id} contents={stored.content_items}/>
+      </section>}
+    </>}
+    {!results && activeTab!=="overview" && projectId && <Link href={`${currentUrl}#overview`}>View comparison status</Link>}
+  </main>;
 }
