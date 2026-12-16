@@ -376,6 +376,51 @@ def verify_execution_races(engine, monkeypatch):
         patch.setattr("app.services.provider_admission.paid_configuration", lambda *_: Decimal(".01"))
         patch.setattr(accounting, "configuration", lambda _: None)
 
+        for competing_worker in (True, False):
+            principal, identity = prepare()
+            live = worker("extraction", identity)
+
+            def record_denial():
+                try:
+                    return run(principal, live, lambda: job_runtime.retry_or_fail_job(
+                        None, job_id=live.job_id, project_id=live.project_id,
+                        exc=accounting.extraction_denial(
+                            409, "Historical source requires review.", "HISTORICAL_EXTRACTION_REVIEW",
+                        ), error_code="INGESTION_FAILED", fallback_message="Background ingestion failed.",
+                    ))
+                except job_runtime.WorkerTaskFailedError as exc:
+                    assert exc.recording_error is None
+                    assert str(exc) == "Historical source requires review. Analysis credit released."
+                    return "recorded"
+
+            def reconcile_credit():
+                return usage_reconciliation.reconcile_failed_reservation(live.reservation_id, owner_user_id=live.user_id)
+
+            first, second = race(record_denial, record_denial if competing_worker else reconcile_credit,
+                                 normalize_rejections=False)
+            if competing_worker:
+                assert (first, second) in [("recorded", Status.FAILED), (Status.FAILED, "recorded")]
+            else:
+                assert first == "recorded"
+                assert second.reason in {"already_closed", "execution_unverified"} and second.credits_released == 0
+            with database() as session:
+                job = session.get(IngestionJob, live.job_id)
+                assert (job.status, job.error_code, job.execution_generation, job.lease_expires_at) == (
+                    "FAILED", "HISTORICAL_EXTRACTION_REVIEW", live.generation + 1, None,
+                )
+                assert job.completed_at is not None
+                assert session.get(Project, live.project_id).status == "failed"
+                assert session.get(DispatchOutbox, live.outbox_id).state == "claimed"
+                assert session.get(AnalysisReservation, live.reservation_id).state == "failed"
+                entitlement = session.get(UserEntitlement, live.user_id)
+                assert (entitlement.reserved, entitlement.consumed) == (0, 0)
+                assert session.scalars(select(ProviderOperation.id).where(
+                    ProviderOperation.reservation_id == live.reservation_id,
+                )).all() == []
+                assert session.scalars(select(UsageEvent.kind).where(
+                    UsageEvent.reference_id == live.reservation_id, UsageEvent.kind.like("analysis_%"),
+                ).order_by(UsageEvent.kind)).all() == ["analysis_failed", "analysis_reserved"]
+
         principal, identity = prepare()
         for phase, stage in (("extraction", "EXTRACTING_METADATA"), ("index", "EMBEDDING")):
             outcomes = race(lambda: worker(phase, identity), lambda: worker(phase, identity))
