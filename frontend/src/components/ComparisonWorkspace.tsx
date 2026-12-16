@@ -62,7 +62,7 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
   const [resultRevision, setResultRevision] = useState(0);
   const [intent, setIntent] = useState<ReturnType<typeof readAdmissionIntent>>(null);
   const [checkedMissing, setCheckedMissing] = useState(false);
-  const [admissionDenied, setAdmissionDenied] = useState(false);
+  const [admissionDenied, setAdmissionDenied] = useState<"historical" | "other" | null>(null);
   const [dismissCreation, setDismissCreation] = useState(false);
   const operation = useRef<AbortController | null>(null);
   const terminal = useRef<IngestionStatusResponse | null>(null);
@@ -117,6 +117,7 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
   }, [projectId, initialized, resultRevision]);
 
   const pendingProject = intent?.phase === "admitting" ? intent.projectId : null;
+  const historicalDenialConfirmed = admissionDenied === "historical" && checkedMissing && pendingProject === projectId;
   useEffect(() => {
     if (!initialized || !projectId || (historical && !jobId) ||
         (terminal.current?.job_id === jobId && terminal.current?.project_id === projectId)) return;
@@ -176,7 +177,7 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
   async function submit(retry = false) {
     if (operation.current || !initialized) return;
     const pending = readAdmissionIntent(owner);
-    if (retry ? pending?.phase !== "admitting" || !pending.projectId || !checkedMissing : pending !== null) return;
+    if (retry ? pending?.phase !== "admitting" || !pending.projectId || !checkedMissing || historicalDenialConfirmed : pending !== null) return;
     const controller = new AbortController();
     const { signal } = controller;
     operation.current = controller;
@@ -185,7 +186,7 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
     setSubmitError("");
     setStatusError("");
     setCheckedMissing(false);
-    setAdmissionDenied(false);
+    setAdmissionDenied(null);
     try {
       if (!admittedProject) {
         const creating = { phase: "creating" as const, projectId: null };
@@ -213,7 +214,10 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
       if (signal.aborted) return;
       setSubmitError(describeApiError(error, "The request outcome could not be confirmed."));
       if (admittedProject) {
-        setAdmissionDenied(error instanceof ApiError && [400,403,422,429].includes(error.status));
+        if (error instanceof ApiError) {
+          if (error.status === 409 && error.code === "HISTORICAL_EXTRACTION_REVIEW") setAdmissionDenied("historical");
+          else if ([400,403,422,429].includes(error.status)) setAdmissionDenied("other");
+        }
         setProjectId(admittedProject);
         setRevision(value=>value+1);
       } else if (!isAmbiguousMutation(error)) {
@@ -257,12 +261,12 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
         }}>Clear pending creation</button> : <button className="source-link" onClick={()=>setDismissCreation(true)}>I checked the workspace</button>}
       </Notice>}
       {pendingProject && !busy && <Notice>
-        An analysis admission needs verification.
-        {checkedMissing && pendingProject===projectId ? <button className="button-secondary" onClick={()=>void submit(true)}>Retry same admission</button>
+        {historicalDenialConfirmed ? "No analysis was started. No analysis credit was reserved." : "An analysis admission needs verification."}
+        {!historicalDenialConfirmed && (checkedMissing && pendingProject===projectId ? <button className="button-secondary" onClick={()=>void submit(true)}>Retry same admission</button>
           : <button className="button-secondary" onClick={()=>{
             if(projectId!==pendingProject) router.push(`/analyze?${new URLSearchParams({project:pendingProject})}`);
             else setRevision(value=>value+1);
-          }}>Check admission status</button>}
+          }}>Check admission status</button>)}
         {admissionDenied && checkedMissing && pendingProject===projectId && <button className="source-link" onClick={()=>{
           saveAdmissionIntent(owner,null);setIntent(null);setProjectId(null);setJobId(null);
           setDetail(null);setInsightSummary(null);setStatusError("");setSubmitError("");
@@ -270,7 +274,7 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
         }}>Start a different comparison</button>}
       </Notice>}
       <IngestionProgressPanel status={status} isPolling={Boolean(jobId && !statusError && !isTerminal(status?.status))}/>
-      {statusError && <Notice tone="error">{statusError} <button className="source-link" onClick={()=>setRevision(value=>value+1)}>Check status</button></Notice>}
+      {statusError && !historicalDenialConfirmed && <Notice tone="error">{statusError} <button className="source-link" onClick={()=>setRevision(value=>value+1)}>Check status</button></Notice>}
       {historical && !jobId && <Notice>Execution status for this historical attempt is unverified.</Notice>}
       {resultError && <Notice tone="error">{resultError} <button className="source-link" onClick={()=>setResultRevision(value=>value+1)}>Reload results</button></Notice>}
       {initialized && projectId && !stored && !resultError && <Notice>Loading stored project data…</Notice>}

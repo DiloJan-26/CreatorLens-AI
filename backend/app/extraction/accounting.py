@@ -32,6 +32,28 @@ def extraction_denial(status, message, code):
                                 response_received=False)
 
 
+def historical_source_blocked(session, user_id, key, *, reservation_id=None):
+    # Recreating a project cannot erase unknown/failed billing or buy free retries.
+    query = select(ProviderOperation.id).join(
+        AnalysisReservation, AnalysisReservation.id == ProviderOperation.reservation_id,
+    ).where(
+        ProviderOperation.user_id == user_id,
+        ProviderOperation.provider_details["source_key"].as_string() == key,
+        ProviderOperation.state != "safe_failure",
+        AnalysisReservation.state != "completed",
+    )
+    if reservation_id is not None:
+        query = query.where(ProviderOperation.reservation_id != reservation_id)
+    return session.scalar(query.limit(1)) is not None
+
+
+def historical_source_denial():
+    return extraction_denial(
+        409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.",
+        "HISTORICAL_EXTRACTION_REVIEW",
+    )
+
+
 def admit(session, principal, project_id, slot, url, platform, operation, *, settings=None, rate=True):
     if platform not in SUPPORTED_PLATFORMS:
         raise extraction_denial(403, "Unsupported extraction platform.", "UNSUPPORTED_OPERATION")
@@ -66,10 +88,8 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
     if in_flight >= settings.extraction_max_concurrent_operations:
         raise extraction_denial(409, "Approved extraction concurrency bound reached.", "EXTRACTION_CONCURRENCY_LIMIT")
     key = source_key(principal.user_id, normalized)
-    # Recreating a project cannot erase unknown/failed billing or buy free retries.
-    historical = session.scalars(select(ProviderOperation).where(ProviderOperation.user_id == principal.user_id, ProviderOperation.reservation_id != reservation.id, ProviderOperation.provider_details["source_key"].as_string() == key)).all()
-    if any(op.state != "safe_failure" and session.get(AnalysisReservation, op.reservation_id).state != "completed" for op in historical):
-        raise extraction_denial(409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.", "HISTORICAL_EXTRACTION_REVIEW")
+    if historical_source_blocked(session, principal.user_id, key, reservation_id=reservation.id):
+        raise historical_source_denial()
     # Provider account allowance is enforced by Supadata. Keep durable attempts
     # and conservative USD reservations; do not invent a prepaid credit balance.
     from app.extraction.policy import observed_price

@@ -250,15 +250,22 @@ def test_incident_archive_restore_and_operator_resolution(db_session, incident, 
     assert operation.provider_details["response_status"] == 200
     assert operation.provider_details["actual_billed_cost_usd"] is None
     assert before == (operation.provider_details, _budgets(db_session), db_session.scalars(select(UsageEvent.id)).all())
-    next_project = project(db_session, current_principal.get())
-    next_row = db_session.get(Project, next_project)
-    next_row.content_1_url, next_row.content_2_url = URL, OTHER
+    restricted_project = project(db_session, current_principal.get())
+    restricted_row = db_session.get(Project, restricted_project)
+    restricted_row.content_1_url, restricted_row.content_2_url = URL, OTHER
     monkeypatch.setattr(admitted_ingestion, "database_session", transactions)
     monkeypatch.setattr(admitted_ingestion, "paid_configuration", lambda *_: None)
     monkeypatch.setattr(admitted_ingestion, "enforce_rate", lambda *_: None)
     monkeypatch.setattr(admitted_ingestion, "maintain_owner", lambda **_: None)
     publications = []
     monkeypatch.setattr("app.workers.dispatch_outbox.dispatch", lambda *, only_id: publications.append(only_id))
+    with pytest.raises(HTTPException) as blocked:
+        admitted_ingestion.start(restricted_project, "restricted-project")
+    assert blocked.value.failure.code == "HISTORICAL_EXTRACTION_REVIEW"
+    assert publications == []
+    assert account_usage.balance(db_session, owner) == dict(granted=5, completed=0, reserved=1, available=4)
+
+    next_project = project(db_session, current_principal.get())
     admitted = admitted_ingestion.start(next_project, "next-project")
     assert admitted.status == Status.PENDING and publications == [admitted.job_id]
     assert db_session.get(DispatchOutbox, admitted.job_id).state == "pending"

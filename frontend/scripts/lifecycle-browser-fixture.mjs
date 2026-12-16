@@ -22,6 +22,7 @@ const cancellable=makeAnalysis("working","reservation-working","job-working","PE
 const calls=[];
 let cancellationMode="",refreshFailure=false,archiveFailure=false,statusReads=0,submitted=false,available=4;
 let owner="owner",releaseCancellation;
+let blockAdmission=false, releaseBlockedStatus;
 const authListeners=new Set();
 const account=()=>({
   id:owner, display_name:owner==="owner"?"Owner":"Second owner", plan:"free", role:"user", email:null,
@@ -57,7 +58,7 @@ window.fetch=async(input,init)=>{
   if(path==="/api/account/refresh")return refreshFailure
     ? response({detail:"Verification busy",code:"AUTH_VERIFICATION_UNAVAILABLE",reference:"refresh-reference"},503)
     : response(account());
-  if(path==="/api/projects"&&method==="POST")return response({project_id:"submitted",status:"created"},201);
+  if(path==="/api/projects"&&method==="POST")return response({project_id:blockAdmission?"blocked":"submitted",status:"created"},201);
   if(path==="/api/projects"){
     if(owner!=="owner")return response({projects:[]});
     const mode=url.searchParams.get("visibility"),offset=Number(url.searchParams.get("offset"));
@@ -83,6 +84,12 @@ window.fetch=async(input,init)=>{
     return response({...cancellable,credit_disposition:"released",cancellation_applied:true,financial_state_verified:false});
   }
   if(path.endsWith("/submitted/ingest")){submitted=true;throw new TypeError("Synthetic admission response lost");}
+  if(path.endsWith("/blocked/ingest"))return response({detail:"Previous extraction of this source requires reconciliation.",
+    code:"HISTORICAL_EXTRACTION_REVIEW",reference:"historical-admission-reference"},409);
+  if(path.endsWith("/blocked/status")){
+    await new Promise(resolve=>{releaseBlockedStatus=resolve;});
+    return response({detail:"Ingestion job not found."},404);
+  }
   if(path.endsWith("/working/status")||path.endsWith("/submitted/status")){
     statusReads++;
     const isWorking=path.includes("/working/");
@@ -227,8 +234,27 @@ async function main() {
   check(!text().includes("Current evidence index verified"),"Unknown index shown as ready");
   check(document.querySelector("textarea")&&!document.querySelector("textarea").disabled,"Canonical questions unavailable");
 
+  blockAdmission=true;
+  available=4;
+  route("/analyze?new=1",ComparisonWorkspace);
+  await until(()=>document.querySelector("#content-url-1"),"Blocked comparison form missing");
+  input(1,"https://youtu.be/blocked-example");
+  input(2,"https://youtu.be/example-two");
+  await delay(10);
+  document.querySelector("form").requestSubmit();
+  await until(()=>releaseBlockedStatus&&text().includes("HISTORICAL_EXTRACTION_REVIEW"),"Structured historical denial missing");
+  check(!button("Start a different comparison")&&text().includes("An analysis admission needs verification"),
+    "Historical denial resolved before the status lookup");
+  releaseBlockedStatus();
+  await until(()=>text().includes("No analysis credit was reserved.")&&button("Start a different comparison"),
+    "Verified historical denial left a pending admission");
+  check(!button("Retry same admission")&&!text().includes("Analysis interrupted")&&
+    !text().includes("Queued")&&count("POST","/api/projects/blocked/ingest")===1,"Rejected admission started or replayed work");
+  await click("Start a different comparison");
+  check(sessionStorage.getItem(admissionKey)===null,"Confirmed rejection left a pending intent");
   route("/workspace",AccountWorkspace);
   await until(()=>text().includes("incident-one"),"The verified owner's card did not reload");
+  check(tileValue("Available")==="4"&&tileValue("In progress")==="0","Historical denial changed the workspace balance");
   owner="second-owner";
   for(const listener of authListeners)listener("SIGNED_IN",identity());
   await until(()=>text().includes("Welcome, Second owner"),"Replacement identity was not restored");

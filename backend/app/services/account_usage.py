@@ -59,17 +59,34 @@ def reservation_disposition(reservation, status):
     }
 
 
-def reserve(session,principal,project_id,idempotency_key):
+def validate_idempotency_key(idempotency_key):
     if not idempotency_key or not 8 <= len(idempotency_key) <= 128:
         raise HTTPException(422,"An 8-128 character Idempotency-Key is required.")
+
+
+def _analysis_fingerprint(project):
+    return sha256(f"{project.id}\n{project.content_1_url}\n{project.content_2_url}".encode()).hexdigest()
+
+
+def existing_reservation(session, user_id, project, idempotency_key):
+    existing = session.scalar(select(AnalysisReservation).where(
+        AnalysisReservation.user_id == user_id, AnalysisReservation.idempotency_key == idempotency_key,
+    ))
+    if existing is not None and existing.fingerprint != _analysis_fingerprint(project):
+        raise HTTPException(409, "Idempotency key belongs to a different analysis.")
+    return existing
+
+
+def reserve(session,principal,project_id,idempotency_key,*,validate_new=None):
+    validate_idempotency_key(idempotency_key)
     project=owned_project(session,project_id,principal)
     entitlement=lock_entitlement(session, principal.user_id)
     if not entitlement: raise HTTPException(403,"No entitlement.")
-    fingerprint=sha256((project.id+"\n"+project.content_1_url+"\n"+project.content_2_url).encode()).hexdigest()
-    existing=session.scalar(select(AnalysisReservation).where(AnalysisReservation.user_id==principal.user_id,AnalysisReservation.idempotency_key==idempotency_key))
-    if existing:
-        if existing.fingerprint != fingerprint: raise HTTPException(409,"Idempotency key belongs to a different analysis.")
+    existing = existing_reservation(session, principal.user_id, project, idempotency_key)
+    if existing is not None:
         return existing,False
+    if validate_new is not None:
+        validate_new(project)
     from app.core.config import get_settings
     held = reservation_executions(session, principal.user_id, held_only=True)
     counts = execution_counts(held)
@@ -79,7 +96,7 @@ def reserve(session,principal,project_id,idempotency_key):
     if entitlement.consumed+entitlement.reserved >= entitlement.granted:
         raise HTTPException(403,{"code":"analysis_limit_reached","message":"Free analysis limit reached"})
     entitlement.reserved+=1
-    reservation=AnalysisReservation(id=str(uuid4()),user_id=principal.user_id,project_id=project_id,idempotency_key=idempotency_key,fingerprint=fingerprint,state="reserved")
+    reservation=AnalysisReservation(id=str(uuid4()),user_id=principal.user_id,project_id=project_id,idempotency_key=idempotency_key,fingerprint=_analysis_fingerprint(project),state="reserved")
     session.add(reservation);session.flush()
     event(session,principal.user_id,"analysis_reserved",reservation.id)
     return reservation,True
