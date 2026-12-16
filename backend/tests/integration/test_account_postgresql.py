@@ -113,6 +113,8 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
                 assert len(session.scalars(select(UsageEvent).where(UsageEvent.user_id==principal.user_id,UsageEvent.kind=="lifetime_grant")).all())==1
             _verify_extraction_admission_race(scoped,principal,project,monkeypatch)
             _verify_historical_source_admission_race(scoped, monkeypatch)
+            from tests.integration.test_source_recovery import verify_source_recovery_races
+            verify_source_recovery_races(scoped, monkeypatch)
             _verify_configured_grants_and_parallel_admission(scoped,monkeypatch)
             _verify_automatic_completion_race(scoped,monkeypatch)
             _verify_conflicting_terminal_transitions(scoped,monkeypatch)

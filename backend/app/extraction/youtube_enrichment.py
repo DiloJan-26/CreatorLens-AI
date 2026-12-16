@@ -18,6 +18,9 @@ def enrich(project_id, canonical_url, info, settings):
     execution = require_execution("provider_enrichment", "extraction")
     if execution.project_id != project_id:
         reject("EXECUTION_OWNERSHIP_MISMATCH", "provider_enrichment", execution)
+    from app.extraction.policy import source_key
+    from app.services.source_recovery import uses_recovery
+
     from app.extraction.bounded_provider import public_count
     video_id=parse_qs(urlsplit(canonical_url).query).get('v',[None])[0]
     if not video_id:return info,{}
@@ -42,6 +45,9 @@ def enrich(project_id, canonical_url, info, settings):
                 result=json.loads(body)
                 return result.get('items',[]) if isinstance(result,dict) else []
     try:
+        with database_session() as session:
+            if uses_recovery(session, principal.user_id, execution.reservation_id, source_key(principal.user_id, canonical_url)):
+                return info, {}
         records=call('videos',dict(part='snippet,statistics',id=video_id))
         row=next((r for r in records if r.get('id')==video_id),None)
         if not row:return info,{}

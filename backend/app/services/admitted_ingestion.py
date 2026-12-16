@@ -15,6 +15,7 @@ from app.services.execution_authority import initialize_deadlines
 from app.services.maintenance import maintain_owner
 from app.services.project_service import has_reusable_extraction
 from app.services.provider_admission import paid_configuration
+from app.services.source_recovery import available_grant, bind_grant
 from app.schemas.ingestion import IngestionStartResponse, IngestionJobStatus
 
 
@@ -28,11 +29,21 @@ def _validate_sources(session, project, user_id, settings):
             canonical = input_url(getattr(project, slot + "_url"), platform, settings)
         except (ExtractionSafetyError, ValueError):
             raise HTTPException(422, "Use a canonical public video URL. For Facebook, copy the Reel, watch or page video URL instead of a shortened share link.") from None
-        sources.append((platform, canonical))
-    for platform, canonical in sources:
-        if (historical_source_blocked(session, user_id, source_key(user_id, canonical))
-                and not has_reusable_extraction(session, canonical, platform, settings)):
+        sources.append((slot, platform, canonical))
+    grants = {}
+    for slot, platform, canonical in sources:
+        key = source_key(user_id, canonical)
+        if (not historical_source_blocked(session, user_id, key)
+                or has_reusable_extraction(session, canonical, platform, settings)):
+            continue
+        # A paid recovery covers one slot only. Duplicate aliases can still use the cache.
+        if sources[0][2] == sources[1][2]:
             raise historical_source_denial()
+        grant = available_grant(session, user_id, key, settings)
+        if grant is None:
+            raise historical_source_denial()
+        grants[slot] = grant
+    return grants
 
 
 def _admission_response(session, project_id, reservation):
@@ -67,10 +78,14 @@ def start(project_id, key):
         # Maintenance can touch the broker. Release preflight locks before running it.
         maintain_owner(admission=True)
         with database_session() as session:
+            grants = {}
+
+            def validate_new(project):
+                grants.update(_validate_sources(session, project, principal.user_id, settings))
+
             # Recheck both the key and source eligibility under the entitlement lock.
             reservation, created = reserve(
-                session, principal, project_id, key,
-                validate_new=lambda project: _validate_sources(session, project, principal.user_id, settings),
+                session, principal, project_id, key, validate_new=validate_new,
             )
             if created:
                 jobs = JobRepository(session)
@@ -78,6 +93,8 @@ def start(project_id, key):
                 initialize_deadlines(session, job, settings)
                 reservation.job_id = job.id
                 jobs.set_task_id(job.id, job.id)
+                for slot, grant in grants.items():
+                    bind_grant(session, reservation, slot, grant)
                 session.add(DispatchOutbox(id=job.id, reservation_id=reservation.id,
                                            task_name="creatorlens.ingest_project", argument=job.id, state="pending"))
             response = _admission_response(session, project_id, reservation)
