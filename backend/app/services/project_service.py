@@ -307,15 +307,8 @@ def _extract_and_store_platform(
 ) -> str:
     normalized_url = _normalized_cache_url(url)
     extraction_result = None if refresh_evidence else _cached_extraction_result(normalized_url)
-    if extraction_result is not None:
-        from app.extraction.bounded_provider import compatible_cache
-        from app.extraction.policy import ExtractionSafetyError
-        try:
-            compatible = compatible_cache(extraction_result, get_settings())
-        except ExtractionSafetyError:
-            compatible = False
-        if not compatible or extraction_result.metadata.platform != platform:
-            extraction_result = None
+    if extraction_result is not None and not _compatible_cached_extraction(extraction_result, platform, get_settings()):
+        extraction_result = None
     cached_result_used = extraction_result is not None
 
     if extraction_result is not None:
@@ -430,23 +423,54 @@ def _cached_extraction_result(
 ) -> VideoExtractionResult | None:
     if normalized_url is None:
         return None
-    cached = get_cached_extraction(normalized_url)
+    return _validate_cached_extraction(
+        get_cached_extraction(normalized_url), normalized_url, get_settings(),
+        require_source_identity=current_execution.get() is not None,
+    )
+
+
+def has_reusable_extraction(session, normalized_url: str, platform: str, settings) -> bool:
+    """Check owned SQL evidence with the same validation used by bounded extraction."""
+    from app.core.access import require_principal
+    from app.db.repositories.storage_repository import read_cached_extraction
+
+    require_principal()
+    result = _validate_cached_extraction(
+        read_cached_extraction(session, normalized_url), normalized_url, settings, require_source_identity=True,
+    )
+    return _compatible_cached_extraction(result, platform, settings)
+
+
+def _compatible_cached_extraction(result, platform: str, settings) -> bool:
+    from app.extraction.bounded_provider import compatible_cache
+    from app.extraction.policy import ExtractionSafetyError
+
+    if result is None or result.metadata.platform != platform:
+        return False
+    try:
+        return compatible_cache(result, settings)
+    except ExtractionSafetyError:
+        return False
+
+
+def _validate_cached_extraction(cached, normalized_url, settings, *, require_source_identity):
     if cached is None:
         return None
     try:
-        captured = (cached.get("metadata", {}).get("transcript_evidence") or {}).get("extracted_at") or cached.get("captured_at")
+        metadata = VideoMetadata.model_validate(cached["metadata"])
+        stored_evidence = metadata.transcript_evidence
+        captured = stored_evidence.get("extracted_at") or cached.get("captured_at")
         if captured:
             captured_time = datetime.fromisoformat(str(captured).replace("Z", "+00:00"))
             if captured_time.tzinfo is None:
                 captured_time = captured_time.replace(tzinfo=UTC)
             age = (datetime.now(UTC) - captured_time).total_seconds()
-            if age < 0 or age > get_settings().evidence_cache_max_age_seconds:
+            if age < 0 or age > settings.evidence_cache_max_age_seconds:
                 return None
-        stored_evidence = cached.get("metadata", {}).get("transcript_evidence") or {}
         if stored_evidence.get("status") in {"invalid", "unavailable"}:
             return None
         result = VideoExtractionResult(
-            metadata=VideoMetadata.model_validate(cached["metadata"]),
+            metadata=metadata,
             transcript_segments=[
                 {
                     "segment_index": segment["segment_index"],
@@ -475,7 +499,7 @@ def _cached_extraction_result(
             )
             return None
         result = validate_extraction(result)
-        if current_execution.get() is not None and (
+        if require_source_identity and (
             cached.get("normalized_url") != normalized_url
             or _normalized_cache_url(result.metadata.url) != normalized_url
             or (stored_evidence and stored_evidence.get("revision") != result.metadata.transcript_evidence["revision"])

@@ -186,24 +186,27 @@ def persist_extraction_slot(
 
 def get_cached_extraction(normalized_url: str) -> dict[str, Any] | None:
     with database_session() as session:
-        content_repo = ContentItemRepository(session)
-        item = content_repo.find_reusable_by_normalized_url(normalized_url)
-        if item is None:
-            return None
-        snapshot = MetadataRepository(session).latest_for_item(item.id)
-        if snapshot is None or not isinstance(snapshot.raw_payload, dict):
-            return None
-        return {
-            "source_project_id": item.project_id,
-            "content_item_id": item.id,
-            "normalized_url": item.normalized_url,
-            "content_hash": item.content_hash,
-            "metadata_hash": item.metadata_hash,
-            "transcript_hash": item.transcript_hash,
-            "captured_at": snapshot.captured_at.isoformat(),
-            "metadata": dict(snapshot.raw_payload),
-            "segments": TranscriptRepository(session).list_for_content_item(item.id),
-        }
+        return read_cached_extraction(session, normalized_url)
+
+
+def read_cached_extraction(session, normalized_url: str) -> dict[str, Any] | None:
+    item = ContentItemRepository(session).find_reusable_by_normalized_url(normalized_url)
+    if item is None:
+        return None
+    snapshot = MetadataRepository(session).latest_for_item(item.id)
+    if snapshot is None or not isinstance(snapshot.raw_payload, dict):
+        return None
+    return {
+        "source_project_id": item.project_id,
+        "content_item_id": item.id,
+        "normalized_url": item.normalized_url,
+        "content_hash": item.content_hash,
+        "metadata_hash": item.metadata_hash,
+        "transcript_hash": item.transcript_hash,
+        "captured_at": snapshot.captured_at.isoformat(),
+        "metadata": dict(snapshot.raw_payload),
+        "segments": TranscriptRepository(session).list_for_content_item(item.id),
+    }
 
 
 def update_content_cache_identity(

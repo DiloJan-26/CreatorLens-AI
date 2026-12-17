@@ -112,6 +112,9 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
                 assert len(session.scalars(select(AnalysisReservation).where(AnalysisReservation.user_id==principal.user_id)).all())==1
                 assert len(session.scalars(select(UsageEvent).where(UsageEvent.user_id==principal.user_id,UsageEvent.kind=="lifetime_grant")).all())==1
             _verify_extraction_admission_race(scoped,principal,project,monkeypatch)
+            _verify_historical_source_admission_race(scoped, monkeypatch)
+            from tests.integration.test_source_recovery import verify_source_recovery_races
+            verify_source_recovery_races(scoped, monkeypatch)
             _verify_configured_grants_and_parallel_admission(scoped,monkeypatch)
             _verify_automatic_completion_race(scoped,monkeypatch)
             _verify_conflicting_terminal_transitions(scoped,monkeypatch)
@@ -129,6 +132,74 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
         assert schema.startswith("account_test_") and len(schema)==45
         with engine.begin() as connection:connection.execute(text("DROP SCHEMA "+schema+" CASCADE"))
         engine.dispose()
+
+
+def _verify_historical_source_admission_race(engine, monkeypatch):
+    from contextlib import contextmanager
+    from app.db.models.account import AnalysisReservation, DispatchOutbox, ProviderOperation
+    from app.db.models.ingestion_job import IngestionJob
+    from app.services import admitted_ingestion
+    from app.services.account_usage import balance
+    from app.workers import dispatch_outbox
+    from tests.integration.execution_race_cases import extraction_capacity_rows
+    from tests.integration.test_historical_source_admission import (
+        ALIAS, KEY, budget_totals, draft, historical_operation, owner_scope, project_rows,
+    )
+    from tests.unit.test_account_entitlements import account
+    from tests.unit.test_bounded_extraction import settings
+
+    @contextmanager
+    def database():
+        with Session(engine) as session, session.begin():
+            yield session
+
+    config = settings()
+    with database() as session:
+        original_capacity = extraction_capacity_rows(session)
+        restricted_owner, other_owner = account(session), account(session)
+        historical_operation(session, restricted_owner, config)
+        restricted, allowed = draft(session, restricted_owner, ALIAS), draft(session, other_owner, ALIAS)
+        original_budgets = budget_totals(session)
+
+    def attempt(owner, project_id, barrier):
+        barrier.wait(timeout=10)
+        with owner_scope(owner):
+            try:
+                return admitted_ingestion.start(project_id, KEY)
+            except HTTPException as exc:
+                return exc
+
+    publications = []
+    with monkeypatch.context() as patch:
+        patch.setattr(admitted_ingestion, "database_session", database)
+        patch.setattr(admitted_ingestion, "get_settings", lambda: config)
+        patch.setattr(admitted_ingestion, "enforce_rate", lambda *_: None)
+        patch.setattr(admitted_ingestion, "maintain_owner", lambda **_: None)
+        patch.setattr(dispatch_outbox, "dispatch", lambda *, only_id: publications.append(only_id))
+        barrier = Barrier(3)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            denied = pool.submit(attempt, restricted_owner, restricted, barrier)
+            left = pool.submit(attempt, other_owner, allowed, barrier)
+            right = pool.submit(attempt, other_owner, allowed, barrier)
+            rejection, first, replay = denied.result(), left.result(), right.result()
+        assert rejection.status_code == 409 and rejection.failure.code == "HISTORICAL_EXTRACTION_REVIEW"
+        assert first.job_id == replay.job_id and first.project_id == replay.project_id == allowed
+        assert publications == [first.job_id, first.job_id]
+        with owner_scope(other_owner), pytest.raises(HTTPException, match="already active"):
+            admitted_ingestion.start(allowed, "distinct-admission-key")
+
+    with database() as session:
+        for model in (AnalysisReservation, IngestionJob, ProviderOperation):
+            assert project_rows(session, model, restricted) == []
+        reservation, = project_rows(session, AnalysisReservation, allowed)
+        job, = project_rows(session, IngestionJob, allowed)
+        assert (reservation.job_id, job.id, job.status) == (first.job_id, first.job_id, "PENDING")
+        assert session.scalars(select(DispatchOutbox.reservation_id).where(DispatchOutbox.argument == job.id)).all() == [reservation.id]
+        assert project_rows(session, ProviderOperation, allowed) == []
+        assert balance(session, restricted_owner.user_id)["reserved"] == 1
+        assert balance(session, other_owner.user_id)["reserved"] == 1
+        assert budget_totals(session) == original_budgets
+        assert extraction_capacity_rows(session) == original_capacity
 
 
 def _verify_extraction_admission_race(engine,principal,project_id,monkeypatch):

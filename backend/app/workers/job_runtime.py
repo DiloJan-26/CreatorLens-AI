@@ -25,12 +25,14 @@ from app.services.account_usage import (
     complete_reserved_analysis, lock_entitlement, lock_job_reservation, settle,
 )
 from app.services.execution_authority import (
-    ExecutionRejected, _utc, check_live_deadline, current_execution, database_now, fence, lock_execution_project, reject, require_execution,
+    ExecutionRejected, _utc, check_live_deadline, current_execution, database_now, end_execution, fence,
+    lock_execution_project, reject, require_execution,
     validate_locked_execution,
 )
 
 
 logger = logging.getLogger(__name__)
+HISTORICAL_EXTRACTION_REVIEW = "HISTORICAL_EXTRACTION_REVIEW"
 
 
 class WorkerTaskFailedError(RuntimeError):
@@ -151,6 +153,23 @@ def complete_indexed_job(job_id: str, project_id: str, target: IngestionJobStatu
         raise
 
 
+def _verified_historical_no_dispatch(session, claim, reservation, failure: Failure) -> bool:
+    if (failure.code != HISTORICAL_EXTRACTION_REVIEW or failure.subsystem != "extraction"
+            or failure.stage != "provider_admission" or failure.status != 409
+            or failure.dispatch != "not_sent" or failure.response_received is not False
+            or failure.outcome is not None or failure.reconciliation is True
+            or failure.provider_operation_id is not None or failure.provider_status is not None
+            or claim is None or claim.phase != "extraction" or reservation.state != "processing"):
+        return False
+    # The locked claim already verifies its claimed outbox. Extraction cannot
+    # have handed off to indexing, and no slot may have admitted a provider operation.
+    return (session.scalar(select(DispatchOutbox.id).where(
+        DispatchOutbox.reservation_id == reservation.id, DispatchOutbox.id != claim.outbox_id,
+    ).limit(1)) is None and session.scalar(select(ProviderOperation.id).where(
+        ProviderOperation.reservation_id == reservation.id,
+    ).limit(1)) is None)
+
+
 def retry_or_fail_job(
     task: Task,
     *,
@@ -182,17 +201,24 @@ def retry_or_fail_job(
             reservation_id = reservation.id
             if reservation.state not in ACTIVE_STATES:
                 _identity_conflict(job_id, project_id, reservation.id)
-            if error_code == "INDEXING_FAILED" and current_execution.get() is not None:
+            claim = current_execution.get()
+            if error_code == "INDEXING_FAILED" and claim is not None:
                 require_execution("index_interruption", "index")
                 JobRepository(session).record_retry(
                     job_id, retry_count=job.retry_count, error_code=failure.code, error_message=safe_message,
                 )
                 job.lease_expires_at = min(database_now(session), _utc(job.execution_deadline_at))
                 message = f"{safe_message} Indexing requires local recovery."
-            elif isinstance(exc, ExtractionSafetyError) and not session.scalar(select(ProviderOperation.id).where(
-                ProviderOperation.reservation_id == reservation.id,
-                ProviderOperation.state.in_(["admitted", "running", "needs_reconciliation"]),
-            )):
+            elif _verified_historical_no_dispatch(session, claim, reservation, failure):
+                end_execution(session, job, claim, failure.code, message=safe_message)
+                ProjectRepository(session).update_status(project_id, "failed")
+                settle(session, reservation.id, "failed", verified_no_active_work=True)
+                message = f"{safe_message} Analysis credit released."
+            elif (failure.code != HISTORICAL_EXTRACTION_REVIEW and isinstance(exc, ExtractionSafetyError)
+                  and not session.scalar(select(ProviderOperation.id).where(
+                      ProviderOperation.reservation_id == reservation.id,
+                      ProviderOperation.state.in_(["admitted", "running", "needs_reconciliation"]),
+                  ))):
                 known_code = failure.code if failure.code != error_code else "EXTRACTION_UNAVAILABLE"
                 known_message = (safe_message if known_code != "EXTRACTION_UNAVAILABLE"
                                  else "Bounded extraction did not provide usable evidence; no provider work remains active.")

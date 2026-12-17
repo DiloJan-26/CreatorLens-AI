@@ -8,8 +8,10 @@ import warnings
 
 from fastapi import HTTPException
 
+from app.core.config import get_settings
 from app.db.session import maintenance_sql_limits
 from app.services import operator_credit as credit
+from app.services import source_recovery as sources
 from app.services import vector_maintenance as vectors
 from app.services.operator_access import Operator, OperatorDenied, diagnostic
 
@@ -22,17 +24,22 @@ class _OperatorParser(argparse.ArgumentParser):
 def _parser():
     parser = _OperatorParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("credit-preview", "credit-apply", "vector-preview", "vector-apply"):
+    for name in ("credit-preview", "credit-apply", "vector-preview", "vector-apply", "source-preview", "source-apply"):
         command = commands.add_parser(name)
         command.add_argument("--owner", required=True)
         if name.startswith("credit"):
             command.add_argument("--reservation", required=True)
+        elif name.startswith("source"):
+            command.add_argument("--project", required=True)
+            command.add_argument("--slot", required=True, choices=("content_1", "content_2"))
         else:
             command.add_argument("--project", required=True)
             command.add_argument("--job", required=True)
             command.add_argument("--generation", required=True, type=int)
             command.add_argument("--namespace", required=True)
-        if name.endswith("apply"):
+        if name == "source-apply":
+            command.add_argument("--confirm", required=True, choices=[sources.ACTION])
+        elif name.endswith("apply"):
             command.add_argument("--preview", required=True)
             command.add_argument("--confirm", required=True,
                                  choices=[credit.ACTION if name.startswith("credit") else vectors.ACTION])
@@ -52,6 +59,8 @@ def main(argv=None):
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             bearer = getpass.getpass("Verified administrator access token: ")
+            if args.command == "source-apply":
+                preview = getpass.getpass("Signed source recovery preview: ")
         with maintenance_sql_limits():
             operator = Operator.authenticate(bearer)
             if args.command == "credit-preview":
@@ -59,6 +68,11 @@ def main(argv=None):
             elif args.command == "credit-apply":
                 result = credit.apply_credit(operator, args.reservation, args.owner, args.preview,
                                              action=args.resolution, confirmation=args.confirm, reason=args.reason)
+            elif args.command == "source-preview":
+                result = sources.preview_source(operator, args.owner, args.project, args.slot, get_settings())
+            elif args.command == "source-apply":
+                result = sources.apply_source(operator, args.owner, args.project, args.slot, preview,
+                                              confirmation=args.confirm, settings=get_settings())
             else:
                 scope = (args.owner, args.project, args.job, args.generation, args.namespace)
                 if args.command == "vector-preview":

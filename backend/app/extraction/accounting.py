@@ -32,6 +32,33 @@ def extraction_denial(status, message, code):
                                 response_received=False)
 
 
+def historical_source_query(user_id, key, *, reservation_id=None, blocking_only=True):
+    query = select(ProviderOperation, AnalysisReservation).join(
+        AnalysisReservation, AnalysisReservation.id == ProviderOperation.reservation_id,
+    ).where(
+        ProviderOperation.user_id == user_id,
+        ProviderOperation.provider_details["source_key"].as_string() == key,
+    )
+    if reservation_id is not None:
+        query = query.where(ProviderOperation.reservation_id != reservation_id)
+    if blocking_only:
+        query = query.where(ProviderOperation.state != "safe_failure", AnalysisReservation.state != "completed")
+    return query
+
+
+def historical_source_blocked(session, user_id, key, *, reservation_id=None):
+    # Recreating a project cannot erase unknown/failed billing or buy free retries.
+    query = historical_source_query(user_id, key, reservation_id=reservation_id)
+    return session.scalar(query.with_only_columns(ProviderOperation.id).limit(1)) is not None
+
+
+def historical_source_denial():
+    return extraction_denial(
+        409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.",
+        "HISTORICAL_EXTRACTION_REVIEW",
+    )
+
+
 def admit(session, principal, project_id, slot, url, platform, operation, *, settings=None, rate=True):
     if platform not in SUPPORTED_PLATFORMS:
         raise extraction_denial(403, "Unsupported extraction platform.", "UNSUPPORTED_OPERATION")
@@ -66,10 +93,8 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
     if in_flight >= settings.extraction_max_concurrent_operations:
         raise extraction_denial(409, "Approved extraction concurrency bound reached.", "EXTRACTION_CONCURRENCY_LIMIT")
     key = source_key(principal.user_id, normalized)
-    # Recreating a project cannot erase unknown/failed billing or buy free retries.
-    historical = session.scalars(select(ProviderOperation).where(ProviderOperation.user_id == principal.user_id, ProviderOperation.reservation_id != reservation.id, ProviderOperation.provider_details["source_key"].as_string() == key)).all()
-    if any(op.state != "safe_failure" and session.get(AnalysisReservation, op.reservation_id).state != "completed" for op in historical):
-        raise extraction_denial(409, "Previous extraction of this source requires reconciliation; project recreation cannot reset it.", "HISTORICAL_EXTRACTION_REVIEW")
+    from app.services.source_recovery import authorize_operation
+    recovery_id = authorize_operation(session, execution, slot, key, settings)
     # Provider account allowance is enforced by Supadata. Keep durable attempts
     # and conservative USD reservations; do not invent a prepaid credit balance.
     from app.extraction.policy import observed_price
@@ -91,6 +116,8 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
                    actual_billed_cost_usd=None, reported_usage=None, estimated_quantity=1,
                    cost_status="bounded_prepaid_estimate" if price else "pricing_unavailable",
                    settlement="reserved", provider_request_id=None, execution_generation=execution.generation)
+    if recovery_id is not None:
+        details["source_recovery_authorization_id"] = recovery_id
     row = ProviderOperation(id=str(uuid4()), reservation_id=reservation.id, project_id=project_id,
                             user_id=principal.user_id, kind=kind, slot=slot, attempt=attempt,
                             state="admitted", ceiling_usd=ceiling, operation_key=operation_key,
@@ -116,6 +143,15 @@ def claim(session, operation_id, principal):
     if (not row or row.state != "admitted"
             or (row.provider_details or {}).get("execution_generation") != execution.generation):
         raise ExtractionSafetyError("Provider work is revoked, duplicate or requires reconciliation.")
+    from app.services.source_recovery import authorize_operation, record_first_dispatch
+    details = row.provider_details
+    recovery_id = authorize_operation(session, execution, row.slot, details.get("source_key"), get_settings())
+    if recovery_id != details.get("source_recovery_authorization_id") or (
+        recovery_id is not None and row.kind not in EXTRACTION_KINDS
+    ):
+        raise historical_source_denial()
+    if recovery_id is not None:
+        record_first_dispatch(session, recovery_id, row)
     check_live_deadline(session, job, execution, "provider_dispatch")
     row.state = "running"
     event(session, row.user_id, "extraction_started", row.id)
