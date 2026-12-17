@@ -27,6 +27,7 @@ def settings(**changes):
         provider_emergency_stop=False, extraction_max_concurrent_operations=2,
         extraction_max_video_seconds=300, extraction_max_url_bytes=2048,
         extraction_max_response_bytes=16384, extraction_timeout_seconds=5,
+        evidence_cache_max_age_seconds=86400,
         supadata_billing_tier="pro_monthly_prepaid", supadata_prepaid_verified=True,
         supadata_auto_recharge_disabled=True, supadata_api_key="offline-fixture-key",
         supadata_credit_pool="offline-fixture-pool", supadata_credit_limit=100,

@@ -9,19 +9,20 @@ from sqlalchemy import select
 
 from app.db.models.account import AnalysisReservation, BudgetAccount, DispatchOutbox, ProviderOperation, UsageEvent
 from app.db.models.ingestion_job import IngestionJob
+from app.db.models.project import Project
 from app.db.repositories.job_repository import JobRepository
 from app.db.repositories.content_item_repository import ContentItemRepository
 from app.db.repositories.transcript_repository import TranscriptRepository
 from app.db.repositories import storage_repository as storage
 from app.extraction import accounting
 from app.models.video import TranscriptSegment, VideoExtractionResult, VideoMetadata
-from app.extraction.policy import source_key
+from app.extraction.policy import input_url, source_key
 from app.services import admitted_ingestion, legacy_reconciliation as legacy
 from app.services import source_recovery as recovery
 from app.services import execution_authority as authority
 from app.services.account_usage import balance, event, reserve
 from app.services.evidence_quality import validate_extraction
-from app.services.project_service import _cache_hashes
+from app.services.project_service import _cache_hashes, has_reusable_extraction
 from app.services.operator_access import OperatorDenied
 from tests.integration.test_historical_source_admission import (
     ALIAS, URL, OTHER, admission, budget_totals, draft, historical_operation, owner_scope, submit,
@@ -29,6 +30,7 @@ from tests.integration.test_historical_source_admission import (
 from tests.unit.test_account_entitlements import account
 from tests.unit.test_operator_credit import operator_env, preview as credit_preview, apply as credit_apply
 from tests.integration.test_source_recovery import open_claim
+from tests.unit.test_bounded_extraction import settings
 
 
 def legacy_fixture(session, *, incomplete=False):
@@ -283,6 +285,45 @@ def test_legacy_cli_uses_private_hidden_confirmation(db_session, environment, op
     assert prompts == ["Verified administrator access token: "] * 2 + ["Signed legacy closure preview: "]
 
 
+def assert_legacy_race_cache_miss(session, owner, project_id, historical_project_id, config):
+    """Stored evidence must reach the real validator and remain expired in this race."""
+    project = session.get(Project, project_id)
+    with owner_scope(owner):
+        for slot in ("content_1", "content_2"):
+            platform = getattr(project, slot + "_platform")
+            canonical = input_url(getattr(project, slot + "_url"), platform, config)
+            cached = storage.read_cached_extraction(session, canonical)
+            assert cached is not None and cached["source_project_id"] == historical_project_id
+            assert not has_reusable_extraction(session, canonical, platform, config), f"Unexpected valid cache for {slot}"
+            captured = datetime.fromisoformat(cached["metadata"]["transcript_evidence"]["extracted_at"])
+            assert (datetime.now(UTC) - captured).total_seconds() > config.evidence_cache_max_age_seconds
+
+
+def test_legacy_race_settings_reach_expired_cache_validation(db_session):
+    config = settings()
+    owner, historical_project, reservation, _, _ = legacy_fixture(db_session)
+    project_id = draft(db_session, owner, ALIAS)
+    money_before = budget_totals(db_session)
+    assert_legacy_race_cache_miss(db_session, owner, project_id, historical_project, config)
+    with owner_scope(owner), pytest.raises(accounting.OperationalHTTPError) as error:
+        admitted_ingestion._validate_sources(db_session, db_session.get(Project, project_id), owner.user_id, config)
+    assert error.value.failure.code == "HISTORICAL_EXTRACTION_REVIEW"
+    assert reservation.state == "needs_reconciliation" and balance(db_session, owner.user_id)["reserved"] == 1
+    assert budget_totals(db_session) == money_before
+    assert db_session.scalar(select(IngestionJob.id).where(IngestionJob.project_id == project_id)) is None
+
+
+def test_shared_race_settings_accept_compatible_cache(db_session, environment):
+    from app.core.config import Settings
+
+    config = settings()
+    owner = account(db_session)
+    historical_operation(db_session, owner, config, cache="valid")
+    with owner_scope(owner):
+        assert has_reusable_extraction(db_session, URL, "youtube", config)
+    assert config.evidence_cache_max_age_seconds == Settings.model_fields["evidence_cache_max_age_seconds"].default == 86400
+
+
 def verify_legacy_reconciliation_races(engine, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import contextmanager
@@ -292,7 +333,6 @@ def verify_legacy_reconciliation_races(engine, monkeypatch):
     from app.services.operator_access import Operator
     from app.workers import dispatch_outbox
     from app.services import provider_admission
-    from tests.unit.test_bounded_extraction import settings
 
     @contextmanager
     def database():
@@ -309,10 +349,13 @@ def verify_legacy_reconciliation_races(engine, monkeypatch):
         patch.setattr(dispatch_outbox, "dispatch", lambda **_: 0)
         patch.setattr(provider_admission, "paid_configuration", lambda *_: Decimal(".05"))
         with database() as session:
-            owner, _, reservation, _, operations = legacy_fixture(session)
+            owner, historical_project, reservation, _, operations = legacy_fixture(session)
             admin = account(session)
             session.get(AppUser, admin.user_id).role = "admin"
             project = draft(session, owner, ALIAS)
+            assert_legacy_race_cache_miss(session, owner, project, historical_project, config)
+            initial_budgets = budget_totals(session)
+            historical_details = [dict(row.provider_details) for row in operations]
         operator = Operator(admin, int(datetime.now(UTC).timestamp())+900, b"postgres-legacy-key"*3, "fixture")
         review = legacy.preview_legacy(operator, owner.user_id, reservation.id)
         start = Barrier(3)
@@ -337,9 +380,15 @@ def verify_legacy_reconciliation_races(engine, monkeypatch):
         with owner_scope(owner):
             admission_result = admitted_ingestion.start(project, "legacy-race-admission")
         with owner_scope(owner), database() as session:
+            assert budget_totals(session) == initial_budgets
+            assert [session.get(ProviderOperation, row.id).provider_details for row in operations] == historical_details
             claim = open_claim(session, project, admission_result.job_id, config)
             with authority.execution_scope(claim):
                 identifier = accounting.admit(session, owner, project, "content_1", URL, "youtube", "metadata", settings=config, rate=False)
+            expected_budgets = dict(initial_budgets)
+            for key in (owner.user_id, "global"):
+                expected_budgets[key] += Decimal(config.provider_operation_ceiling_usd)
+            assert budget_totals(session) == expected_budgets
         changed = Event()
 
         def conflict():
@@ -365,3 +414,6 @@ def verify_legacy_reconciliation_races(engine, monkeypatch):
         from app.services import usage_reconciliation
         patch.setattr(usage_reconciliation, "database_session", database)
         assert usage_reconciliation.reconcile_no_send_operation(identifier, owner_user_id=owner.user_id).capacity_released
+        with database() as session:
+            assert budget_totals(session) == expected_budgets
+            assert balance(session, owner.user_id)["reserved"] == 2
