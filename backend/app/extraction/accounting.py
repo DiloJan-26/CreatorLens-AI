@@ -47,9 +47,8 @@ def historical_source_query(user_id, key, *, reservation_id=None, blocking_only=
 
 
 def historical_source_blocked(session, user_id, key, *, reservation_id=None):
-    # Recreating a project cannot erase unknown/failed billing or buy free retries.
-    query = historical_source_query(user_id, key, reservation_id=reservation_id)
-    return session.scalar(query.with_only_columns(ProviderOperation.id).limit(1)) is not None
+    from app.services.source_recovery import source_blocked
+    return source_blocked(session, user_id, key, reservation_id=reservation_id)
 
 
 def historical_source_denial():

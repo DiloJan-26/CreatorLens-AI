@@ -26,7 +26,46 @@ BOUND = "source_recovery_bound"
 DISPATCHED = "source_recovery_dispatched"
 
 
-def _closed_evidence(session, reservation, job, project):
+def source_blocked(session, owner_id, key, *, reservation_id=None):
+    """One evidence policy shared by early admission and the worker dispatch fence."""
+    from app.core.config import get_settings
+    from app.services.legacy_reconciliation import recorded_closure
+
+    query = historical_source_query(owner_id, key, reservation_id=reservation_id, blocking_only=False)
+    rows = session.execute(query.order_by(ProviderOperation.id).limit(MAX_OPERATIONS + 1)
+                           .execution_options(populate_existing=True)).all()
+    if len(rows) > MAX_OPERATIONS:
+        return True
+    executions, legacy_closures = {}, {}
+    for operation, reservation in rows:
+        job = session.get(IngestionJob, reservation.job_id, populate_existing=True) if reservation.job_id else None
+        project = session.get(Project, reservation.project_id, populate_existing=True)
+        if (job is None or project is None or project.owner_user_id != owner_id or reservation.user_id != owner_id
+                or (operation.user_id, operation.project_id, job.project_id) != (owner_id, project.id, project.id)
+                or job.status not in {"FAILED", "READY", "PARTIAL_READY"} or job.lease_expires_at is not None
+                or _has_conflict(session, operation) or operation.state in UNRESOLVED_STATES):
+            return True
+        if reservation.id not in executions:
+            legacy = recorded_closure(session, reservation, job, project)
+            legacy_closures[reservation.id] = legacy is not None
+            if legacy is not None:
+                executions[reservation.id] = True
+            elif reservation.state == "completed" and job.status in {"READY", "PARTIAL_READY"}:
+                executions[reservation.id] = job.execution_deadline_at is not None and job.execution_generation > 0
+            else:
+                executions[reservation.id] = _execution_evidence(session, reservation, owner_id, protect_publication=False)[3] is None
+        if not executions[reservation.id]:
+            return True
+        if legacy_closures[reservation.id]:
+            continue
+        certainty = _provider_state(session, operation, job, reservation)["certainty"]
+        if (certainty not in {"verified_no_send", "confirmed_ended"}
+                or not _matching_historical_source(operation, project, owner_id, key, get_settings())):
+            return True
+    return False
+
+
+def _closed_evidence(session, reservation, job, project, *, protect_publication=True):
     outboxes = session.scalars(select(DispatchOutbox).where(
         DispatchOutbox.reservation_id == reservation.id,
     ).order_by(DispatchOutbox.id).limit(3).execution_options(populate_existing=True)).all()
@@ -38,9 +77,9 @@ def _closed_evidence(session, reservation, job, project):
     }
     if job.execution_generation < 1 or not _closed_execution(session, job, reservation, outboxes=outboxes):
         return job, project, details, "historical_execution_not_verified_closed"
-    if reservation.completion_mode or job.index_publication_digest or session.scalar(select(EvidenceChunk.id).where(
+    if protect_publication and (reservation.completion_mode or job.index_publication_digest or session.scalar(select(EvidenceChunk.id).where(
         EvidenceChunk.project_id == project.id, EvidenceChunk.qdrant_point_id.is_not(None),
-    ).limit(1)) is not None:
+    ).limit(1)) is not None):
         return job, project, details, "historical_publication_protected"
     operations = session.scalars(select(ProviderOperation).where(
         ProviderOperation.reservation_id == reservation.id,
@@ -70,7 +109,7 @@ def _closed_evidence(session, reservation, job, project):
     return job, project, details, None
 
 
-def _execution_evidence(session, reservation, owner_id):
+def _execution_evidence(session, reservation, owner_id, *, protect_publication=True):
     job = session.get(IngestionJob, reservation.job_id, populate_existing=True) if reservation.job_id else None
     project = session.get(Project, reservation.project_id, populate_existing=True)
     if (reservation.user_id != owner_id or job is None or project is None
@@ -82,7 +121,7 @@ def _execution_evidence(session, reservation, owner_id):
     ).limit(2)).all()
     if linked != [reservation.id]:
         return job, project, {}, "historical_identity_unverified"
-    return _closed_evidence(session, reservation, job, project)
+    return _closed_evidence(session, reservation, job, project, protect_publication=protect_publication)
 
 
 def _matching_historical_source(row, project, owner_id, key, settings):
@@ -276,6 +315,13 @@ def authorize_operation(session, execution, slot, key, settings):
                           bound.details.get("job_id")) != (f"{BOUND}:{bound.reference_id}", key, execution.project_id,
                                                          execution.job_id):
         raise historical_source_denial()
+    grant_record = session.get(UsageEvent, bound.reference_id)
+    if (grant_record is None or grant_record.user_id != owner or grant_record.kind != GRANTED
+            or grant_record.details.get("source_key") != key):
+        raise historical_source_denial()
+    if not source_blocked(session, owner, key, reservation_id=reservation_id):
+        # Keep the original binding and dispatch history for already authorized reservations.
+        return bound.reference_id
     history = _history(session, owner, key, settings, reservation_id=reservation_id)
     grant = _read_event(session, owner, GRANTED, _grant_reference(history))
     if history["reason"] != "eligible" or grant is None or grant.id != bound.reference_id:

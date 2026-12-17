@@ -198,7 +198,7 @@ def test_cross_user_slot_and_revoked_worker_cannot_admit(db_session,owned):
         accounting.claim(db_session,identifier,principal)
 
 
-def test_recreation_after_known_failed_billing_cannot_buy_free_retries(db_session,owned):
+def test_reanalysis_after_verified_closure_preserves_billed_exposure(db_session,owned):
     principal,_,reservation,_,s=owned
     identifier=admit(db_session,owned)
     accounting.claim(db_session,identifier,principal)
@@ -212,8 +212,10 @@ def test_recreation_after_known_failed_billing_cannot_buy_free_retries(db_sessio
     initialize_deadlines(db_session, job, s)
     db_session.add(DispatchOutbox(id=job.id,reservation_id=new.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"));db_session.flush()
     with execution_scope(claim_phase(db_session, job, new, "extraction", s, job.id)):
-        with pytest.raises(HTTPException,match="Previous extraction"):
-            accounting.admit(db_session,principal,project,"content_1",URL,"youtube","metadata",settings=s,rate=False)
+        another = accounting.admit(db_session,principal,project,"content_1",URL,"youtube","metadata",settings=s,rate=False)
+        assert another != identifier
+        assert db_session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".02")
+        assert db_session.get(ProviderOperation, identifier).state == "unavailable"
 
 
 def test_usage_allowlist_has_no_credentials_or_raw_provider_data(db_session,owned):
