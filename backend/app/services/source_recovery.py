@@ -329,13 +329,13 @@ def authorize_operation(session, execution, slot, key, settings):
     return grant.id
 
 
-def record_first_dispatch(session, recovery_id, operation):
+def record_first_dispatch(session, recovery_id, operation, *, cached_preflight=False):
     prior = _read_event(session, operation.user_id, DISPATCHED, recovery_id)
     scope = {"reservation_id": operation.reservation_id, "slot": operation.slot}
     if prior is not None:
         if any(prior.details.get(field) != value for field, value in scope.items()):
             raise historical_source_denial()
         return
-    if operation.kind != "extraction_metadata":
+    if operation.kind != "extraction_metadata" and not (operation.kind == "extraction" and cached_preflight):
         raise historical_source_denial()
     _record_event(session, operation.user_id, DISPATCHED, recovery_id, dict(scope, operation_id=operation.id))

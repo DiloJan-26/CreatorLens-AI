@@ -39,6 +39,7 @@ _FIELDS = frozenset({
     "maintenance_id", "maintenance_trigger", "maintenance_decision", "maintenance_reason",
     "maintenance_credits_released", "abandoned_lease",
     "operator_id", "operator_audit_id", "publication_id",
+    "cache_outcome", "cache_candidates_rejected", "older_cache_selected", "provider_requests_avoided",
 })
 _MAINTENANCE_SUMMARY_FIELDS = frozenset({
     "status", "jobs_examined", "jobs_closed", "indexing_recovered", "providers_reconciled",

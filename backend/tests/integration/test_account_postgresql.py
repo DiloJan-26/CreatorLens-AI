@@ -117,6 +117,8 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             verify_source_recovery_races(scoped, monkeypatch)
             from tests.integration.test_legacy_reconciliation import verify_legacy_reconciliation_races
             verify_legacy_reconciliation_races(scoped, monkeypatch)
+            from tests.integration.test_independent_extraction_cache import verify_metadata_checkpoint_races
+            verify_metadata_checkpoint_races(scoped, monkeypatch)
             _verify_configured_grants_and_parallel_admission(scoped,monkeypatch)
             _verify_automatic_completion_race(scoped,monkeypatch)
             _verify_conflicting_terminal_transitions(scoped,monkeypatch)

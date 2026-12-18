@@ -1,13 +1,15 @@
 import logging
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.core.failures import Failure, OperationFailure
 from app.core.logging import report_failure
 from app.db.models.extraction_receipt import ExtractionReceipt
 from app.db.models.project import Project
 from app.db.models.content_item import ContentItem
+from app.db.models.metadata_snapshot import MetadataSnapshot
+from app.db.models.transcript_segment import TranscriptSegment as StoredSegment
 
 from app.db.repositories.chat_repository import ChatRepository
 from app.db.repositories.content_item_repository import ContentItemRepository
@@ -108,6 +110,107 @@ def _write_metadata(session, project_id, metadata, slot, normalized_url):
     return item, MetadataRepository(session).create_snapshot(content_item=item, metadata=metadata)
 
 
+def persist_metadata_checkpoint(project_id, slot, metadata, canonical, settings):
+    """Commit exact, validated metadata before transcript work, without a receipt."""
+    from app.extraction.cache import METADATA_CAPTURE, seal_snapshot, validated_metadata
+    from app.extraction.policy import input_url
+    from app.services.project_service import _cache_hashes
+
+    boundary = "metadata_checkpoint"
+    claim = require_execution(boundary, "extraction")
+    if project_id != claim.project_id or slot not in SLOTS:
+        reject("EXECUTION_OWNERSHIP_MISMATCH", boundary, claim, slot=slot)
+    try:
+        with database_session() as session:
+            job, _ = fence(session, claim, boundary)
+            project = lock_execution_project(session, claim, boundary)
+            url = getattr(project, f"{slot}_url")
+            platform = getattr(project, f"{slot}_platform")
+            if metadata.platform != platform or input_url(url, platform, settings) != canonical:
+                reject("EXTRACTION_SOURCE_IDENTITY_MISMATCH", boundary, claim, slot=slot)
+            if session.get(ExtractionReceipt, (job.id, slot)) is not None:
+                reject("EXTRACTION_RECEIPT_ALREADY_RECORDED", boundary, claim, slot=slot)
+            partial = validated_metadata(dict(metadata.model_dump(mode="json"), **{METADATA_CAPTURE: metadata._capture}),
+                                         canonical, platform, settings)
+            origin = metadata._cache_origin
+            if partial is None or (origin and not _valid_metadata_origin(session, origin, claim.user_id, partial, canonical, settings)):
+                reject("METADATA_PREFLIGHT_REQUIRED", boundary, claim, slot=slot)
+            partial.slot, partial.url = slot, url
+            partial.transcript_source = "unavailable"
+            partial.missing_fields = [*partial.missing_fields, "transcript"]
+            previous = ContentItemRepository(session).get_model_by_slot(project_id, slot)
+            replace_segments = previous is not None and previous.transcript_available
+            reuse_origin = origin is not None and (previous is None or previous.id != origin[0])
+            if previous is not None:
+                EvidenceChunkRepository(session).replace(project_id, [])
+            item, snapshot = _write_metadata(session, project_id, partial, slot, canonical)
+            content_hash, metadata_hash, transcript_hash = _cache_hashes(VideoExtractionResult(metadata=partial))
+            seal_snapshot(snapshot, partial, canonical, metadata_hash=metadata_hash)
+            snapshot.raw_payload = dict(snapshot.raw_payload, metadata_checkpoint={
+                "job_id": job.id, "reservation_id": claim.reservation_id, "generation": claim.generation,
+                "origin": list(origin) if reuse_origin else None,
+            })
+            if replace_segments:
+                TranscriptRepository(session).replace(project_id=project_id, content_item_id=item.id, slot=slot,
+                                                      platform=platform, segments=[])
+            ContentItemRepository(session).set_cache_identity(item.id, content_hash=content_hash,
+                                                             metadata_hash=metadata_hash, transcript_hash=transcript_hash)
+            check_live_deadline(session, job, claim, boundary)
+    except ExecutionRejected:
+        raise
+    except Exception as exc:
+        failure = Failure("EXTRACTION_PERSISTENCE_FAILED", "extraction", boundary,
+                          "The extracted evidence could not be saved.", retryable=False, slot=slot)
+        report_failure(logger, "extraction.metadata_checkpoint_failed", failure, exc,
+                       project_id=project_id, job_id=claim.job_id, reservation_id=claim.reservation_id, slot=slot)
+        raise OperationFailure(failure) from exc
+
+
+def _valid_metadata_origin(session, origin, owner_id, metadata, canonical, settings):
+    from app.extraction.cache import cached_metadata
+
+    item = session.scalar(select(ContentItem).join(Project, Project.id == ContentItem.project_id).where(
+        ContentItem.id == origin[0], Project.owner_user_id == owner_id,
+        ContentItem.normalized_url == canonical, ContentItem.platform == metadata.platform,
+    ).execution_options(populate_existing=True))
+    if item is None:
+        return False
+    snapshot = MetadataRepository(session).latest_for_item(item.id)
+    if snapshot is None or snapshot.id != origin[1]:
+        return False
+    candidate = _extraction_record(item, snapshot, [])
+    if candidate is None:
+        return False
+    try:
+        source = cached_metadata(candidate, canonical, item.platform, settings)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+    return source is not None and source._capture == metadata._capture
+
+
+def metadata_preflight_snapshot(session, claim, slot, canonical, platform, settings):
+    """Validate the exact execution-bound checkpoint under the caller's owner/job locks."""
+    from app.extraction.cache import validated_metadata
+
+    item = ContentItemRepository(session).get_model_by_slot(claim.project_id, slot)
+    if item is None or (item.normalized_url, item.platform) != (canonical, platform):
+        return None
+    snapshot = MetadataRepository(session).latest_for_item(item.id)
+    raw = snapshot.raw_payload if snapshot and snapshot.project_id == claim.project_id else None
+    if not isinstance(raw, dict) or raw.get("cache_metadata_hash") != item.metadata_hash:
+        return None
+    checkpoint = raw.get("metadata_checkpoint")
+    if not isinstance(checkpoint, dict) or (checkpoint.get("job_id"), checkpoint.get("reservation_id"),
+            checkpoint.get("generation")) != (claim.job_id, claim.reservation_id, claim.generation):
+        return None
+    metadata = validated_metadata(raw, canonical, platform, settings)
+    origin = checkpoint.get("origin")
+    if metadata is None or (origin is not None and (not isinstance(origin, list) or len(origin) != 2
+            or not _valid_metadata_origin(session, origin, claim.user_id, metadata, canonical, settings))):
+        return None
+    return snapshot.id
+
+
 def persist_extraction_slot(
     project_id: str,
     slot: str,
@@ -148,6 +251,9 @@ def persist_extraction_slot(
                 EvidenceChunkRepository(session).replace(project_id, [])
             stage = "metadata_persistence"
             item, snapshot = _write_metadata(session, project_id, metadata, slot, normalized_url)
+            if metadata._capture is not None:
+                from app.extraction.cache import seal_snapshot
+                seal_snapshot(snapshot, metadata, normalized_url, transcript_hash=transcript_hash, metadata_hash=metadata_hash)
             stage = "transcript_persistence"
             TranscriptRepository(session).replace(
                 project_id=project_id, content_item_id=item.id, slot=slot,
@@ -189,23 +295,57 @@ def get_cached_extraction(normalized_url: str) -> dict[str, Any] | None:
         return read_cached_extraction(session, normalized_url)
 
 
+CACHE_CANDIDATE_LIMIT = 8
+
+
+def read_extraction_candidates(session, normalized_url, platform, owner_id):
+    latest = select(MetadataSnapshot.id).where(MetadataSnapshot.content_item_id == ContentItem.id).order_by(
+        MetadataSnapshot.captured_at.desc(), MetadataSnapshot.id.desc(),
+    ).correlate(ContentItem).limit(1).scalar_subquery()
+    candidates = session.execute(select(ContentItem, MetadataSnapshot).select_from(ContentItem)
+        .join(Project, Project.id == ContentItem.project_id).join(MetadataSnapshot, MetadataSnapshot.id == latest).where(
+        Project.owner_user_id == owner_id, ContentItem.normalized_url == normalized_url,
+        ContentItem.platform == platform, ContentItem.extraction_status.in_(("ready", "partial")),
+        or_(ContentItem.metadata_hash.is_not(None), and_(ContentItem.transcript_available.is_(True),
+                                                         ContentItem.transcript_hash.is_not(None))),
+    ).order_by(MetadataSnapshot.captured_at.desc(), ContentItem.id.desc()).limit(CACHE_CANDIDATE_LIMIT)
+      .execution_options(populate_existing=True)).all()
+    if not candidates:
+        return []
+    ids = [item.id for item, _ in candidates]
+    segments = {item_id: [] for item_id in ids}
+    for row in session.scalars(select(StoredSegment).where(StoredSegment.content_item_id.in_(ids))
+            .order_by(StoredSegment.segment_index, StoredSegment.id).execution_options(populate_existing=True)):
+        segments[row.content_item_id].append(TranscriptRepository.to_record(row))
+    return [_extraction_record(item, snapshot, segments[item.id]) for item, snapshot in candidates]
+
+
 def read_cached_extraction(session, normalized_url: str) -> dict[str, Any] | None:
     item = ContentItemRepository(session).find_reusable_by_normalized_url(normalized_url)
     if item is None:
         return None
     snapshot = MetadataRepository(session).latest_for_item(item.id)
-    if snapshot is None or not isinstance(snapshot.raw_payload, dict):
+    return _extraction_record(item, snapshot, TranscriptRepository(session).list_for_content_item(item.id))
+
+
+def _extraction_record(item, snapshot, segments):
+    if snapshot is None or snapshot.project_id != item.project_id or not isinstance(snapshot.raw_payload, dict):
         return None
+    from app.extraction.cache import METADATA_CAPTURE
+    source_capture = snapshot.raw_payload.get(METADATA_CAPTURE)
     return {
         "source_project_id": item.project_id,
         "content_item_id": item.id,
+        "snapshot_id": snapshot.id,
+        "slot": item.slot,
+        "platform": item.platform,
         "normalized_url": item.normalized_url,
         "content_hash": item.content_hash,
         "metadata_hash": item.metadata_hash,
         "transcript_hash": item.transcript_hash,
-        "captured_at": snapshot.captured_at.isoformat(),
+        "captured_at": source_capture.get("captured_at") if isinstance(source_capture, dict) else snapshot.captured_at.isoformat(),
         "metadata": dict(snapshot.raw_payload),
-        "segments": TranscriptRepository(session).list_for_content_item(item.id),
+        "segments": segments,
     }
 
 

@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 Platform = Literal["youtube", "instagram", "facebook"]
@@ -16,6 +16,8 @@ class TranscriptSegment(BaseModel):
 
 
 class VideoMetadata(BaseModel):
+    _capture: dict | None = PrivateAttr(default=None)
+    _cache_origin: tuple[str, str] | None = PrivateAttr(default=None)
     slot: ContentSlot | None = None
     platform: Platform
     url: str

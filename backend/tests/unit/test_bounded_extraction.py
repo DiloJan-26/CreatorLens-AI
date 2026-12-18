@@ -66,6 +66,14 @@ def unclaimed(db_session, monkeypatch):
         yield db_session
         db_session.flush()
     monkeypatch.setattr(accounting,"database_session",database)
+    from app.db.repositories import storage_repository
+
+    @contextmanager
+    def storage_transaction():
+        with db_session.begin_nested():
+            yield db_session
+
+    monkeypatch.setattr(storage_repository, "database_session", storage_transaction)
     yield principal, project, reservation, job, s
     current_principal.reset(handle)
 
@@ -402,7 +410,6 @@ def test_compatible_cache_avoids_provider_requests(db_session,owned,monkeypatch)
     from app.services.evidence_quality import validate_extraction
     result=validate_extraction(VideoExtractionResult(metadata=VideoMetadata(platform="youtube",url=URL,duration_seconds=30,views=1234,transcript_source="supadata_platform_captions",extraction_status="partial",transcript_evidence={"provenance":{"extraction_policy":policy.POLICY_VERSION}}),transcript_segments=[TranscriptSegment(segment_index=0,start_time=0,end_time=8,text="A synthetic cached explanation.")]))
     monkeypatch.setattr(service,"get_settings",lambda:owned[-1])
-    monkeypatch.setattr(service,"_cached_extraction_result",lambda url:result)
     monkeypatch.setattr(service,"_extract_url",lambda **kwargs:pytest.fail("Cache hit must not invoke a provider."))
     from app.db.models.extraction_receipt import ExtractionReceipt
     from app.db.repositories import storage_repository as storage
@@ -413,6 +420,15 @@ def test_compatible_cache_avoids_provider_requests(db_session,owned,monkeypatch)
             yield db_session
 
     monkeypatch.setattr(storage, "database_session", database)
+    from tests.integration.test_historical_source_admission import draft
+    from app.services.execution_authority import execution_scope
+    result.metadata.slot = "content_1"
+    with execution_scope(None):
+        source = draft(db_session, owned[0])
+        item = storage.upsert_video_metadata(source, result.metadata, normalized_url=URL)
+        storage.replace_transcript_segments(source, "youtube", item["id"], result.transcript_segments, slot="content_1")
+        content, metadata_digest, transcript = service._cache_hashes(result)
+        storage.update_content_cache_identity(item["id"], content_hash=content, metadata_hash=metadata_digest, transcript_hash=transcript)
     monkeypatch.setattr(service, "update_content_cache_observation", storage.update_content_cache_observation)
     assert service._extract_and_store_platform(owned[1],"content_1","youtube",URL)=="partial"
     receipt = db_session.get(ExtractionReceipt, (owned[3].id, "content_1"))
