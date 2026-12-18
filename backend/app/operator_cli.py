@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.db.session import maintenance_sql_limits
 from app.services import operator_credit as credit
 from app.services import source_recovery as sources
+from app.services import legacy_reconciliation as legacy
 from app.services import vector_maintenance as vectors
 from app.services.operator_access import Operator, OperatorDenied, diagnostic
 
@@ -24,10 +25,10 @@ class _OperatorParser(argparse.ArgumentParser):
 def _parser():
     parser = _OperatorParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("credit-preview", "credit-apply", "vector-preview", "vector-apply", "source-preview", "source-apply"):
+    for name in ("credit-preview", "credit-apply", "vector-preview", "vector-apply", "source-preview", "source-apply", "legacy-preview", "legacy-apply"):
         command = commands.add_parser(name)
         command.add_argument("--owner", required=True)
-        if name.startswith("credit"):
+        if name.startswith(("credit", "legacy")):
             command.add_argument("--reservation", required=True)
         elif name.startswith("source"):
             command.add_argument("--project", required=True)
@@ -37,8 +38,8 @@ def _parser():
             command.add_argument("--job", required=True)
             command.add_argument("--generation", required=True, type=int)
             command.add_argument("--namespace", required=True)
-        if name == "source-apply":
-            command.add_argument("--confirm", required=True, choices=[sources.ACTION])
+        if name in {"source-apply", "legacy-apply"}:
+            command.add_argument("--confirm", required=True, choices=[sources.ACTION if name == "source-apply" else legacy.ACTION])
         elif name.endswith("apply"):
             command.add_argument("--preview", required=True)
             command.add_argument("--confirm", required=True,
@@ -61,6 +62,8 @@ def main(argv=None):
             bearer = getpass.getpass("Verified administrator access token: ")
             if args.command == "source-apply":
                 preview = getpass.getpass("Signed source recovery preview: ")
+            elif args.command == "legacy-apply":
+                preview = getpass.getpass("Signed legacy closure preview: ")
         with maintenance_sql_limits():
             operator = Operator.authenticate(bearer)
             if args.command == "credit-preview":
@@ -73,6 +76,10 @@ def main(argv=None):
             elif args.command == "source-apply":
                 result = sources.apply_source(operator, args.owner, args.project, args.slot, preview,
                                               confirmation=args.confirm, settings=get_settings())
+            elif args.command == "legacy-preview":
+                result = legacy.preview_legacy(operator, args.owner, args.reservation)
+            elif args.command == "legacy-apply":
+                result = legacy.apply_legacy(operator, args.owner, args.reservation, preview, confirmation=args.confirm)
             else:
                 scope = (args.owner, args.project, args.job, args.generation, args.namespace)
                 if args.command == "vector-preview":

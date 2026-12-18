@@ -47,9 +47,8 @@ def historical_source_query(user_id, key, *, reservation_id=None, blocking_only=
 
 
 def historical_source_blocked(session, user_id, key, *, reservation_id=None):
-    # Recreating a project cannot erase unknown/failed billing or buy free retries.
-    query = historical_source_query(user_id, key, reservation_id=reservation_id)
-    return session.scalar(query.with_only_columns(ProviderOperation.id).limit(1)) is not None
+    from app.services.source_recovery import source_blocked
+    return source_blocked(session, user_id, key, reservation_id=reservation_id)
 
 
 def historical_source_denial():
@@ -83,12 +82,19 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
     maximum = setting_value(settings,'extraction_metadata_attempts_per_slot') if operation == "metadata" else setting_value(settings,'extraction_transcript_attempts_per_slot')
     if len(previous) >= maximum or previous and previous[-1].state != "safe_failure":
         raise extraction_denial(409, "Slot attempt bound reached or prior outcome is not safely retryable.", "EXTRACTION_ATTEMPT_LIMIT")
+    snapshot_id = None
     if operation == "native_transcript":
         preflight = session.scalar(select(ProviderOperation).where(ProviderOperation.reservation_id == reservation.id, ProviderOperation.kind == "extraction_metadata", ProviderOperation.slot == slot, ProviderOperation.state == "completed"))
-        if not preflight or (preflight.provider_details or {}).get("source_key") != source_key(principal.user_id, normalized):
-            raise extraction_denial(409, "Completed metadata duration preflight required before transcription.", "METADATA_PREFLIGHT_REQUIRED")
-        from app.extraction.policy import checked_duration
-        checked_duration((preflight.provider_details or {}).get("verified_duration_seconds"), settings)
+        if preflight is None:
+            from app.db.repositories.storage_repository import metadata_preflight_snapshot
+            snapshot_id = metadata_preflight_snapshot(session, execution, slot, normalized, platform, settings)
+            if snapshot_id is None:
+                raise extraction_denial(409, "Verified metadata duration required before transcription.", "METADATA_PREFLIGHT_REQUIRED")
+        else:
+            if (preflight.provider_details or {}).get("source_key") != source_key(principal.user_id, normalized):
+                raise extraction_denial(409, "Verified metadata duration required before transcription.", "METADATA_PREFLIGHT_REQUIRED")
+            from app.extraction.policy import checked_duration
+            checked_duration((preflight.provider_details or {}).get("verified_duration_seconds"), settings)
     in_flight = session.scalar(select(func.count()).select_from(ProviderOperation).where(ProviderOperation.kind.in_(["extraction", "extraction_metadata"]), ProviderOperation.state.in_(["admitted", "running", "needs_reconciliation"])))
     if in_flight >= settings.extraction_max_concurrent_operations:
         raise extraction_denial(409, "Approved extraction concurrency bound reached.", "EXTRACTION_CONCURRENCY_LIMIT")
@@ -118,6 +124,8 @@ def admit(session, principal, project_id, slot, url, platform, operation, *, set
                    settlement="reserved", provider_request_id=None, execution_generation=execution.generation)
     if recovery_id is not None:
         details["source_recovery_authorization_id"] = recovery_id
+    if snapshot_id is not None:
+        details["metadata_preflight_snapshot_id"] = snapshot_id
     row = ProviderOperation(id=str(uuid4()), reservation_id=reservation.id, project_id=project_id,
                             user_id=principal.user_id, kind=kind, slot=slot, attempt=attempt,
                             state="admitted", ceiling_usd=ceiling, operation_key=operation_key,
@@ -145,13 +153,24 @@ def claim(session, operation_id, principal):
         raise ExtractionSafetyError("Provider work is revoked, duplicate or requires reconciliation.")
     from app.services.source_recovery import authorize_operation, record_first_dispatch
     details = row.provider_details
-    recovery_id = authorize_operation(session, execution, row.slot, details.get("source_key"), get_settings())
+    settings = get_settings()
+    recovery_id = authorize_operation(session, execution, row.slot, details.get("source_key"), settings)
     if recovery_id != details.get("source_recovery_authorization_id") or (
         recovery_id is not None and row.kind not in EXTRACTION_KINDS
     ):
         raise historical_source_denial()
+    cached_preflight = details.get("metadata_preflight_snapshot_id")
+    if cached_preflight is not None:
+        from app.db.repositories.storage_repository import metadata_preflight_snapshot
+        from app.services.execution_authority import lock_execution_project
+        project = lock_execution_project(session, execution, "provider_dispatch")
+        platform = getattr(project, f"{row.slot}_platform")
+        canonical = input_url(getattr(project, f"{row.slot}_url"), platform, settings)
+        if (source_key(principal.user_id, canonical) != details.get("source_key")
+                or metadata_preflight_snapshot(session, execution, row.slot, canonical, platform, settings) != cached_preflight):
+            raise extraction_denial(409, "Verified metadata changed before transcription.", "METADATA_PREFLIGHT_REQUIRED")
     if recovery_id is not None:
-        record_first_dispatch(session, recovery_id, row)
+        record_first_dispatch(session, recovery_id, row, cached_preflight=cached_preflight is not None)
     check_live_deadline(session, job, execution, "provider_dispatch")
     row.state = "running"
     event(session, row.user_id, "extraction_started", row.id)

@@ -60,6 +60,8 @@ def test_real_worker_settles_only_when_the_entire_reservation_has_no_provider_op
     principal, _, historical_reservation, _, config = owned
     historical_id = preflight(db_session, owned, slot=blocked_slot)
     old_operation = db_session.get(ProviderOperation, historical_id)
+    # Modern verified closure is reusable. This denial control requires unverified history.
+    old_operation.provider_details = dict(old_operation.provider_details, execution_generation=None)
     old_details = dict(old_operation.provider_details)
     assert authority.invalidate_execution(db_session, authority.current_execution.get())
     settle(db_session, historical_reservation.id, "needs_reconciliation")

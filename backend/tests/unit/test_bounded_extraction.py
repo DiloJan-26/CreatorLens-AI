@@ -27,6 +27,7 @@ def settings(**changes):
         provider_emergency_stop=False, extraction_max_concurrent_operations=2,
         extraction_max_video_seconds=300, extraction_max_url_bytes=2048,
         extraction_max_response_bytes=16384, extraction_timeout_seconds=5,
+        evidence_cache_max_age_seconds=86400,
         supadata_billing_tier="pro_monthly_prepaid", supadata_prepaid_verified=True,
         supadata_auto_recharge_disabled=True, supadata_api_key="offline-fixture-key",
         supadata_credit_pool="offline-fixture-pool", supadata_credit_limit=100,
@@ -65,6 +66,14 @@ def unclaimed(db_session, monkeypatch):
         yield db_session
         db_session.flush()
     monkeypatch.setattr(accounting,"database_session",database)
+    from app.db.repositories import storage_repository
+
+    @contextmanager
+    def storage_transaction():
+        with db_session.begin_nested():
+            yield db_session
+
+    monkeypatch.setattr(storage_repository, "database_session", storage_transaction)
     yield principal, project, reservation, job, s
     current_principal.reset(handle)
 
@@ -198,7 +207,7 @@ def test_cross_user_slot_and_revoked_worker_cannot_admit(db_session,owned):
         accounting.claim(db_session,identifier,principal)
 
 
-def test_recreation_after_known_failed_billing_cannot_buy_free_retries(db_session,owned):
+def test_reanalysis_after_verified_closure_preserves_billed_exposure(db_session,owned):
     principal,_,reservation,_,s=owned
     identifier=admit(db_session,owned)
     accounting.claim(db_session,identifier,principal)
@@ -212,8 +221,10 @@ def test_recreation_after_known_failed_billing_cannot_buy_free_retries(db_sessio
     initialize_deadlines(db_session, job, s)
     db_session.add(DispatchOutbox(id=job.id,reservation_id=new.id,task_name="creatorlens.ingest_project",argument=job.id,state="pending"));db_session.flush()
     with execution_scope(claim_phase(db_session, job, new, "extraction", s, job.id)):
-        with pytest.raises(HTTPException,match="Previous extraction"):
-            accounting.admit(db_session,principal,project,"content_1",URL,"youtube","metadata",settings=s,rate=False)
+        another = accounting.admit(db_session,principal,project,"content_1",URL,"youtube","metadata",settings=s,rate=False)
+        assert another != identifier
+        assert db_session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".02")
+        assert db_session.get(ProviderOperation, identifier).state == "unavailable"
 
 
 def test_usage_allowlist_has_no_credentials_or_raw_provider_data(db_session,owned):
@@ -399,7 +410,6 @@ def test_compatible_cache_avoids_provider_requests(db_session,owned,monkeypatch)
     from app.services.evidence_quality import validate_extraction
     result=validate_extraction(VideoExtractionResult(metadata=VideoMetadata(platform="youtube",url=URL,duration_seconds=30,views=1234,transcript_source="supadata_platform_captions",extraction_status="partial",transcript_evidence={"provenance":{"extraction_policy":policy.POLICY_VERSION}}),transcript_segments=[TranscriptSegment(segment_index=0,start_time=0,end_time=8,text="A synthetic cached explanation.")]))
     monkeypatch.setattr(service,"get_settings",lambda:owned[-1])
-    monkeypatch.setattr(service,"_cached_extraction_result",lambda url:result)
     monkeypatch.setattr(service,"_extract_url",lambda **kwargs:pytest.fail("Cache hit must not invoke a provider."))
     from app.db.models.extraction_receipt import ExtractionReceipt
     from app.db.repositories import storage_repository as storage
@@ -410,6 +420,15 @@ def test_compatible_cache_avoids_provider_requests(db_session,owned,monkeypatch)
             yield db_session
 
     monkeypatch.setattr(storage, "database_session", database)
+    from tests.integration.test_historical_source_admission import draft
+    from app.services.execution_authority import execution_scope
+    result.metadata.slot = "content_1"
+    with execution_scope(None):
+        source = draft(db_session, owned[0])
+        item = storage.upsert_video_metadata(source, result.metadata, normalized_url=URL)
+        storage.replace_transcript_segments(source, "youtube", item["id"], result.transcript_segments, slot="content_1")
+        content, metadata_digest, transcript = service._cache_hashes(result)
+        storage.update_content_cache_identity(item["id"], content_hash=content, metadata_hash=metadata_digest, transcript_hash=transcript)
     monkeypatch.setattr(service, "update_content_cache_observation", storage.update_content_cache_observation)
     assert service._extract_and_store_platform(owned[1],"content_1","youtube",URL)=="partial"
     receipt = db_session.get(ExtractionReceipt, (owned[3].id, "content_1"))

@@ -161,6 +161,11 @@ def _snapshot(session, entitlement, job, reservation, project, *, apply):
         EvidenceChunk.publication_id,
     ).order_by(EvidenceChunk.publication_id).limit(129)))
     ledger = failed_credit_ledger(session, reservation, entitlement)
+    from app.services.legacy_reconciliation import recorded_closure
+    legacy = recorded_closure(session, reservation, job, project)
+    if legacy is not None:
+        providers = [dict(row, certainty="verified_legacy_closed", response_confirmed=True) for row in providers]
+    accepted_certainties = {"verified_no_send", "confirmed_ended", "verified_legacy_closed"}
     known_namespaces = (
         {execution_publication_id(job.id, generation) for generation in range(1, job.execution_generation + 1)}
         if job is not None and 0 <= job.execution_generation <= 128 else set()
@@ -174,7 +179,7 @@ def _snapshot(session, entitlement, job, reservation, project, *, apply):
         reason = "reservation_not_held"
     elif reservation.completion_mode is not None or (job and job.index_publication_digest) or publication_conflict:
         reason = "publication_or_completion_protected"
-    elif not _closed_execution(session, job, reservation, outboxes=outboxes):
+    elif legacy is None and not _closed_execution(session, job, reservation, outboxes=outboxes):
         reason = "execution_not_proven_closed"
     elif len({row.execution_generation for row in receipts}) > 1 or any(
         row.reservation_id != reservation.id or row.slot not in {"content_1", "content_2"}
@@ -184,7 +189,7 @@ def _snapshot(session, entitlement, job, reservation, project, *, apply):
     ):
         reason = "receipt_identity_unverified"
     elif len(operations) > MAX_OPERATIONS or any(
-        row["certainty"] not in {"verified_no_send", "confirmed_ended"} for row in providers
+        row["certainty"] not in accepted_certainties for row in providers
     ):
         reason = "provider_evidence_insufficient"
     elif not ledger["consistent"]:
@@ -213,7 +218,7 @@ def _snapshot(session, entitlement, job, reservation, project, *, apply):
         "providers": providers, "ledger": ledger,
         "extraction_capacity_occupied": sum(row["extraction"] and row["state"] in UNRESOLVED_STATES for row in providers),
         "remaining_exposure": "provider_outcome_unverified" if len(operations) > MAX_OPERATIONS or any(
-            row["certainty"] not in {"verified_no_send", "confirmed_ended"} for row in providers
+            row["certainty"] not in accepted_certainties for row in providers
         ) else "actual_cost_unconfirmed" if any(
             row["response_confirmed"] and row["actual_billed_cost_usd"] is None for row in providers
         ) else "no_unresolved_provider_outcome",

@@ -115,6 +115,10 @@ def test_disposable_account_migration_and_last_credit_race(monkeypatch):
             _verify_historical_source_admission_race(scoped, monkeypatch)
             from tests.integration.test_source_recovery import verify_source_recovery_races
             verify_source_recovery_races(scoped, monkeypatch)
+            from tests.integration.test_legacy_reconciliation import verify_legacy_reconciliation_races
+            verify_legacy_reconciliation_races(scoped, monkeypatch)
+            from tests.integration.test_independent_extraction_cache import verify_metadata_checkpoint_races
+            verify_metadata_checkpoint_races(scoped, monkeypatch)
             _verify_configured_grants_and_parallel_admission(scoped,monkeypatch)
             _verify_automatic_completion_race(scoped,monkeypatch)
             _verify_conflicting_terminal_transitions(scoped,monkeypatch)
@@ -157,7 +161,7 @@ def _verify_historical_source_admission_race(engine, monkeypatch):
     with database() as session:
         original_capacity = extraction_capacity_rows(session)
         restricted_owner, other_owner = account(session), account(session)
-        historical_operation(session, restricted_owner, config)
+        historical_operation(session, restricted_owner, config, verified=False)
         restricted, allowed = draft(session, restricted_owner, ALIAS), draft(session, other_owner, ALIAS)
         original_budgets = budget_totals(session)
 

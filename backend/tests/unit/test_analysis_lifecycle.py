@@ -259,14 +259,12 @@ def test_incident_archive_restore_and_operator_resolution(db_session, incident, 
     monkeypatch.setattr(admitted_ingestion, "maintain_owner", lambda **_: None)
     publications = []
     monkeypatch.setattr("app.workers.dispatch_outbox.dispatch", lambda *, only_id: publications.append(only_id))
-    with pytest.raises(HTTPException) as blocked:
-        admitted_ingestion.start(restricted_project, "restricted-project")
-    assert blocked.value.failure.code == "HISTORICAL_EXTRACTION_REVIEW"
-    assert publications == []
-    assert account_usage.balance(db_session, owner) == dict(granted=5, completed=0, reserved=1, available=4)
+    # Archive and credit review do not obstruct a new submission after modern verified closure.
+    accepted = admitted_ingestion.start(restricted_project, "restricted-project")
+    assert publications == [accepted.job_id]
+    assert account_usage.balance(db_session, owner) == dict(granted=5, completed=0, reserved=2, available=3)
 
-    next_project = project(db_session, current_principal.get())
-    admitted = admitted_ingestion.start(next_project, "next-project")
+    admitted = accepted
     assert admitted.status == Status.PENDING and publications == [admitted.job_id]
     assert db_session.get(DispatchOutbox, admitted.job_id).state == "pending"
     with private():

@@ -50,7 +50,7 @@ def draft(session, owner, first=URL, second=OTHER):
         )["project_id"]
 
 
-def historical_operation(session, owner, config, *, slot="content_1", cache=None):
+def historical_operation(session, owner, config, *, slot="content_1", cache=None, verified=True):
     project_id = draft(session, owner)
     url = URL if slot == "content_1" else OTHER
     with owner_scope(owner):
@@ -91,6 +91,10 @@ def historical_operation(session, owner, config, *, slot="content_1", cache=None
                 item_id = None
         assert authority.invalidate_execution(session, claim)
         settle(session, reservation.id, "needs_reconciliation")
+        if not verified:
+            row = session.get(ProviderOperation, operation)
+            row.provider_details = dict(row.provider_details, execution_generation=None)
+            session.flush()
     return operation, item_id
 
 
@@ -159,7 +163,7 @@ def assert_early_rejection(session, owner, project_id, response, previous_credit
 def test_historical_source_rejected_before_execution_or_accounting(db_session, admission, slot, url):
     client, config, maintenance, publications = admission
     owner = account(db_session)
-    historical_id, _ = historical_operation(db_session, owner, config, slot=slot)
+    historical_id, _ = historical_operation(db_session, owner, config, slot=slot, verified=False)
     project_id = draft(db_session, owner, first=url)
     credits, budgets = balance(db_session, owner.user_id), budget_totals(db_session)
     outboxes = db_session.scalars(select(DispatchOutbox.id)).all()
@@ -173,7 +177,7 @@ def test_historical_source_rejected_before_execution_or_accounting(db_session, a
 def test_historical_restriction_and_cached_evidence_are_owner_scoped(db_session, admission):
     client, config, maintenance, publications = admission
     blocked_owner, other_owner = account(db_session), account(db_session)
-    historical_operation(db_session, blocked_owner, config)
+    historical_operation(db_session, blocked_owner, config, verified=False)
     historical_operation(db_session, other_owner, config, cache="valid")
     blocked = draft(db_session, blocked_owner, first=ALIAS)
     response = submit(client, blocked_owner, blocked)
@@ -192,7 +196,7 @@ def test_historical_restriction_and_cached_evidence_are_owner_scoped(db_session,
 def test_only_compatible_usable_cache_allows_admission(db_session, admission, cache):
     client, config, maintenance, publications = admission
     owner = account(db_session)
-    _, item_id = historical_operation(db_session, owner, config, cache=cache)
+    _, item_id = historical_operation(db_session, owner, config, cache=cache, verified=False)
     project_id = draft(db_session, owner, first=ALIAS)
     prior_credits, prior_budgets = balance(db_session, owner.user_id), budget_totals(db_session)
     receipt_keys = db_session.execute(select(ExtractionReceipt.job_id, ExtractionReceipt.slot)).all()
@@ -222,7 +226,7 @@ def test_only_compatible_usable_cache_allows_admission(db_session, admission, ca
 def test_cache_invalidated_after_admission_recovers_key_and_worker_releases_once(db_session, admission):
     client, config, maintenance, publications = admission
     owner = account(db_session)
-    _, item_id = historical_operation(db_session, owner, config, cache="valid")
+    _, item_id = historical_operation(db_session, owner, config, cache="valid", verified=False)
     project_id = draft(db_session, owner, first=ALIAS)
     prior_credits = balance(db_session, owner.user_id)
     admitted = submit(client, owner, project_id)
@@ -256,7 +260,7 @@ def test_cache_invalidated_after_admission_recovers_key_and_worker_releases_once
 def test_cache_invalidated_before_reservation_is_rechecked(db_session, admission, monkeypatch):
     client, config, maintenance, publications = admission
     owner = account(db_session)
-    _, item_id = historical_operation(db_session, owner, config, cache="valid")
+    _, item_id = historical_operation(db_session, owner, config, cache="valid", verified=False)
     project_id = draft(db_session, owner, first=ALIAS)
     credits, budgets = balance(db_session, owner.user_id), budget_totals(db_session)
 

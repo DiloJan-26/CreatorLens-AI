@@ -10,7 +10,7 @@ from app.extractors.instagram_extractor import extract_instagram_video
 from app.extractors.youtube_extractor import extract_youtube_video
 from app.core.config import get_settings
 from app.services.execution_authority import ExecutionRejected, current_execution
-from app.core.failures import Failure
+from app.core.failures import Failure, OperationFailure
 from app.core.logging import report_failure
 from app.db.session import database_session
 from app.services.analysis_lifecycle import WorkspaceVisibility, list_workspace
@@ -305,12 +305,26 @@ def _extract_and_store_platform(
     url: str,
     refresh_evidence: bool = False,
 ) -> str:
-    normalized_url = _normalized_cache_url(url)
-    extraction_result = None if refresh_evidence else _cached_extraction_result(normalized_url)
+    execution = current_execution.get()
+    cache_plan = None
+    if execution is not None:
+        from app.extraction.cache import plan
+        from app.extraction.policy import input_url
+        from app.db.repositories import storage_repository
+        settings = get_settings()
+        normalized_url = input_url(url, platform, settings)
+        if not refresh_evidence:
+            with storage_repository.database_session() as session:
+                cache_plan = plan(session, normalized_url, platform, settings)
+    else:
+        normalized_url = _normalized_cache_url(url)
+    extraction_result = (cache_plan.complete if cache_plan is not None else
+                         None if refresh_evidence else _cached_extraction_result(normalized_url))
     if extraction_result is not None and not _compatible_cached_extraction(extraction_result, platform, get_settings()):
         extraction_result = None
     cached_result_used = extraction_result is not None
 
+    metadata_reused = transcript_reused = cached_result_used
     if extraction_result is not None:
         logger.info(
             "Content cache hit project_id=%s slot=%s platform=%s",
@@ -327,27 +341,47 @@ def _extract_and_store_platform(
             slot,
             platform,
         )
+        components = {}
+        if cache_plan is not None and (cache_plan.metadata is not None or cache_plan.transcript is not None):
+            components = {"cached_metadata": cache_plan.metadata, "cached_transcript": cache_plan.transcript}
         extraction_result = _extract_url(
             project_id=project_id,
             slot=slot,
             platform=platform,
             url=url,
+            **components,
         )
+        metadata_reused = cache_plan is not None and cache_plan.metadata is not None
+        transcript_reused = bool(extraction_result.metadata.transcript_evidence.get("raw_cache_reused"))
 
     extraction_result = validate_extraction(extraction_result)
-    extraction_result.metadata.transcript_evidence["raw_cache_reused"] = cached_result_used
+    extraction_result.metadata.transcript_evidence["raw_cache_reused"] = transcript_reused
     extraction_result.metadata.transcript_evidence["validated_cache_reused"] = (
-        cached_result_used and extraction_result.metadata.transcript_evidence["status"] == "valid")
+        transcript_reused and extraction_result.metadata.transcript_evidence["status"] == "valid")
     if current_execution.get() is not None:
         from app.db.repositories.storage_repository import persist_extraction_slot
         extraction_result.metadata.slot = slot  # type: ignore[assignment]
         content_hash, metadata_hash, transcript_hash = _cache_hashes(extraction_result)
-        item_id, extraction_status = persist_extraction_slot(
-            project_id, slot, extraction_result, normalized_url=normalized_url,
-            content_hash=content_hash, metadata_hash=metadata_hash, transcript_hash=transcript_hash,
-            reused_cache=cached_result_used,
-        )
-        _observe_extraction_cache(project_id, slot, platform, item_id, cached_result_used)
+        try:
+            item_id, extraction_status = persist_extraction_slot(
+                project_id, slot, extraction_result, normalized_url=normalized_url,
+                content_hash=content_hash, metadata_hash=metadata_hash, transcript_hash=transcript_hash,
+                reused_cache=metadata_reused or transcript_reused,
+            )
+        except OperationFailure as exc:
+            if not cached_result_used and extraction_result.metadata._capture is not None:
+                report_failure(logger, "extraction.metadata_retained", exc.failure, level=logging.INFO,
+                               project_id=project_id, slot=slot, platform=platform)
+            raise
+        _observe_extraction_cache(project_id, slot, platform, item_id, metadata_reused or transcript_reused)
+        if cache_plan is not None:
+            mode = ("full_hit" if metadata_reused and transcript_reused else "metadata_hit" if metadata_reused
+                    else "transcript_hit" if transcript_reused else "miss")
+            logger.info("Extraction cache evaluated", extra={"diagnostic_event": "extraction.cache_evaluated",
+                "diagnostic_fields": {"project_id": project_id, "slot": slot, "platform": platform,
+                    "cache_outcome": mode, "cache_candidates_rejected": cache_plan.rejected,
+                    "older_cache_selected": cache_plan.older_selected,
+                    "provider_requests_avoided": int(metadata_reused) + int(transcript_reused)}})
         return extraction_status
 
     stage = "source_revision_lookup"
@@ -431,14 +465,8 @@ def _cached_extraction_result(
 
 def has_reusable_extraction(session, normalized_url: str, platform: str, settings) -> bool:
     """Check owned SQL evidence with the same validation used by bounded extraction."""
-    from app.core.access import require_principal
-    from app.db.repositories.storage_repository import read_cached_extraction
-
-    require_principal()
-    result = _validate_cached_extraction(
-        read_cached_extraction(session, normalized_url), normalized_url, settings, require_source_identity=True,
-    )
-    return _compatible_cached_extraction(result, platform, settings)
+    from app.extraction.cache import plan
+    return plan(session, normalized_url, platform, settings).complete is not None
 
 
 def _compatible_cached_extraction(result, platform: str, settings) -> bool:
@@ -453,7 +481,7 @@ def _compatible_cached_extraction(result, platform: str, settings) -> bool:
         return False
 
 
-def _validate_cached_extraction(cached, normalized_url, settings, *, require_source_identity):
+def _validate_cached_extraction(cached, normalized_url, settings, *, require_source_identity, log_invalid=True):
     if cached is None:
         return None
     try:
@@ -493,10 +521,8 @@ def _validate_cached_extraction(cached, normalized_url, settings, *, require_sou
             or cached.get("metadata_hash") != metadata_hash
             or cached.get("transcript_hash") != transcript_hash
         ):
-            logger.warning(
-                "Content cache entry failed hash validation content_item_id=%s",
-                cached.get("content_item_id"),
-            )
+            if log_invalid:
+                logger.warning("Content cache entry failed hash validation content_item_id=%s", cached.get("content_item_id"))
             return None
         result = validate_extraction(result)
         if require_source_identity and (
@@ -510,9 +536,12 @@ def _validate_cached_extraction(cached, normalized_url, settings, *, require_sou
         if not captured:
             result.metadata.transcript_evidence["cache_age_unknown"] = True
             result.metadata.transcript_evidence["extracted_at"] = None
+        elif require_source_identity:
+            result.metadata.transcript_evidence["extracted_at"] = captured
         return result
     except (KeyError, TypeError, ValueError):
-        logger.warning("Content cache entry could not be validated.")
+        if log_invalid:
+            logger.warning("Content cache entry could not be validated.")
         return None
 
 
@@ -691,9 +720,10 @@ def _extract_url(
     slot: str,
     platform: str,
     url: str,
+    **components,
 ) -> VideoExtractionResult:
     from app.extraction.bounded_provider import extract
-    return extract(project_id, slot, platform, url)
+    return extract(project_id, slot, platform, url, **components)
 
 
 def _failed_video_metadata(

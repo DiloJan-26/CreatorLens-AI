@@ -394,6 +394,10 @@ def test_provider_success_then_local_failure_stops_before_second_slot(
     assert (entitlement.reserved, entitlement.consumed) == (1, 0)
     assert db_session.scalars(select(ExtractionReceipt)).all() == []
     assert db_session.get(DispatchOutbox, f"index:{job.id}") is None
+    stored = storage.get_video_by_project_slot(project, "content_1")
+    assert stored["views"] == 1234 and not stored["transcript_available"]
+    from app.extraction.cache import plan
+    assert plan(db_session, metadata()["url"], "youtube", config).metadata.views == 1234
 
 
 @pytest.mark.parametrize("status,payload,code", [

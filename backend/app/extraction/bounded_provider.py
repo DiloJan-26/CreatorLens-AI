@@ -4,6 +4,7 @@ import json
 import math
 import logging
 from dataclasses import replace
+from datetime import UTC, datetime
 import re
 from decimal import Decimal, InvalidOperation
 import time
@@ -12,6 +13,7 @@ from app.core.config import get_settings
 from app.core.failures import Failure, OperationFailure, classify_failure
 from app.core.logging import report_failure
 from app.extraction import accounting
+from app.extraction.cache import METADATA_MAPPING_VERSION, capture_metadata, combine
 from app.extraction.dispatch_limit import enforce_provider_rate
 from app.extraction.policy import configuration, input_url, checked_duration, POLICY_VERSION, SUPPORTED_PLATFORMS, ExtractionSafetyError
 from app.extractors.metadata_normalizer import normalize_metadata
@@ -20,7 +22,6 @@ from app.services.evidence_quality import validate_extraction
 from app.services.supadata_transcript_service import _segments_from_payload
 
 BASE_URL = "https://api.supadata.ai/v1/"
-METADATA_MAPPING_VERSION = "supadata-metadata-3"
 logger = logging.getLogger(__name__)
 
 
@@ -191,7 +192,7 @@ def request(project_id, slot, url, platform, operation):
         raise error from exc
 
 
-def extract(project_id, slot, platform, url):
+def extract(project_id, slot, platform, url, *, cached_metadata=None, cached_transcript=None):
     if platform not in SUPPORTED_PLATFORMS:
         raise ExtractionSafetyError("Unsupported extraction platform.")
     settings = get_settings()
@@ -204,15 +205,51 @@ def extract(project_id, slot, platform, url):
             except SafePreSendFailure:
                 if attempt + 1 >= maximum:
                     raise
-    payload = safe_request("metadata",setting_value(settings,'extraction_metadata_attempts_per_slot'))
+    metadata = cached_metadata
+    if metadata is None:
+        payload = safe_request("metadata", setting_value(settings, "extraction_metadata_attempts_per_slot"))
+        metadata = _normalized_metadata(project_id, slot, platform, url, canonical, payload, settings)
+    metadata.slot, metadata.url = slot, url
+    from app.services.execution_authority import current_execution
+    if current_execution.get() is not None:
+        from app.db.repositories.storage_repository import persist_metadata_checkpoint
+        persist_metadata_checkpoint(project_id, slot, metadata, canonical, settings)
+
+    combined = combine(metadata, cached_transcript)
+    if combined is not None:
+        combined.metadata.transcript_evidence["raw_cache_reused"] = True
+        return combined
+    try:
+        transcript = safe_request("native_transcript", setting_value(settings, "extraction_transcript_attempts_per_slot")) or {}
+    except Exception as exc:
+        if current_execution.get() is not None:
+            report_failure(logger, "extraction.metadata_retained", classify_failure(exc, Failure(
+                "TRANSCRIPT_EXTRACTION_FAILED", "extraction", "transcript_extraction", "Validated metadata was retained.",
+            )), level=logging.INFO, project_id=project_id, slot=slot, platform=platform)
+        raise
+    segments = _segments_from_payload(transcript)
+    metadata.transcript_language = transcript.get("lang")
+    metadata.transcript_source = "supadata_platform_captions" if segments else "unavailable"
+    metadata.transcript_source_note = "Native platform captions only; original audio language has not been verified."
+    metadata.extraction_status = "ready" if segments else "partial"
+    if segments:
+        metadata.missing_fields = [field for field in metadata.missing_fields if field != "transcript"]
+    metadata.transcript_evidence = {"provenance": {
+        **metadata._capture["provenance"], "caption_track_language": transcript.get("lang"),
+        "requested_languages": [settings.transcript_language] if settings.transcript_language != "multi" else settings.transcript_fallback_language_list[:1],
+        "caption_kind": "translated" if transcript.get("isTranslated") is True else "unknown",
+        "audio_language_verified": False, "selection_reason": "bounded_native_preferred_language_with_provider_fallback",
+    }}
+    return validate_extraction(VideoExtractionResult(metadata=metadata, transcript_segments=segments))
+
+
+def _normalized_metadata(project_id, slot, platform, url, canonical, payload, settings):
     if payload is None:
         raise ExtractionSafetyError("Provider metadata is unavailable; no transcript request was made.")
     if payload.get("platform") != platform or payload.get("type") != "video" or input_url(payload.get("url"), platform, settings) != canonical:
         raise ExtractionSafetyError("Provider metadata identity does not match the requested video.")
     duration = checked_duration((payload.get("media") or {}).get("duration"), settings)
-    transcript = safe_request("native_transcript",setting_value(settings,'extraction_transcript_attempts_per_slot'))
-    transcript = transcript or {}
-    segments = _segments_from_payload(transcript)
+    captured_at = datetime.now(UTC).isoformat()
     stats = payload.get("stats") if isinstance(payload.get("stats"),dict) else {}
     def count(name):return public_count(stats.get(name))
     author = payload.get("author") if isinstance(payload.get("author"),dict) else {}
@@ -233,20 +270,14 @@ def extract(project_id, slot, platform, url):
         info, field_provenance = enrich(project_id, canonical, info, settings)
 
     metadata = normalize_metadata(platform=platform, url=url, slot=slot, info=info,
-                                  transcript_available=bool(segments), transcript_segment_count=len(segments),
-                                  transcript_language=transcript.get("lang"), transcript_source="supadata_platform_captions" if segments else "unavailable",
-                                  extraction_status="ready" if segments else "partial",
-                                  metric_source_note="Confirmed Supadata public metadata; missing counts are unavailable.",
-                                  transcript_source_note="Native platform captions only; original audio language has not been verified.")
-    metadata.transcript_evidence = {"provenance": {"provider": "supadata", "caption_track_language": transcript.get("lang"),
-        "requested_languages": [settings.transcript_language] if settings.transcript_language != "multi" else settings.transcript_fallback_language_list[:1],
-        "caption_kind": "translated" if transcript.get("isTranslated") is True else "unknown",
-        "audio_language_verified": False, "selection_reason": "bounded_native_preferred_language_with_provider_fallback",
+                                  extraction_status="partial",
+                                  metric_source_note="Confirmed Supadata public metadata; missing counts are unavailable.")
+    provenance = {"provider": "supadata",
         "extraction_policy": POLICY_VERSION, "metadata_mapping_version": METADATA_MAPPING_VERSION, "field_provenance": field_provenance,
         "metric_availability": {name: "available" if info.get({"views":"view_count","likes":"like_count","comments":"comment_count","shares":"share_count"}[name]) is not None else "unavailable" if stats.get(name) is None else "invalid" for name in ("views", "likes", "comments", "shares")},
-        "primary_metric_availability": {name: "available" if count(name) is not None else "unavailable" if stats.get(name) is None else "invalid" for name in ("views", "likes", "comments", "shares")}, "source_url_fingerprint": accounting.source_key("source", canonical)}}
-    result = validate_extraction(VideoExtractionResult(metadata=metadata, transcript_segments=segments))
-    return result
+        "primary_metric_availability": {name: "available" if count(name) is not None else "unavailable" if stats.get(name) is None else "invalid" for name in ("views", "likes", "comments", "shares")}, "source_url_fingerprint": accounting.source_key("source", canonical)}
+    capture_metadata(metadata, canonical, duration, provenance, captured_at=captured_at)
+    return metadata
 
 
 def compatible_cache(result, settings):

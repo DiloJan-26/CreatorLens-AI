@@ -28,7 +28,14 @@ from tests.unit.test_operator_credit import operator_env
 @pytest.fixture
 def recovery_database(admission, monkeypatch):
     monkeypatch.setattr(recovery, "database_session", admitted_ingestion.database_session)
+    # Exercise authorizations admitted by R2-C before the evidence policy upgrade.
+    monkeypatch.setattr(admitted_ingestion, "historical_source_blocked", preupgrade_source_blocked)
     return admission
+
+
+def preupgrade_source_blocked(session, owner, key):
+    query = accounting.historical_source_query(owner, key)
+    return session.scalar(query.with_only_columns(ProviderOperation.id).limit(1)) is not None
 
 
 def recorded_events(session, kind):
@@ -160,6 +167,7 @@ def test_cache_hit_leaves_grant_unbound_and_worker_cannot_claim_it(db_session, r
     job_id = started.json()["job_id"]
     assert recorded_events(db_session, recovery.BOUND) == recorded_events(db_session, recovery.DISPATCHED) == []
     db_session.get(ContentItem, item_id).content_hash = "0" * 64
+    add_conflict(db_session, old)
     db_session.flush()
     with pytest.raises(job_runtime.WorkerTaskFailedError, match="Analysis credit released"):
         ingestion_tasks.ingest_project_task.run(job_id)
@@ -361,6 +369,7 @@ def verify_source_recovery_races(engine, monkeypatch):
         for module in (admitted_ingestion, recovery, usage_reconciliation):
             patch.setattr(module, "database_session", database)
         patch.setattr(admitted_ingestion, "get_settings", lambda: config)
+        patch.setattr(admitted_ingestion, "historical_source_blocked", preupgrade_source_blocked)
         patch.setattr(admitted_ingestion, "enforce_rate", lambda *_: None)
         published = []
         patch.setattr(dispatch_outbox, "dispatch", lambda *, only_id: published.append(only_id))
