@@ -54,12 +54,13 @@ class Operator:
     database_binding: str
 
     @classmethod
-    def authenticate(cls, bearer):
+    def authenticate(cls, bearer, *, preview_key: bytes | None = None):
         if current_principal.get() is not None:
             raise OperatorDenied("PRIVATE_CONTEXT_REQUIRED")
         settings = get_settings()
-        key = settings.operator_preview_key
-        if not key or len(key.get_secret_value().encode()) < 32:
+        if preview_key is None and settings.operator_preview_key:
+            preview_key = settings.operator_preview_key.get_secret_value().encode()
+        if not preview_key or len(preview_key) < 32:
             raise OperatorDenied("OPERATOR_PREVIEW_KEY_REQUIRED")
         validate_verification_configuration(settings)
         principal = verifier.verify(bearer, settings)
@@ -68,8 +69,8 @@ class Operator:
         url = settings.sqlalchemy_database_url()
         if url is None:
             raise OperatorDenied("OPERATOR_DATABASE_REQUIRED")
-        binding = hmac.new(key.get_secret_value().encode(), url.encode(), sha256).hexdigest()
-        actor = cls(principal, expiry, key.get_secret_value().encode(), binding)
+        binding = hmac.new(preview_key, url.encode(), sha256).hexdigest()
+        actor = cls(principal, expiry, preview_key, binding)
         with database_session() as session:
             actor.authorize(session)
         return actor
