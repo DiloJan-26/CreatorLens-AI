@@ -65,7 +65,7 @@ def validated_metadata(raw, canonical, platform, settings):
         payload = _metadata_payload(raw)
         if (raw["platform"] != platform or input_url(raw["url"], platform, settings) != canonical
                 or proof["source"] != source_key("source", canonical) or not _fresh(proof["captured_at"], settings)
-                or provenance.get("provider") != "supadata"
+                or provenance.get("provider") not in ({"supadata", "youtube_data_api"} if platform == "youtube" else {"supadata"})
                 or provenance.get("metadata_mapping_version") != METADATA_MAPPING_VERSION
                 or provenance.get("source_url_fingerprint") != proof["source"]
                 or not _policy_compatible(provenance, platform)

@@ -17,7 +17,10 @@ def setup(owned,db_session,monkeypatch,handler,**overrides):
     monkeypatch.setattr(enrichment,'enforce_rate',lambda *a:None)
     monkeypatch.setattr(enrichment,'client',lambda *a:SimpleNamespace(eval=lambda *a:1))
     original=httpx.Client
-    monkeypatch.setattr(enrichment.httpx,'Client',lambda **kw:original(transport=httpx.MockTransport(handler)))
+    def mocked_client(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original(**kwargs)
+    monkeypatch.setattr(enrichment.httpx, "Client", mocked_client)
     return settings
 
 def response(request,views='1000',likes='20',comments='3'):
@@ -62,6 +65,54 @@ def test_failed_provider_preserves_primary_snapshot(owned,db_session,monkeypatch
     s=setup(owned,db_session,monkeypatch,lambda r:httpx.Response(403))
     old={'view_count':999};new,_=enrichment.enrich(owned[1],'https://www.youtube.com/watch?v=video',old,s)
     assert new==old
+
+
+@pytest.mark.parametrize("problem", ["timeout", "missing_duration", "wrong_id", "private", "live", "rate_limit"])
+def test_official_preflight_requires_verified_public_identity_and_duration(owned, db_session, monkeypatch, problem):
+    from app.db.models.account import ProviderOperation
+    from sqlalchemy import select
+    from tests.unit.test_bounded_extraction import URL
+
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        assert request.extensions["timeout"]["read"] == 15
+        assert request.extensions["timeout"]["connect"] == 10
+        if problem == "timeout":
+            raise httpx.ReadTimeout("synthetic-private-key")
+        if problem == "rate_limit":
+            return httpx.Response(429)
+        row = {"id": "bounded_one", "status": {"privacyStatus": "public"},
+               "contentDetails": {"duration": "PT30S"}, "snippet": {"liveBroadcastContent": "none"}}
+        if problem == "missing_duration":
+            row["contentDetails"] = {}
+        elif problem == "wrong_id":
+            row["id"] = "another-video"
+        elif problem == "private":
+            row["status"]["privacyStatus"] = "private"
+        elif problem == "live":
+            row["snippet"]["liveBroadcastContent"] = "live"
+        return httpx.Response(200, json={"items": [row]})
+
+    config = setup(owned, db_session, monkeypatch, respond, extraction_max_video_seconds=300)
+    assert enrichment.verified_metadata(owned[1], URL, config) is None
+    assert len(calls) == 1 and db_session.scalar(select(ProviderOperation.id)) is None
+
+
+def test_verified_official_duration_limit_cannot_fall_back_to_paid_extraction(owned, db_session, monkeypatch):
+    from app.extraction.policy import ExtractionSafetyError
+    from tests.unit.test_bounded_extraction import URL
+
+    def respond(request):
+        return httpx.Response(200, json={"items": [{
+            "id": "bounded_one", "status": {"privacyStatus": "public"},
+            "contentDetails": {"duration": "PT301S"}, "snippet": {"liveBroadcastContent": "none"},
+        }]})
+
+    config = setup(owned, db_session, monkeypatch, respond, extraction_max_video_seconds=300)
+    with pytest.raises(ExtractionSafetyError):
+        enrichment.verified_metadata(owned[1], URL, config)
 
 
 def test_production_configuration_defaults_to_enabled_with_explicit_opt_out():

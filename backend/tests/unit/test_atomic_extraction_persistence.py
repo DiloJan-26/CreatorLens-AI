@@ -412,9 +412,17 @@ def test_native_provider_failure_is_not_missing_captions(db_session, owned, monk
         return httpx.Response(status, json=payload)
 
     fake_transport(monkeypatch, respond)
-    with pytest.raises(bounded_provider.ExtractionSafetyError) as failure:
-        bounded_provider.extract(owned[1], "content_1", "youtube", metadata()["url"])
-    assert failure.value.failure.code == code
+    if status == 200:
+        with pytest.raises(bounded_provider.ExtractionSafetyError) as failure:
+            bounded_provider.extract(owned[1], "content_1", "youtube", metadata()["url"])
+        assert failure.value.failure.code == code
+    else:
+        result = bounded_provider.extract(owned[1], "content_1", "youtube", metadata()["url"])
+        assert result.metadata.extraction_status == "partial" and not result.transcript_segments
+        assert result.metadata.views == 1234
+        provenance = result.metadata.transcript_evidence["provenance"]
+        assert provenance["acquisition_status"] == "provider_rejected"
+        assert provenance["provider_error_code"] == code and provenance["provider_status"] == status
     operations = db_session.scalars(select(ProviderOperation)).all()
     assert len(operations) == 2
     assert {operation.state for operation in operations} == {

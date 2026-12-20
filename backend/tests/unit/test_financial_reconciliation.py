@@ -51,7 +51,52 @@ def _resolve_operation(reservation, identifier):
     return reconciliation.reconcile_no_send_operation(identifier, owner_user_id=reservation.user_id)
 
 
-def test_production_incident_keeps_credit_held_and_frees_execution(db_session, owned, local_reconciliation, monkeypatch):
+@pytest.mark.parametrize("problem", ["publication", "completion", "missing_event", "conflict", "audit_write"])
+def test_automatic_ended_credit_revalidates_evidence_and_rolls_back(
+    db_session, owned, local_reconciliation, monkeypatch, problem,
+):
+    from sqlalchemy import delete
+
+    principal, _, reservation, job, _ = owned
+    identifier = admit(db_session, owned)
+    accounting.claim(db_session, identifier, principal)
+    accounting.finish(db_session, identifier, "completed", response_status=200, verified_duration=30)
+    _held_execution(db_session, owned)
+    money = _budgets(db_session)
+    if problem == "publication":
+        job.index_publication_digest = "a" * 64
+    elif problem == "completion":
+        reservation.completion_mode = "deterministic"
+    elif problem == "missing_event":
+        db_session.execute(delete(UsageEvent).where(
+            UsageEvent.event_key == provider_settlement.OUTCOME_EVENT + ":" + identifier,
+        ))
+    elif problem == "conflict":
+        assert accounting.settle_outcome(db_session, identifier, "unavailable", response_status=404).decision == "conflict"
+    else:
+        original = reconciliation.event
+
+        def fail_after_audit(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("synthetic-audit-write-failure")
+
+        monkeypatch.setattr(reconciliation, "event", fail_after_audit)
+    db_session.flush()
+    if problem == "audit_write":
+        with pytest.raises(RuntimeError, match="synthetic-audit-write"):
+            _resolve_credit(reservation)
+    else:
+        result = _resolve_credit(reservation)
+        assert result.credits_released == 0 and result.review_required
+    assert reservation.state == "needs_reconciliation"
+    assert db_session.get(UserEntitlement, principal.user_id).reserved == 1
+    assert _budgets(db_session) == money
+    assert db_session.scalar(select(UsageEvent.id).where(
+        UsageEvent.reference_id == reservation.id, UsageEvent.kind == "automatic_credit_release",
+    )) is None
+
+
+def test_verified_ended_failure_releases_credit_and_preserves_exposure(db_session, owned, local_reconciliation, monkeypatch):
     principal, pid, reservation, job, _ = owned
     monkeypatch.setattr("app.extraction.policy.observed_price", lambda *_: None)
     identifier = admit(db_session, owned)
@@ -67,9 +112,12 @@ def test_production_incident_keeps_credit_held_and_frees_execution(db_session, o
         db_session, principal.user_id, held_only=True,
     )) == {"active_executions": 0, "unverified_executions": 0}
     assert account_usage.balance(db_session, principal.user_id) == {"available": 4, "reserved": 1, "completed": 0, "granted": 5}
+    with pytest.raises(HTTPException) as duplicate:
+        account_usage.reserve(db_session, principal, pid, "same-project-blocked")
+    assert duplicate.value.status_code == 409
     result = _resolve_credit(reservation)
     assert (result.reason, result.credits_released, result.changed, result.execution_active) == (
-        "provider_work_requires_review", 0, False, False,
+        "credit_released", 1, True, False,
     )
     operation = db_session.get(ProviderOperation, identifier)
     assert operation.state == "completed" and operation.state not in provider_settlement.UNRESOLVED_STATES
@@ -77,13 +125,14 @@ def test_production_incident_keeps_credit_held_and_frees_execution(db_session, o
     assert operation.provider_details["actual_billed_cost_usd"] is None
     assert operation.provider_details.get("known_billable_quantity") is None
     assert db_session.get(DispatchOutbox, f"index:{job.id}") is None
-    with pytest.raises(HTTPException) as duplicate:
-        account_usage.reserve(db_session, principal, pid, "same-project-blocked")
-    assert duplicate.value.status_code == 409
+    assert _resolve_credit(reservation).credits_released == 0
+    assert len(db_session.scalars(select(UsageEvent).where(
+        UsageEvent.reference_id == reservation.id, UsageEvent.kind == "automatic_credit_release",
+    )).all()) == 1
     next_project = project(db_session, principal)
     newer, created = account_usage.reserve(db_session, principal, next_project, "next-project-allowed")
     assert created and newer.id != reservation.id
-    assert account_usage.balance(db_session, principal.user_id)["available"] == 3
+    assert account_usage.balance(db_session, principal.user_id)["available"] == 4
     assert _budgets(db_session) == ceilings and job.error_code == "NEEDS_RECONCILIATION"
     assert len(db_session.scalars(select(ProviderOperation)).all()) == 1
 
@@ -229,7 +278,7 @@ def test_confirmed_late_response_records_once_and_conflict_cannot_replace_it(db_
     assert (job.status, reservation.state, db_session.get(ProviderOperation, identifier).state) == (
         "FAILED", "needs_reconciliation", "completed",
     )
-    assert _resolve_credit(reservation).reason == "provider_work_requires_review"
+    assert _resolve_credit(reservation).reason == "provider_evidence_insufficient"
 
 
 def test_adapter_records_ended_response_without_restoring_expired_authority(db_session, owned):
@@ -252,7 +301,8 @@ def test_general_admitted_state_is_not_no_send_proof(db_session, owned, local_re
     assert provider_admission.finish(identifier, known_response=False).review_required
     assert provider_admission.finish(identifier, known_response=True).decision == "recorded"
     assert db_session.get(ProviderOperation, identifier).state == "completed"
-    assert _resolve_credit(reservation).reason == "provider_work_requires_review"
+    assert _resolve_credit(reservation).credits_released == 1
+    assert _resolve_credit(reservation).credits_released == 0
 
 
 @pytest.mark.parametrize("write", ["provider_evidence", "provider_disposition", "credit_settlement", "transaction_exit"])
