@@ -10,6 +10,29 @@ from fastapi import HTTPException
 from app.core.failures import OperationalHTTPError
 
 
+class IdentityRejected(HTTPException):
+    """A public authentication rejection with private, fixed diagnostic labels."""
+
+    def __init__(self, stage, reason, *, status=401):
+        if status == 403:
+            super().__init__(403, "Google sign-in is required.")
+        else:
+            super().__init__(401, "A valid Supabase access token is required.",
+                             headers={"WWW-Authenticate": "Bearer"})
+        self.stage = stage
+        self.reason = reason
+
+
+_CLAIM_REJECTIONS = {
+    jwt.InvalidIssuerError: "issuer_mismatch",
+    jwt.InvalidAudienceError: "audience_mismatch",
+    jwt.ExpiredSignatureError: "token_expired",
+    jwt.ImmatureSignatureError: "token_not_yet_valid",
+    jwt.InvalidIssuedAtError: "issued_at_invalid",
+    jwt.MissingRequiredClaimError: "required_claim_missing",
+}
+
+
 @dataclass(frozen=True)
 class Principal:
     user_id: str
@@ -53,13 +76,18 @@ class JwksVerifier:
     def verify(self, token, settings):
         try:
             if not isinstance(token, str) or len(token) > 16384:
-                raise ValueError("Invalid token")
-            header = jwt.get_unverified_header(token)
+                raise IdentityRejected("jwt_header", "token_invalid")
+            try:
+                header = jwt.get_unverified_header(token)
+            except jwt.PyJWTError:
+                raise IdentityRejected("jwt_header", "header_malformed") from None
             kid = header.get("kid")
-            if header.get("alg") != "ES256" or not isinstance(kid, str) or not 1 <= len(kid) <= 128:
-                raise ValueError("Invalid key identifier")
+            if header.get("alg") != "ES256":
+                raise IdentityRejected("jwt_header", "signing_algorithm_unsupported")
+            if not isinstance(kid, str) or not 1 <= len(kid) <= 128:
+                raise IdentityRejected("jwt_header", "key_identifier_invalid")
             if any(key in header for key in ("jku", "x5u", "crit")):
-                raise ValueError("Unsupported JWT headers")
+                raise IdentityRejected("jwt_header", "header_unsupported")
             with self.lock:
                 now = self.clock()
                 if self.url != settings.supabase_jwks_url:
@@ -86,26 +114,35 @@ class JwksVerifier:
                         raise self._unavailable()
                 key = self.keys.get(kid)
                 if key is None:
-                    raise ValueError("Unknown signing key")
+                    raise IdentityRejected("jwks_key_selection", "trusted_signing_key_missing")
             claims = jwt.decode(token, key, algorithms=["ES256"], audience=settings.supabase_jwt_audience,
                 issuer=settings.supabase_jwt_issuer, options={"require": ["exp", "iat", "sub", "iss", "aud", "session_id", "role"]})
             subject, session = str(UUID(claims["sub"])), str(UUID(claims["session_id"]))
             if claims["role"] != "authenticated" or claims.get("is_anonymous", False):
-                raise ValueError("Ineligible identity")
+                raise IdentityRejected("jwt_claims", "authenticated_session_required")
             # Provider metadata is signed server app_metadata, never user_metadata.
             # OAuth AMR is also required: merely linking Google to a password session is insufficient.
             methods = claims.get("amr", [])
             metadata=claims.get("app_metadata", {})
-            if metadata.get("provider") != "google" or metadata.get("providers") != ["google"] or not any(m.get("method") == "oauth" for m in methods):
-                raise HTTPException(403, "Google sign-in is required.")
+            if metadata.get("provider") != "google":
+                raise IdentityRejected("google_identity", "google_provider_required", status=403)
+            if metadata.get("providers") != ["google"]:
+                raise IdentityRejected("google_identity", "exclusive_google_provider_required", status=403)
+            if not any(m.get("method") == "oauth" for m in methods):
+                raise IdentityRejected("google_identity", "oauth_method_required", status=403)
             profile = claims.get("user_metadata", {})
             def text(value):
                 return value[:512] if isinstance(value, str) else None
             return Principal(subject, session, int(claims["iat"]), text(claims.get("email")), text(profile.get("full_name")), text(profile.get("avatar_url")))
         except HTTPException:
             raise
+        except jwt.InvalidSignatureError:
+            raise IdentityRejected("jwt_signature", "signature_invalid") from None
+        except jwt.PyJWTError as exc:
+            reason = _CLAIM_REJECTIONS.get(type(exc), "claims_invalid")
+            raise IdentityRejected("jwt_claims", reason) from None
         except Exception:
-            raise HTTPException(401, "A valid Supabase access token is required.", headers={"WWW-Authenticate": "Bearer"}) from None
+            raise IdentityRejected("jwt_claims", "claims_invalid") from None
 
 
 verifier = JwksVerifier()

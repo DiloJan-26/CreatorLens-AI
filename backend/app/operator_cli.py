@@ -3,18 +3,22 @@
 import argparse
 import getpass
 import json
+import os
+from secrets import token_bytes
 import sys
 import warnings
 
 from fastapi import HTTPException
 
 from app.core.config import get_settings
+from app.core.failures import OperationalHTTPError
+from app.core.identity import IdentityRejected
 from app.db.session import maintenance_sql_limits
 from app.services import operator_credit as credit
 from app.services import source_recovery as sources
 from app.services import legacy_reconciliation as legacy
 from app.services import vector_maintenance as vectors
-from app.services.operator_access import Operator, OperatorDenied, diagnostic
+from app.services.operator_access import Operator, OperatorDenied, canonical_id, diagnostic
 
 
 class _OperatorParser(argparse.ArgumentParser):
@@ -25,7 +29,8 @@ class _OperatorParser(argparse.ArgumentParser):
 def _parser():
     parser = _OperatorParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("credit-preview", "credit-apply", "vector-preview", "vector-apply", "source-preview", "source-apply", "legacy-preview", "legacy-apply"):
+    for name in ("credit-preview", "credit-apply", "vector-preview", "vector-apply", "source-preview", "source-apply",
+                 "legacy-preview", "legacy-apply", "legacy-recover"):
         command = commands.add_parser(name)
         command.add_argument("--owner", required=True)
         if name.startswith(("credit", "legacy")):
@@ -52,11 +57,73 @@ def _parser():
     return parser
 
 
+def _recover_legacy(args):
+    from app.services.operator_browser import sign_in
+
+    owner, reservation = canonical_id(args.owner), canonical_id(args.reservation)
+    try:
+        settings = get_settings()
+    except ValueError:
+        raise OperatorDenied("OPERATOR_LOCAL_CONFIGURATION_INVALID") from None
+    operator = Operator.authenticate(sign_in(settings, os.environ.get("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "")),
+                                     preview_key=token_bytes(32))
+    if operator.principal.user_id != owner:
+        raise OperatorDenied("OPERATOR_OWNER_MISMATCH")
+
+    review = legacy.preview_legacy(operator, owner, reservation)
+    evidence = review["evidence"]
+    print(json.dumps({
+        "action": review["action"], "eligible": review["eligible"], "reason": review["reason"],
+        "already_resolved": review["already_resolved"], "expires_at": review.get("expires_at"),
+        "target": review["target"], "project_id": evidence["project_id"], "job_id": evidence["job_id"],
+        "completed_at": evidence["completed_at"], "reservation_event_id": evidence["reservation_event_id"],
+        "outboxes": evidence["outboxes"], "expected_credit_delta": 0,
+        "operations": [{
+            **{key: row[key] for key in ("operation_id", "slot", "kind", "state", "source_identity_verified",
+                                         "historical_events_verified", "ceiling_usd")},
+            "event_ids": [event["id"] for event in row["events"]],
+        } for row in evidence["operations"]],
+    }, indent=2))
+    if not review["eligible"]:
+        return 2
+    if not review["already_resolved"]:
+        confirmation = input(f"Type {legacy.ACTION} to close the legacy history, or press Enter to stop. ")
+        if confirmation != legacy.ACTION:
+            return 0
+        result = legacy.apply_legacy(operator, owner, reservation, review["preview"], confirmation=confirmation)
+        print(json.dumps(result, indent=2))
+    if input("Type review_credit to preview the separate credit decision, or press Enter to finish. ") != "review_credit":
+        return 0
+
+    credit_review = credit.preview_credit(operator, reservation, owner)
+    state = credit_review["state"]
+    print(json.dumps({
+        **{key: credit_review[key] for key in ("action", "permitted", "reason", "expected_credit_delta",
+                                             "provider_capacity_delta", "provider_unit_delta", "monetary_budget_delta_usd")},
+        "expires_at": credit_review.get("expires_at"), "reservation_id": state["reservation_id"],
+        "job_id": state["job_id"], "entitlement": state["entitlement"], "remaining_exposure": state["remaining_exposure"],
+    }, indent=2))
+    if credit_review["permitted"]:
+        confirmation = input(f"Type {credit.ACTION} to release the held credit, or press Enter to finish. ")
+        if confirmation == credit.ACTION:
+            result = credit.apply_credit(operator, reservation, owner, credit_review["preview"], action=credit.ACTION,
+                                         confirmation=confirmation, reason=credit.REASON)
+            print(json.dumps(result, indent=2))
+    return 0
+
+
 def main(argv=None):
     args = _parser().parse_args(argv)
     try:
         if not sys.stdin.isatty():
             raise OperatorDenied("INTERACTIVE_OPERATOR_TERMINAL_REQUIRED")
+        if args.command == "legacy-recover":
+            with maintenance_sql_limits():
+                try:
+                    return _recover_legacy(args)
+                except (EOFError, KeyboardInterrupt):
+                    print("Operator session ended. Any prior audit records remain available.", file=sys.stderr)
+                    return 2
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             bearer = getpass.getpass("Verified administrator access token: ")
@@ -92,14 +159,22 @@ def main(argv=None):
         diagnostic(str(exc), exc=exc)
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
-    except HTTPException as exc:
-        diagnostic("OPERATOR_AUTHENTICATION_REJECTED", exc=exc)
-        print(json.dumps({"error": "OPERATOR_AUTHENTICATION_REJECTED"}), file=sys.stderr)
-        return 2
     except Exception as exc:
-        diagnostic("OPERATOR_TRANSACTION_FAILED", exc=exc)
-        print(json.dumps({"error": "OPERATOR_TRANSACTION_FAILED"}), file=sys.stderr)
-        return 1
+        if isinstance(exc, IdentityRejected):
+            stage, reason = exc.stage, exc.reason
+        elif isinstance(exc, OperationalHTTPError) and exc.failure.code == "AUTH_VERIFICATION_UNAVAILABLE":
+            stage, reason = exc.failure.stage, "verification_keys_unavailable"
+        elif isinstance(exc, HTTPException):
+            stage, reason = "authentication", "authentication_rejected"
+        else:
+            diagnostic("OPERATOR_TRANSACTION_FAILED", exc=exc)
+            print(json.dumps({"error": "OPERATOR_TRANSACTION_FAILED"}), file=sys.stderr)
+            return 1
+        code = "OPERATOR_AUTHENTICATION_REJECTED"
+        facts = {"stage": stage, "reason": reason, "http_status": exc.status_code}
+        diagnostic(code, exc=exc, **facts)
+        print(json.dumps({"error": code, **facts}), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
