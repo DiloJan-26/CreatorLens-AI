@@ -21,6 +21,7 @@ from app.db.models.ingestion_job import IngestionJob
 from app.db.models.project import Project
 from app.db.repositories import storage_repository as storage
 from app.db.repositories.job_repository import JobRepository
+from app.db.repositories.extraction_receipt_repository import verify_receipts, verified_publication_digest
 from app.extraction import accounting
 from app.db.models.extraction_receipt import ExtractionReceipt
 from app.schemas.ingestion import IngestionJobStatus as Status
@@ -872,7 +873,11 @@ def verify_execution_races(engine, monkeypatch):
                     outbox = session.get(DispatchOutbox, f"index:{extraction.job_id}")
                     assert (outbox.state if outbox else None) == ("closed" if wrote else None)
 
-        for competing_boundary in ("publication", "recovery", "completion"):
+        # Keep real concurrent races and also prove each committed ordering.
+        for competing_boundary, contender_first in (
+            (boundary, first) for boundary in ("publication", "recovery", "completion")
+            for first in (None, True, False)
+        ):
             principal, pending = prepare()
             handoff(principal, worker("extraction", pending))
             live = worker("index", pending)
@@ -903,24 +908,60 @@ def verify_execution_races(engine, monkeypatch):
                     return False
                 return True
 
-            outcome, cancelled = race(index_contender, lambda: cancel(principal, live),
-                                       normalize_rejections=False)
+            outcome, cancelled = _compete(
+                race, index_contender, lambda: cancel(principal, live), left_first=contender_first,
+            )
+            publication_committed = (competing_boundary == "completion"
+                                     or (competing_boundary == "publication" and outcome is True))
+            published = storage.get_rag_chunks(live.project_id)
+            assert published == ([chunk.model_dump()] if publication_committed else [])
             with database() as session:
+                job = session.get(IngestionJob, live.job_id)
+                reservation = session.get(AnalysisReservation, live.reservation_id)
+                entitlement = session.get(UserEntitlement, live.user_id)
+                if publication_committed:
+                    # Cancellation revokes execution, not committed publication
+                    # history. Validate the original publication's exact lineage.
+                    accepted = verify_receipts(session, live, session.get(Project, live.project_id), "cancellation_fixture")
+                    assert job.index_publication_digest == verified_publication_digest(
+                        session, live, accepted, "cancellation_fixture",
+                    )
+                    assert chunk.publication_id == live.publication_id and live.generation == 2
+                else:
+                    assert job.index_publication_digest is None
                 if competing_boundary == "completion" and outcome is True:
                     assert not cancelled.cancellation_applied and cancelled.terminal_reason == "partial_ready"
-                    assert session.get(IngestionJob, live.job_id).status == "PARTIAL_READY"
-                    assert session.get(AnalysisReservation, live.reservation_id).state == "completed"
-                    assert session.get(UserEntitlement, live.user_id).consumed == 1
+                    assert job.status == "PARTIAL_READY" and reservation.state == "completed"
+                    assert (entitlement.reserved, entitlement.consumed) == (0, 1)
                     assert session.get(Project, live.project_id).status == "partial_ready"
                 else:
                     assert cancelled.cancellation_applied
-                    verify_cancelled(session, live, generation=3,
+                    verify_cancelled(session, live, generation=3, held=int(publication_committed),
                                      outbox_state="closed" if outcome == "index_requeued" else "claimed")
+                    assert reservation.state == ("processing" if publication_committed else "failed")
+                    assert cancelled.credit_disposition == ("held" if publication_committed else "released")
+                    assert cancelled.reconciliation_required is publication_committed
+                    assert cancelled.financial_state_verified
                     assert session.get(Project, live.project_id).status == "created"
+                assert session.scalar(select(ProviderOperation.id).where(
+                    ProviderOperation.reservation_id == live.reservation_id,
+                )) is None
+                assert session.get(BudgetAccount, live.user_id).reserved_usd == 0
+                terminal_events = session.scalars(select(UsageEvent.kind).where(
+                    UsageEvent.reference_id == live.reservation_id,
+                    UsageEvent.kind.in_(("analysis_failed", "analysis_completed")),
+                )).all()
+                assert terminal_events == (["analysis_completed"] if reservation.state == "completed"
+                                           else ["analysis_failed"] if reservation.state == "failed" else [])
                 if competing_boundary == "recovery":
                     assert outcome in {"index_requeued", "unchanged"}
-            published = storage.get_rag_chunks(live.project_id)
-            assert len(published) == (1 if competing_boundary == "completion" or outcome is True else 0)
+            if cancelled.cancellation_applied:
+                decision = usage_reconciliation.reconcile_failed_reservation(
+                    live.reservation_id, owner_user_id=live.user_id,
+                )
+                assert (decision.reason, decision.changed, decision.credits_released) == (
+                    "publication_or_completion_protected" if publication_committed else "already_closed", False, 0,
+                )
 
         principal, pending = prepare()
         cancelled, duplicate = race(lambda: cancel(principal, pending), lambda: cancel(principal, pending),
