@@ -16,7 +16,7 @@ from app.db.repositories import storage_repository as storage
 from app.rag import chunk_builder, index_compatibility, indexing_service
 from app.services import execution_authority as authority, execution_recovery as recovery, metric_source_service as metrics
 from app.workers import indexing_tasks, job_runtime, owned_execution
-from tests.extraction_receipt_fixtures import owned_chunk, persist_slot
+from tests.extraction_receipt_fixtures import persist_slot
 from tests.unit.test_bounded_extraction import owned, unclaimed  # noqa: F401
 from tests.unit.test_execution_authority import local_boundaries  # noqa: F401
 from tests.unit.test_execution_recovery import recovery_clock, claim_index  # noqa: F401
@@ -213,18 +213,50 @@ def test_terminal_settlement_failure_rolls_back_execution_and_credit(db_session,
     )) is None
 
 
-def test_verified_publication_protects_credit_on_terminal_failure(db_session, index_work):
+def test_verified_publication_protects_credit_on_terminal_failure(
+    db_session, index_work, offline_vector_index, monkeypatch,
+):
+    from app.db.repositories.extraction_receipt_repository import verify_receipts, verified_publication_digest
+    from app.services import qdrant_service, usage_reconciliation
+
     principal, project, reservation, job, _ = index_work
     claim = claim_index(db_session, index_work)
+    monkeypatch.setattr(usage_reconciliation, "database_session", job_runtime.database_session)
+    money = {row.id: row.reserved_usd for row in db_session.scalars(select(BudgetAccount)).all()}
+    assert db_session.scalar(select(ProviderOperation.id)) is None
     with authority.execution_scope(claim):
-        assert storage.publish_rag_index(project, [owned_chunk(claim, slot) for slot in ("content_1", "content_2")], [])
+        # Exercise vector write/readback and receipt-backed SQL publication, not
+        # merely a synthetic digest or a metric-construction bypass.
+        assert indexing_service.index_project(project, raise_on_failure=True).status == "indexed"
+        records = storage.get_rag_chunks(project)
+        assert records and all(row["publication_id"] == claim.publication_id for row in records)
+        assert len(qdrant_service.read_compatible_vectors(records, offline_vector_index.compatibility)) == len(records)
+        accepted = verify_receipts(db_session, claim, db_session.get(Project, project), "publication_fixture")
+        assert set(accepted) == {"content_1", "content_2"}
         digest = job.index_publication_digest
+        assert digest == verified_publication_digest(db_session, claim, accepted, "publication_fixture")
         with pytest.raises(job_runtime.WorkerTaskFailedError):
             fail_worker(index_work, OperationFailure(Failure(
                 "INDEX_INCOMPATIBLE", "indexing", "completion", "Invalid index.", retryable=False,
             )))
+    # Reload transaction-visible state so the balance assertion is independent
+    # of objects retained by the worker's SQLAlchemy identity map.
+    db_session.expire_all()
     assert job.status == "FAILED" and job.index_publication_digest == digest
-    assert reservation.state == "needs_reconciliation" and db_session.get(UserEntitlement, principal.user_id).reserved == 1
+    entitlement = db_session.get(UserEntitlement, principal.user_id)
+    assert (reservation.state, entitlement.reserved, entitlement.consumed) == ("needs_reconciliation", 1, 0)
+    for _ in range(2):
+        decision = usage_reconciliation.reconcile_failed_reservation(reservation.id, owner_user_id=principal.user_id)
+        assert (decision.reason, decision.changed, decision.credits_released) == (
+            "publication_or_completion_protected", False, 0,
+        )
+    assert (reservation.state, entitlement.reserved, entitlement.consumed) == ("needs_reconciliation", 1, 0)
+    assert storage.get_rag_chunks(project) == records and job.index_publication_digest == digest
+    assert {row.id: row.reserved_usd for row in db_session.scalars(select(BudgetAccount)).all()} == money
+    assert db_session.scalar(select(UsageEvent.id).where(
+        UsageEvent.reference_id == reservation.id,
+        UsageEvent.kind.in_(("analysis_failed", "analysis_completed", "automatic_credit_release")),
+    )) is None
 
 
 def test_exhausted_recovery_closes_current_failure_immediately(db_session, index_work):
