@@ -5,8 +5,9 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.core.access import owned_project, require_principal
-from app.core.config import get_settings
+from app.core.config import get_settings, setting_value
 from app.core.failures import Failure, classify_failure
+from app.core.indexing_failures import RECOVERABLE_INDEX_CODES, classify_index_failure
 from app.core.logging import report_failure
 from app.db.models.account import ACTIVE_STATES, DispatchOutbox, ProviderOperation
 from app.db.repositories.extraction_receipt_repository import verify_completion
@@ -179,10 +180,12 @@ def retry_or_fail_job(
     error_code: str,
     fallback_message: str,
 ) -> IngestionJobStatus:
-    if isinstance(exc, ExecutionRejected):
+    if isinstance(exc, ExecutionRejected) and error_code != "INDEXING_FAILED":
         raise WorkerTaskFailedError(exc.failure.public_message) from None
     stage = "indexing" if error_code == "INDEXING_FAILED" else "ingestion"
     failure = classify_failure(exc, Failure(error_code, "worker", stage, fallback_message))
+    if error_code == "INDEXING_FAILED":
+        failure = classify_index_failure(exc, "completion", "INDEX_COMPLETION_INTERRUPTED")
     safe_message = safe_worker_error(exc, fallback=failure.public_message)
     report_failure(logger, "worker.operation_failed", failure, exc, job_id=job_id, project_id=project_id,
                    task_id=getattr(getattr(task, "request", None), "id", None),
@@ -204,11 +207,30 @@ def retry_or_fail_job(
             claim = current_execution.get()
             if error_code == "INDEXING_FAILED" and claim is not None:
                 require_execution("index_interruption", "index")
-                JobRepository(session).record_retry(
-                    job_id, retry_count=job.retry_count, error_code=failure.code, error_message=safe_message,
-                )
-                job.lease_expires_at = min(database_now(session), _utc(job.execution_deadline_at))
-                message = f"{safe_message} Indexing requires local recovery."
+                eligible = (failure.retryable is True and failure.code in RECOVERABLE_INDEX_CODES
+                            and job.retry_count < setting_value(get_settings(), "indexing_recovery_max_attempts"))
+                if eligible:
+                    JobRepository(session).record_retry(
+                        job_id, retry_count=job.retry_count, error_code=failure.code, error_message=safe_message,
+                    )
+                    job.lease_expires_at = min(database_now(session), _utc(job.execution_deadline_at))
+                    message = f"{safe_message} Indexing requires local recovery."
+                    decision, settlement = "index_recovery_pending", "processing"
+                else:
+                    # _locked_reservation has revalidated this exact live generation.
+                    # A stale or expired worker cannot reach terminal side effects.
+                    end_execution(session, job, claim, failure.code, message=safe_message)
+                    ProjectRepository(session).update_status(project_id, "failed")
+                    settle(session, reservation.id, "needs_reconciliation")
+                    from app.services.usage_reconciliation import _credit_decision
+                    credit = _credit_decision(session, reservation.id, user_id, apply=True)
+                    decision, settlement = "terminal_failure", credit.reason
+                    message = (f"{safe_message} Analysis credit released." if credit.credits_released
+                               else f"{safe_message} Analysis requires financial review.")
+                report_failure(logger, "worker.index_failure_decided", failure, level=logging.WARNING,
+                               job_id=job_id, project_id=project_id, reservation_id=reservation.id,
+                               execution_phase=claim.phase, execution_generation=claim.generation,
+                               recovery_eligible=eligible, recovery_decision=decision, settlement_outcome=settlement)
             elif _verified_historical_no_dispatch(session, claim, reservation, failure):
                 end_execution(session, job, claim, failure.code, message=safe_message)
                 ProjectRepository(session).update_status(project_id, "failed")

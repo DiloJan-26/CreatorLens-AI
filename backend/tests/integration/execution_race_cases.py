@@ -9,7 +9,7 @@ from threading import Barrier
 
 import pytest
 from celery.exceptions import Reject
-from app.core.failures import OperationFailure
+from app.core.failures import Failure, OperationFailure
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -993,3 +993,70 @@ def verify_execution_races(engine, monkeypatch):
         with database() as session:
             row = verify_cancelled(session, pending, generation=1, outbox_state="closed")
             assert (row.archived_at is not None) is archive.visibility_changed
+
+        # Exact index failure settlement competes with existing authoritative paths.
+        for competitor in ("completion", "failure", "reconciliation"):
+            principal, pending = prepare()
+            extracted = worker("extraction", pending)
+            handoff(principal, extracted)
+            live = worker("index", pending)
+            if competitor == "completion":
+                def publish_current():
+                    chunks = [owned_chunk(live, slot) for slot in ("content_1", "content_2")]
+                    assert storage.publish_rag_index(live.project_id, chunks, [])
+                    job_runtime.transition_job(live.job_id, Status.INDEXING)
+                run(principal, live, publish_current)
+
+            def terminal_index_failure():
+                try:
+                    return run(principal, live, lambda: job_runtime.retry_or_fail_job(
+                        None, job_id=live.job_id, project_id=live.project_id,
+                        exc=OperationFailure(Failure("INDEX_INCOMPATIBLE", "indexing", "collection_validation",
+                                                     "Incompatible index.", retryable=False)),
+                        error_code="INDEXING_FAILED", fallback_message="Indexing failed.",
+                    ))
+                except job_runtime.WorkerTaskFailedError as exc:
+                    assert exc.recording_error is None
+                    return "recorded"
+
+            def competing_completion():
+                from fastapi import HTTPException
+                try:
+                    return run(principal, live, lambda: job_runtime.complete_indexed_job(
+                        live.job_id, live.project_id, Status.PARTIAL_READY,
+                    ))
+                except HTTPException as exc:
+                    assert exc.status_code == 409
+                    return "rejected"
+                except authority.ExecutionRejected as exc:
+                    assert exc.failure.code in {"STALE_EXECUTION", "EXECUTION_PHASE_MISMATCH"}
+                    return "rejected"
+
+            other = (competing_completion if competitor == "completion" else terminal_index_failure
+                     if competitor == "failure" else lambda: usage_reconciliation.reconcile_failed_reservation(
+                         live.reservation_id, owner_user_id=live.user_id,
+                     ))
+            race(terminal_index_failure, other, normalize_rejections=False)
+            with database() as session:
+                job = session.get(IngestionJob, live.job_id)
+                reservation = session.get(AnalysisReservation, live.reservation_id)
+                entitlement = session.get(UserEntitlement, live.user_id)
+                assert job.lease_expires_at is None and job.completed_at is not None
+                if job.status == "PARTIAL_READY":
+                    assert competitor == "completion" and reservation.state == "completed"
+                    assert (entitlement.reserved, entitlement.consumed) == (0, 1)
+                    assert session.get(Project, live.project_id).status == "partial_ready"
+                else:
+                    assert job.status == "FAILED" and job.error_code == "INDEX_INCOMPATIBLE"
+                    assert session.get(Project, live.project_id).status == "failed"
+                    assert reservation.state == ("needs_reconciliation" if competitor == "completion" else "failed")
+                    assert (entitlement.reserved, entitlement.consumed) == (int(competitor == "completion"), 0)
+                terminal_events = session.scalars(select(UsageEvent).where(
+                    UsageEvent.reference_id == live.reservation_id,
+                    UsageEvent.kind.in_(("analysis_failed", "analysis_completed")),
+                )).all()
+                assert len(terminal_events) == int(reservation.state in ("failed", "completed"))
+                assert session.scalar(select(ProviderOperation.id).where(
+                    ProviderOperation.reservation_id == live.reservation_id,
+                )) is None
+                assert session.get(BudgetAccount, live.user_id).reserved_usd == 0

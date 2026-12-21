@@ -136,7 +136,7 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     from app.services.execution_authority import current_execution
     from tests.extraction_receipt_fixtures import owned_chunk
 
-    def index_with_isolated_vectors(project_id):
+    def index_with_isolated_vectors(project_id, *, raise_on_failure=False):
         claim = current_execution.get()
         chunks = [owned_chunk(claim, slot) for slot in ("content_1", "content_2")]
         assert storage.publish_rag_index(project_id, chunks, [])

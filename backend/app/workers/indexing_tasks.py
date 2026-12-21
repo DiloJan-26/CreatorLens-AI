@@ -2,6 +2,7 @@ from app.workers.owned_execution import owned_task
 import logging
 
 from app.core.logging import diagnostic_scope
+from app.core.failures import Failure, OperationFailure
 
 from app.rag.indexing_service import index_project
 from app.services.execution_authority import require_execution, reject
@@ -20,8 +21,11 @@ from app.workers.job_runtime import (
 logger = logging.getLogger(__name__)
 
 
-class EvidenceIndexingError(RuntimeError):
+class EvidenceIndexingError(OperationFailure):
     """Raised when the existing indexing service reports a failed result."""
+
+    def __init__(self, message):
+        super().__init__(Failure("INDEXING_FAILED", "indexing", "index_result", message, retryable=False))
 
 
 def completion_status_for_content(
@@ -65,20 +69,21 @@ def index_project_task(self, job_id: str) -> dict[str, str]:
         )
         with diagnostic_scope(job_id=job_id, project_id=project_id,
                               task_id=getattr(self.request, "id", None)):
-            index_result = index_project(project_id)
-        transition_job(job_id, IngestionJobStatus.INDEXING)
+            index_result = index_project(project_id, raise_on_failure=True)
         if index_result.status != "indexed":
             raise EvidenceIndexingError(
                 index_result.message or "Evidence indexing failed."
             )
+        transition_job(job_id, IngestionJobStatus.INDEXING)
 
         final_status = completion_status_for_content(
             list_video_records(project_id)
         )
         if final_status == IngestionJobStatus.FAILED:
-            raise EvidenceIndexingError(
-                "No usable extracted content remained after indexing."
-            )
+            raise OperationFailure(Failure(
+                "INDEX_EVIDENCE_MISSING", "indexing", "completion",
+                "No usable extracted content remained after indexing.", retryable=False,
+            ))
 
         complete_indexed_job(job_id, project_id, final_status)
         logger.info(

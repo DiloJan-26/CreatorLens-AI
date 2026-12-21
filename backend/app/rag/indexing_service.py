@@ -1,7 +1,8 @@
 import logging
 
 from app.core.config import get_settings
-from app.core.failures import Failure, classify_failure
+from app.core.failures import Failure, OperationFailure
+from app.core.indexing_failures import IndexingFailure, classify_index_failure
 from app.core.logging import report_failure
 from app.models.rag import IndexProjectResponse, OwnedIndexChunk, RagChunk
 from app.rag.chunk_builder import build_project_chunks
@@ -28,12 +29,22 @@ class ProjectIndexingNotFoundError(Exception):
 logger = logging.getLogger(__name__)
 
 
-def index_project(project_id: str) -> IndexProjectResponse:
+def index_project(project_id: str, *, raise_on_failure: bool = False) -> IndexProjectResponse:
+    """Keep the HTTP response contract while preserving typed worker failures."""
+    try:
+        return _index_project(project_id)
+    except IndexingFailure as exc:
+        if raise_on_failure:
+            raise
+        return _failed_response(project_id, exc.chunks, exc.failure.public_message)
+
+
+def _index_project(project_id: str) -> IndexProjectResponse:
     """Build one project's index using persisted evidence and no provider extraction."""
     if get_project_record(project_id) is None:
         raise ProjectIndexingNotFoundError("Project not found.")
     if not is_qdrant_configured():
-        return _failed_response(project_id, [], "Qdrant is not configured.")
+        _fail_index(project_id, [], "VECTOR_STORE_UNCONFIGURED", "collection_validation", "Qdrant is not configured.")
 
     chunks: list[RagChunk] = []
     stage = "source_snapshot"
@@ -47,14 +58,14 @@ def index_project(project_id: str) -> IndexProjectResponse:
         stage = "chunk_construction"
         drafts = build_project_chunks(project_id)
         if not drafts:
-            return _failed_response(project_id, [], "No extracted content data found to index.")
+            _fail_index(project_id, [], "INDEX_EVIDENCE_MISSING", stage, "No extracted content data found to index.")
         texts = [chunk.text for chunk in drafts]
         stage = "embedding_input"
         validate_embedding_inputs(texts)
 
         for chunk in drafts:
             if not source_snapshot.owns(chunk.model_dump(), project_id):
-                return _failed_response(project_id, drafts, "Source evidence changed or could not be verified.")
+                _fail_index(project_id, drafts, "INDEX_SOURCE_INVALID", stage, "Source evidence changed or could not be verified.")
             text_hash = hash_chunk(chunk.text)
             chunks.append(chunk.model_copy(update={
                 "qdrant_point_id": None,
@@ -71,7 +82,7 @@ def index_project(project_id: str) -> IndexProjectResponse:
         for chunk in chunks:
             chunk.qdrant_point_id = point_ids[chunk.chunk_id]
         if len(point_ids) != len(chunks):
-            return _failed_response(project_id, chunks, "Evidence chunks contain duplicate identities.")
+            _fail_index(project_id, chunks, "INDEX_IDENTITIES_INVALID", stage, "Evidence chunks contain duplicate identities.")
         records = [chunk.model_dump() for chunk in chunks]
 
         stage = "collection_validation"
@@ -90,7 +101,7 @@ def index_project(project_id: str) -> IndexProjectResponse:
                 checkpoint(project_id, stage, "index")
             generated = embed_texts([chunk.text for chunk in to_embed]) if to_embed else []
             if len(generated) != len(to_embed) or not all(valid_vector(v, compatibility.dimension) for v in generated):
-                return _failed_response(project_id, chunks, "Embedding service returned no usable vectors.")
+                _fail_index(project_id, chunks, "EMBEDDING_OUTPUT_INVALID", stage, "Embedding service returned no usable vectors.")
             generated_by_id = dict(zip((chunk.chunk_id for chunk in to_embed), generated, strict=True))
             vectors = [
                 generated_by_id[chunk.chunk_id] if chunk.chunk_id in generated_by_id
@@ -103,14 +114,14 @@ def index_project(project_id: str) -> IndexProjectResponse:
             stage = "vector_readback"
             verified.update(read_compatible_vectors([chunk.model_dump() for chunk in missing], compatibility))
             if len(verified) != len(records):
-                _log_index_failure(project_id, "INDEX_VERIFICATION_FAILED", "vector_readback")
-                return _failed_response(project_id, chunks, "Vector write was incomplete or incompatible. Retry indexing.")
+                _fail_index(project_id, chunks, "INDEX_VERIFICATION_FAILED", stage,
+                            "Vector write was incomplete or incompatible. Retry indexing.", retryable=True)
             reused_all = not to_embed
 
         stage = "source_freshness"
         if read_source_snapshot(project_id) != source_snapshot:
-            _log_index_failure(project_id, "INDEX_SOURCE_CHANGED", "source_freshness")
-            return _failed_response(project_id, chunks, "Source evidence changed during indexing. Retry indexing.")
+            _fail_index(project_id, chunks, "INDEX_SOURCE_CHANGED", stage,
+                        "Source evidence changed during indexing. Retry indexing.", retryable=True)
         stage = "sql_publication"
         published = previous != records and publish_rag_index(project_id, chunks, previous)
         if not published:
@@ -118,27 +129,27 @@ def index_project(project_id: str) -> IndexProjectResponse:
             if {row["chunk_id"]: row for row in get_rag_chunks(project_id)} != {
                 row["chunk_id"]: row for row in records
             }:
-                _log_index_failure(project_id, "INDEX_PUBLICATION_CONFLICT", "sql_publication")
-                return _failed_response(project_id, chunks, "The index changed during publication. Retry indexing.")
+                _fail_index(project_id, chunks, "INDEX_PUBLICATION_CONFLICT", stage,
+                            "The index changed during publication. Retry indexing.", retryable=True)
         if read_source_snapshot(project_id) != source_snapshot:
-            _log_index_failure(project_id, "INDEX_SOURCE_CHANGED", "post_publication_freshness")
-            return _failed_response(project_id, chunks, "Source evidence changed during publication. Retry indexing.")
+            _fail_index(project_id, chunks, "INDEX_SOURCE_CHANGED", "post_publication_freshness",
+                        "Source evidence changed during publication. Retry indexing.", retryable=True)
 
-    except ExecutionRejected:
+    except (ExecutionRejected, OperationFailure):
         raise
     except (EmbeddingInputError, QdrantCollectionError, QdrantConfigurationError) as exc:
         code = ("EMBEDDING_INPUT_INVALID" if isinstance(exc, EmbeddingInputError)
                 else "INDEX_INCOMPATIBLE" if isinstance(exc, QdrantCollectionError)
                 else "VECTOR_STORE_UNAVAILABLE")
-        _log_index_failure(project_id, code, stage, exc)
-        return _failed_response(project_id, chunks, str(exc))
+        # These application-owned exceptions contain controlled configuration or
+        # token-budget diagnostics. Preserve their existing public error contract.
+        _fail_index(project_id, chunks, code, stage, str(exc), exc=exc)
     except Exception as exc:
         code = {"collection_validation": "VECTOR_STORE_UNAVAILABLE",
                 "vector_readback": "INDEX_VERIFICATION_FAILED",
                 "vector_upsert": "INDEX_UPSERT_FAILED",
                 "sql_publication": "INDEX_PUBLICATION_FAILED"}.get(stage, "INDEXING_FAILED")
-        _log_index_failure(project_id, code, stage, exc)
-        return _failed_response(project_id, chunks, "Could not build or verify the evidence index. Retry indexing.")
+        _fail_index(project_id, chunks, code, stage, "Could not build or verify the evidence index.", exc=exc)
 
     # Leave unreferenced generations untouched so failed or concurrent builds cannot
     # delete a valid publication. Retrieval filters to the exact verified manifest.
@@ -149,11 +160,11 @@ def index_project(project_id: str) -> IndexProjectResponse:
     )
 
 
-def _log_index_failure(project_id, code, stage, exc=None):
-    failure = Failure(code, "indexing", stage, "Evidence index processing failed.")
-    if exc is not None:
-        failure = classify_failure(exc, failure)
+def _fail_index(project_id, chunks, code, stage, message, *, retryable=False, exc=None):
+    failure = (classify_index_failure(exc, stage, code, message=message) if exc is not None
+               else Failure(code, "indexing", stage, message, retryable=retryable))
     report_failure(logger, "indexing.failed", failure, exc, level=logging.WARNING, project_id=project_id)
+    raise IndexingFailure(failure, chunks) from exc
 
 
 def _cache_key(record: ChunkRecord) -> tuple[object, ...]:
@@ -200,6 +211,8 @@ def _record_embedding_observation(project_id: str, *, reused: bool) -> None:
             project_id,
             embedding_reused=reused,
         )
+    except ExecutionRejected:
+        raise
     except Exception:
         logger.warning(
             "Could not persist embedding cache observation project_id=%s",

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from kombu.exceptions import EncodeError
+from app.core.failures import Failure, OperationFailure
 
 from app.db.models.account import DispatchOutbox, UserEntitlement
 from app.db.models.extraction_receipt import ExtractionReceipt
@@ -243,7 +244,9 @@ def test_interrupted_index_reclaims_receipts_and_publishes_a_new_generation(
         if failure in {"after_sql", "completion"}:
             with pytest.raises(job_runtime.WorkerTaskFailedError, match="local recovery"):
                 job_runtime.retry_or_fail_job(
-                    SimpleNamespace(), job_id=job.id, project_id=project, exc=RuntimeError(),
+                    SimpleNamespace(), job_id=job.id, project_id=project,
+                    exc=OperationFailure(Failure("INDEX_COMPLETION_INTERRUPTED", "indexing", "completion",
+                                                 "Local indexing interrupted.", retryable=True)),
                     error_code="INDEXING_FAILED", fallback_message="Local indexing interrupted.",
                 )
         else:
@@ -321,6 +324,7 @@ def test_recovery_rebuilds_verified_publication_through_the_index_worker(
     db_session, owned, recovery_clock, offline_vector_index, monkeypatch,
 ):
     from app.rag import chunk_builder, index_compatibility, indexing_service
+    from app.services import metric_source_service as metrics
     from app.workers import indexing_tasks
     from app.extraction import bounded_provider
 
@@ -330,18 +334,23 @@ def test_recovery_rebuilds_verified_publication_through_the_index_worker(
         (index_compatibility, ("list_video_records", "list_metric_source_records", "get_transcript_segments")),
         (indexing_service, ("get_project_record", "get_rag_chunks", "publish_rag_index")),
         (indexing_tasks, ("list_video_records",)),
+        (metrics, ("get_project_record", "list_video_records", "list_metric_source_records", "upsert_metric_source_record")),
     ):
         for name in names:
             monkeypatch.setattr(module, name, getattr(storage, name))
     monkeypatch.setattr(indexing_service, "build_project_chunks", chunk_builder.build_project_chunks)
-    monkeypatch.setattr(chunk_builder, "_metric_source_text", lambda *args: "")
     monkeypatch.setattr(indexing_service, "read_source_snapshot", index_compatibility.read_source_snapshot)
     monkeypatch.setattr(owned_execution, "get_settings", lambda: settings)
     monkeypatch.setattr(bounded_provider, "request", lambda *args: pytest.fail("Recovery requested paid extraction."))
-    move_to_index(db_session, job, reservation)
+    from tests.extraction_receipt_fixtures import persist_slot
+    for slot in ("content_1", "content_2"):
+        persist_slot(project, slot)
+    metrics.ensure_public_metric_records(project)
+    owned_execution.queue_index(reservation.id, job.id)
     with monkeypatch.context() as patch:
         def failed_completion(*args):
-            raise RuntimeError("Completion interrupted after verified publication.")
+            raise OperationFailure(Failure("INDEX_COMPLETION_INTERRUPTED", "indexing", "completion",
+                                           "Completion interrupted after verified publication.", retryable=True))
         patch.setattr(indexing_tasks, "complete_indexed_job", failed_completion)
         with pytest.raises(job_runtime.WorkerTaskFailedError, match="local recovery"):
             indexing_tasks.index_project_task.run(job.id)

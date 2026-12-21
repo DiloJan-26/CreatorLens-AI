@@ -12,7 +12,8 @@ from app.services.evidence_quality import validate_extraction
 from app.services.evidence_window import select_evidence_window
 from app.models.rag import RagChunk, RagPlatform, RagSourceType
 from app.services.hash_service import hash_chunk, hash_embedding
-from app.services.metric_source_service import get_metric_summary
+from app.services.metric_source_service import MetricRecordNotFoundError, MetricValidationError, get_metric_summary
+from app.services.execution_authority import ExecutionRejected
 from app.services.storage_compat_service import (
     get_project_detail_record,
     get_transcript_segments,
@@ -432,7 +433,9 @@ def _segments_length(segments: list[dict[str, Any]]) -> int:
 def _metric_source_text(project_id: str, platform: RagPlatform, slot: str | None = None) -> str:
     try:
         summary = get_metric_summary(project_id)
-    except Exception:
+    except ExecutionRejected:
+        raise
+    except (MetricRecordNotFoundError, MetricValidationError):
         return ""
 
     source_record = next(
