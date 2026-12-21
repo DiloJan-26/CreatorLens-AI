@@ -7,12 +7,14 @@ from sqlalchemy import literal, or_, select
 
 from app.core.config import get_settings, setting_value
 from app.core.failures import Failure
+from app.core.indexing_failures import RECOVERABLE_INDEX_CODES
 from app.core.logging import report_failure
 from app.db.models.account import ACTIVE_STATES, AnalysisReservation, AppUser, DispatchOutbox, ProviderOperation
 from app.db.models.ingestion_job import IngestionJob
 from app.db.models.project import Project
 from app.db.repositories.extraction_receipt_repository import verify_receipts
 from app.db.repositories.job_repository import JobRepository
+from app.db.repositories.project_repository import ProjectRepository
 from app.db.session import database_session
 from app.schemas.ingestion import IngestionJobStatus as Status, TERMINAL_JOB_STATUSES
 from app.services.execution_authority import (
@@ -110,6 +112,8 @@ def recover_job(job_id, *, settings=None, owner_user_id=None) -> RecoveryResult:
             code = "INDEX_RECOVERY_REVIEW_REQUIRED"
         elif job.retry_count >= setting_value(settings, "indexing_recovery_max_attempts"):
             code = "INDEX_RECOVERY_EXHAUSTED"
+        elif job.error_code and job.error_code not in RECOVERABLE_INDEX_CODES:
+            code = job.error_code
         elif not outbox or outbox.state != "claimed" or lineage < 1 or lineage >= claim.generation:
             code = "INDEX_HANDOFF_UNVERIFIED"
         elif outbox.attempts >= setting_value(settings, "outbox_max_attempts"):
@@ -139,6 +143,7 @@ def recover_job(job_id, *, settings=None, owner_user_id=None) -> RecoveryResult:
             return RecoveryResult(job.id, "index_requeued", reason, reservation.id, False, exposure, outbox.id, operation_id)
 
         end_execution(session, job, claim, code)
+        ProjectRepository(session).update_status(job.project_id, "failed")
         if outbox and outbox.state != "claimed":
             from app.workers.dispatch_outbox import close_outbox
             close_outbox(outbox, "exhausted" if code == "DISPATCH_ATTEMPTS_EXHAUSTED" else "closed")

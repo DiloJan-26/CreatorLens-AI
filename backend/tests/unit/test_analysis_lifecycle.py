@@ -1,5 +1,6 @@
 """Exact-owner lifecycle and accounting checks against isolated SQL."""
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
@@ -161,7 +162,14 @@ def test_cancel_verified_recovery_preserves_index_and_rejects_late_operations(
     job.lease_expires_at = authority.database_now(db_session) - timedelta(microseconds=1)
     db_session.flush()
     assert execution_recovery.recover_job(job.id, settings=settings).action == "index_requeued"
-    assert lifecycle.cancel_analysis(project_id, job.id).cancellation_applied
+    cancelled = lifecycle.cancel_analysis(project_id, job.id)
+    assert cancelled.cancellation_applied and cancelled.credit_disposition == "held"
+    assert cancelled.reconciliation_required and cancelled.financial_state_verified
+    assert reservation.state == "processing"
+    assert account_usage.balance(db_session, reservation.user_id)["reserved"] == 1
+    assert financial.reconcile_failed_reservation(
+        reservation.id, owner_user_id=reservation.user_id,
+    ).reason == "publication_or_completion_protected"
     assert execution_recovery.recover_job(job.id, settings=settings).action == "unchanged"
     assert db_session.get(DispatchOutbox, live.outbox_id).state == "closed"
     assert job.index_publication_digest == digest
@@ -178,6 +186,77 @@ def test_cancel_verified_recovery_preserves_index_and_rejects_late_operations(
         with pytest.raises(HTTPException) as terminal:
             job_runtime.complete_indexed_job(job.id, project_id, Status.PARTIAL_READY)
     assert terminal.value.status_code == 409
+
+
+@pytest.mark.parametrize("publish_first", [True, False])
+def test_cancel_index_settlement_follows_committed_publication(
+    db_session, owned, transactions, offline_vector_index, monkeypatch, publish_first,
+):
+    from qdrant_client.models import Distance, PointStruct, VectorParams
+    from app.db.repositories.extraction_receipt_repository import verify_receipts, verified_publication_digest
+
+    principal, project_id, reservation, job, settings = owned
+    for module in (storage, authority, job_runtime, owned_execution):
+        monkeypatch.setattr(module, "database_session", transactions)
+    monkeypatch.setattr("app.workers.dispatch_outbox.dispatch", lambda **_: 1)
+    for slot in ("content_1", "content_2"):
+        persist_slot(project_id, slot)
+    owned_execution.queue_index(reservation.id, job.id)
+    live = authority.claim_phase(db_session, job, reservation, "index", settings, f"index:{job.id}")
+    chunk = owned_chunk(live)
+    stale_chunk = owned_chunk(replace(live, generation=live.generation - 1))
+    client = offline_vector_index.client
+    # Remote artifacts from current and superseded generations alone cannot
+    # establish a SQL-authoritative publication or consume an analysis credit.
+    client.create_collection("cancel_staged", vectors_config=VectorParams(size=2, distance=Distance.COSINE))
+    client.upsert("cancel_staged", [
+        PointStruct(id=row.qdrant_point_id, vector=[0.3, 0.4], payload=row.model_dump())
+        for row in (chunk, stale_chunk)
+    ])
+    money = _budgets(db_session)
+    with authority.execution_scope(live):
+        if publish_first:
+            assert storage.publish_rag_index(project_id, [chunk], [])
+            accepted = verify_receipts(db_session, live, db_session.get(Project, project_id), "cancellation_fixture")
+            assert job.index_publication_digest == verified_publication_digest(
+                db_session, live, accepted, "cancellation_fixture",
+            )
+        else:
+            assert storage.get_rag_chunks(project_id) == [] and job.index_publication_digest is None
+        digest = job.index_publication_digest
+        result = lifecycle.cancel_analysis(project_id, job.id)
+        assert result.cancellation_applied and result.financial_state_verified
+        assert (result.credit_disposition, result.reconciliation_required) == (
+            "held" if publish_first else "released", publish_first,
+        )
+        assert (reservation.state, job.status, job.execution_generation, job.lease_expires_at) == (
+            "processing" if publish_first else "failed", "FAILED", 3, None,
+        )
+        for execution, candidate in ((live, chunk), (replace(live, generation=1), stale_chunk)):
+            with authority.execution_scope(execution), pytest.raises(authority.ExecutionRejected) as rejected:
+                storage.publish_rag_index(project_id, [candidate], storage.get_rag_chunks(project_id))
+            assert rejected.value.failure.code == "STALE_EXECUTION"
+        with pytest.raises(HTTPException) as terminal:
+            job_runtime.complete_indexed_job(job.id, project_id, Status.PARTIAL_READY)
+        assert terminal.value.status_code == 409
+    for _ in range(2):
+        settled = financial.reconcile_failed_reservation(reservation.id, owner_user_id=principal.user_id)
+        assert (settled.reason, settled.changed, settled.credits_released) == (
+            "publication_or_completion_protected" if publish_first else "already_closed", False, 0,
+        )
+    assert not lifecycle.cancel_analysis(project_id, job.id).cancellation_applied
+    balance = account_usage.balance(db_session, principal.user_id)
+    assert (balance["reserved"], balance["completed"]) == (int(publish_first), 0)
+    assert job.index_publication_digest == digest
+    assert storage.get_rag_chunks(project_id) == ([chunk.model_dump()] if publish_first else [])
+    assert len(client.retrieve("cancel_staged", [chunk.qdrant_point_id, stale_chunk.qdrant_point_id])) == 2
+    assert _budgets(db_session) == money
+    assert db_session.scalar(select(ProviderOperation.id)) is None
+    terminal_events = db_session.scalars(select(UsageEvent.kind).where(
+        UsageEvent.reference_id == reservation.id,
+        UsageEvent.kind.in_(("analysis_failed", "analysis_completed")),
+    )).all()
+    assert terminal_events == ([] if publish_first else ["analysis_failed"])
 
 
 @pytest.mark.parametrize("state", [Status.READY, Status.PARTIAL_READY, Status.FAILED])

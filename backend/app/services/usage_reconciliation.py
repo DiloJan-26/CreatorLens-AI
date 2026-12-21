@@ -160,13 +160,13 @@ def _credit_decision(session, reservation_id, owner_user_id, *, apply):
     if any(row.state in UNRESOLVED_STATES for row in operations):
         return replace(decision, reason="unresolved_provider_operation")
     verified_ended = any(not _verified_no_send(session, row) for row in operations)
-    if verified_ended:
-        # Reuse the complete, existing credit assessment. This includes confirmed
-        # adapter events, conflicts, receipts, publication protection and ledger checks.
-        from app.services.operator_credit import _snapshot
-        review = _snapshot(session, entitlement, job, reservation, project, apply=True)
-        if not review["permitted"]:
-            return replace(decision, reason=review["reason"])
+    # Publication and completion protect a credit independently of provider
+    # exposure, including zero-request cache hits and verified no-send failures.
+    # Apply the existing assessment to every release candidate under these locks.
+    from app.services.operator_credit import _snapshot
+    review = _snapshot(session, entitlement, job, reservation, project, apply=True)
+    if not review["permitted"]:
+        return replace(decision, reason=review["reason"])
     if not failed_credit_ledger(session, reservation, entitlement)["consistent"]:
         return replace(decision, reason="financial_ledger_mismatch")
     if not apply:

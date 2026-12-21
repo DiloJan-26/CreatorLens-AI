@@ -214,6 +214,42 @@ def test_admission_refreshes_preloaded_entitlement_under_lock(db_session, owned)
 
 
 @pytest.mark.parametrize("operation_exists", [False, True])
+@pytest.mark.parametrize("protection", ["publication", "completion"])
+def test_no_send_credit_release_respects_publication_and_completion(
+    db_session, owned, local_reconciliation, operation_exists, protection,
+):
+    principal, _, reservation, job, _ = owned
+    identifier = admit(db_session, owned) if operation_exists else None
+    _held_execution(db_session, owned)
+    if operation_exists:
+        assert _resolve_operation(reservation, identifier).decision == "verified_no_send"
+    if protection == "publication":
+        job.index_publication_digest = "a" * 64
+    else:
+        reservation.completion_mode = "deterministic"
+    db_session.flush()
+    money = _budgets(db_session)
+    preview = reconciliation.inspect_failed_reconciliation(reservation.id, owner_user_id=principal.user_id)
+    assert (preview.reason, preview.changed, preview.credits_released) == (
+        "publication_or_completion_protected", False, 0,
+    )
+    for _ in range(2):
+        decision = _resolve_credit(reservation)
+        assert (decision.reason, decision.changed, decision.credits_released) == (
+            "publication_or_completion_protected", False, 0,
+        )
+    db_session.expire_all()
+    entitlement = db_session.get(UserEntitlement, principal.user_id)
+    assert (reservation.state, entitlement.reserved, entitlement.consumed) == ("needs_reconciliation", 1, 0)
+    assert _budgets(db_session) == money
+    assert db_session.scalar(select(UsageEvent.id).where(
+        UsageEvent.reference_id == reservation.id, UsageEvent.kind == "analysis_failed",
+    )) is None
+    if operation_exists:
+        assert db_session.get(ProviderOperation, identifier).state == "safe_failure"
+
+
+@pytest.mark.parametrize("operation_exists", [False, True])
 def test_no_send_and_single_credit_release_preserve_monetary_ceilings(
     db_session, owned, local_reconciliation, operation_exists,
 ):
@@ -237,6 +273,8 @@ def test_no_send_and_single_credit_release_preserve_monetary_ceilings(
     assert (preview.reason, preview.changed, preview.execution_active) == ("eligible", False, False)
     result = _resolve_credit(reservation)
     assert (result.reason, result.changed, result.credits_released) == ("credit_released", True, 1)
+    entitlement = db_session.get(UserEntitlement, principal.user_id)
+    assert (reservation.state, entitlement.reserved, entitlement.consumed) == ("failed", 0, 0)
     assert _resolve_credit(reservation).reason == "already_closed"
     assert account_usage.balance(db_session, principal.user_id)["available"] == 5
     assert job.status == "FAILED" and _budgets(db_session) == ceilings

@@ -117,7 +117,7 @@ def require_execution(boundary: str, phase: Phase | None = None) -> ExecutionCla
     claim = current_execution.get()
     principal = current_principal.get()
     if claim is None or principal is None or principal.user_id != claim.user_id or (phase and phase != claim.phase):
-        reject("EXECUTION_CONTEXT_REQUIRED", boundary, claim)
+        reject("EXECUTION_CONTEXT_REQUIRED", boundary, claim, expected_execution_phase=phase)
     return claim
 
 

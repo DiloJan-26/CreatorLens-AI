@@ -1,5 +1,7 @@
 from typing import Any
 
+from app.services.execution_authority import checkpoint, current_execution
+
 from app.models.metrics import (
     MetricCompletenessItem,
     MetricSourceRecord,
@@ -145,7 +147,14 @@ def save_verified_metrics(
 
 
 def get_metric_summary(project_id: str) -> MetricSummaryResponse:
-    ensure_public_metric_records(project_id)
+    execution = current_execution.get()
+    if execution is not None and execution.phase == "index":
+        # Extraction seeds these records. Index construction must not mutate its
+        # source snapshot or borrow extraction authority merely to read metrics.
+        checkpoint(project_id, "metric_source_read", "index")
+        _ensure_project_exists(project_id)
+    else:
+        ensure_public_metric_records(project_id)
     records = [
         MetricSourceRecord(**record)
         for record in list_metric_source_records(project_id)
