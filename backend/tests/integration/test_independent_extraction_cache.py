@@ -93,7 +93,8 @@ def test_independent_cache_provider_counts(db_session, owned, local_boundaries, 
                                transcript_age=48 if mode in {"expired", "expired_transcript", "split_sources"} else 1, defect=mode)
             original = dict(snapshot.raw_payload)
             if mode == "older":
-                seed(db_session, owner, config, defect="malformed")
+                _, newer = seed(db_session, owner, config, defect="malformed")
+                newer.captured_at = snapshot.captured_at + timedelta(seconds=1)
             if mode == "split_sources":
                 _, transcript_snapshot = seed(db_session, owner, config, metadata_age=48)
                 original["transcript_evidence"] = transcript_snapshot.raw_payload["transcript_evidence"]
@@ -125,9 +126,12 @@ def test_independent_cache_provider_counts(db_session, owned, local_boundaries, 
 
 def test_candidate_guard_stops_at_bound(db_session, owned):
     owner, _, _, _, config = owned
-    seed(db_session, owner, config)
-    for _ in range(storage.CACHE_CANDIDATE_LIMIT):
-        seed(db_session, owner, config, defect="malformed")
+    _, older = seed(db_session, owner, config)
+    # Establish ordering independently of OS clock resolution and the UUID tie-breaker.
+    for index in range(storage.CACHE_CANDIDATE_LIMIT):
+        _, newer = seed(db_session, owner, config, defect="malformed")
+        newer.captured_at = older.captured_at + timedelta(seconds=index + 1)
+    db_session.flush()
     candidates = storage.read_extraction_candidates(db_session, URL, "youtube", owner.user_id)
     assert len(candidates) == storage.CACHE_CANDIDATE_LIMIT and all(candidate is None for candidate in candidates)
     assert not project_service.has_reusable_extraction(db_session, URL, "youtube", config)

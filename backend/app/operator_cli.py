@@ -15,6 +15,7 @@ from app.core.failures import OperationalHTTPError
 from app.core.identity import IdentityRejected
 from app.db.session import maintenance_sql_limits
 from app.services import operator_credit as credit
+from app.services import operator_provider as provider
 from app.services import source_recovery as sources
 from app.services import legacy_reconciliation as legacy
 from app.services import vector_maintenance as vectors
@@ -30,21 +31,30 @@ def _parser():
     parser = _OperatorParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("credit-preview", "credit-apply", "vector-preview", "vector-apply", "source-preview", "source-apply",
-                 "legacy-preview", "legacy-apply", "legacy-recover"):
+                 "legacy-preview", "legacy-apply", "legacy-recover", "provider-outcome-preview", "provider-outcome-apply"):
         command = commands.add_parser(name)
         command.add_argument("--owner", required=True)
         if name.startswith(("credit", "legacy")):
             command.add_argument("--reservation", required=True)
+        elif name.startswith("provider-outcome"):
+            command.add_argument("--reservation", required=True)
+            command.add_argument("--operation", required=True)
+            if name.endswith("preview"):
+                command.add_argument("--evidence-file", required=True)
         elif name.startswith("source"):
             command.add_argument("--project", required=True)
             command.add_argument("--slot", required=True, choices=("content_1", "content_2"))
+            command.add_argument("--uncertain-operation")
         else:
             command.add_argument("--project", required=True)
             command.add_argument("--job", required=True)
             command.add_argument("--generation", required=True, type=int)
             command.add_argument("--namespace", required=True)
         if name in {"source-apply", "legacy-apply"}:
-            command.add_argument("--confirm", required=True, choices=[sources.ACTION if name == "source-apply" else legacy.ACTION])
+            choices = [sources.ACTION, sources.UNCERTAIN_ACTION] if name == "source-apply" else [legacy.ACTION]
+            command.add_argument("--confirm", required=True, choices=choices)
+        elif name == "provider-outcome-apply":
+            command.add_argument("--confirm", required=True, choices=[provider.ACTION])
         elif name.endswith("apply"):
             command.add_argument("--preview", required=True)
             command.add_argument("--confirm", required=True,
@@ -55,6 +65,17 @@ def _parser():
         if name == "vector-preview":
             command.add_argument("--offset")
     return parser
+
+
+def _provider_evidence(path):
+    try:
+        with open(path, "rb") as evidence:
+            data = evidence.read(8193)
+        if len(data) > 8192:
+            raise ValueError
+        return json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        raise OperatorDenied("EXTERNAL_EVIDENCE_FILE_INVALID") from None
 
 
 def _recover_legacy(args):
@@ -131,6 +152,8 @@ def main(argv=None):
                 preview = getpass.getpass("Signed source recovery preview: ")
             elif args.command == "legacy-apply":
                 preview = getpass.getpass("Signed legacy closure preview: ")
+            elif args.command == "provider-outcome-apply":
+                preview = getpass.getpass("Signed provider outcome preview: ")
         with maintenance_sql_limits():
             operator = Operator.authenticate(bearer)
             if args.command == "credit-preview":
@@ -139,10 +162,18 @@ def main(argv=None):
                 result = credit.apply_credit(operator, args.reservation, args.owner, args.preview,
                                              action=args.resolution, confirmation=args.confirm, reason=args.reason)
             elif args.command == "source-preview":
-                result = sources.preview_source(operator, args.owner, args.project, args.slot, get_settings())
+                uncertainty = {"uncertain_operation": args.uncertain_operation} if args.uncertain_operation else {}
+                result = sources.preview_source(operator, args.owner, args.project, args.slot, get_settings(), **uncertainty)
             elif args.command == "source-apply":
+                uncertainty = {"uncertain_operation": args.uncertain_operation} if args.uncertain_operation else {}
                 result = sources.apply_source(operator, args.owner, args.project, args.slot, preview,
-                                              confirmation=args.confirm, settings=get_settings())
+                                              confirmation=args.confirm, settings=get_settings(), **uncertainty)
+            elif args.command == "provider-outcome-preview":
+                result = provider.preview_outcome(operator, args.owner, args.reservation, args.operation,
+                                                  _provider_evidence(args.evidence_file), get_settings())
+            elif args.command == "provider-outcome-apply":
+                result = provider.apply_outcome(operator, args.owner, args.reservation, args.operation, preview,
+                                               confirmation=args.confirm, settings=get_settings())
             elif args.command == "legacy-preview":
                 result = legacy.preview_legacy(operator, args.owner, args.reservation)
             elif args.command == "legacy-apply":

@@ -21,6 +21,9 @@ UNRESOLVED_STATES = ("admitted", "running", "needs_reconciliation")
 OPEN_FOR_REVIEW = ("reserved", "processing")
 OUTCOME_EVENT = "provider_confirmed_outcome"
 CONFLICT_EVENT = "provider_outcome_conflict"
+EXTERNAL_CLOSED = "externally_closed"
+EXTERNAL_EVENT = "operator_provider_outcome"
+LATE_EXTERNAL_EVENT = "provider_external_outcome_corroborated"
 logger = logging.getLogger(__name__)
 
 
@@ -110,6 +113,66 @@ def flag_uncertain(session, operation, reservation, *, event_prefix):
     return True
 
 
+def operation_event(session, operation, kind):
+    return session.scalar(select(UsageEvent).where(
+        UsageEvent.event_key == f"{kind}:{operation.id}", UsageEvent.kind == kind,
+        UsageEvent.user_id == operation.user_id, UsageEvent.reference_id == operation.id,
+    ))
+
+
+def external_resolution(session, operation, job):
+    if (operation.state not in (EXTERNAL_CLOSED, "needs_reconciliation")
+            or operation.kind not in EXTRACTION_KINDS or job is None):
+        return None
+    audit = operation_event(session, operation, EXTERNAL_EVENT)
+    facts = audit.details if audit else {}
+    evidence = facts.get("evidence", {})
+    if (facts.get("prior_state") != "needs_reconciliation" or not facts.get("operator_id")
+            or (facts.get("owner_id"), facts.get("project_id"), facts.get("reservation_id"), facts.get("job_id"),
+                facts.get("operation_id"), facts.get("kind"), facts.get("slot"),
+                facts.get("operation_key"), facts.get("attempt")) != (
+                operation.user_id, operation.project_id, operation.reservation_id, job.id, operation.id,
+                operation.kind, operation.slot, operation.operation_key, operation.attempt,
+            ) or evidence.get("provider") != "supadata" or evidence.get("attempt") != operation.attempt
+            or not evidence.get("support_case_ref") or not evidence.get("provider_account_ref")
+            or evidence.get("source_key") != (operation.provider_details or {}).get("source_key")
+            or evidence.get("outcome") not in ("ended", "not_received")):
+        return None
+    return audit
+
+
+def _record_conflict(session, operation, job, facts):
+    reference = f"{operation.id}:{hash_payload(facts)}"
+    key = f"{CONFLICT_EVENT}:{reference}"
+    exists = session.scalar(select(UsageEvent.id).where(UsageEvent.event_key == key))
+    if exists is None:
+        event(session, operation.user_id, CONFLICT_EVENT, reference, facts)
+        report("PROVIDER_EVIDENCE_CONFLICT", operation.reservation_id, job_id=job.id if job else None,
+               operation_id=operation.id, level=logging.WARNING)
+    return ProviderDecision(operation.id, "conflict", exists is None, review_required=True)
+
+
+def reconcile_late_external_outcome(session, operation, job, outcome, *, response_status, request_id):
+    """Compare a late adapter report without changing historical execution or credit."""
+    audit = external_resolution(session, operation, job)
+    if audit is None or (outcome != "safe_failure" and type(response_status) is not int):
+        return ProviderDecision(operation.id, "external_evidence_unverified", review_required=True)
+    reviewed = audit.details["evidence"]
+    request_matches = request_id is None or reviewed["request_id"] == request_id
+    facts = dict(audit_id=audit.id, outcome=outcome, response_status=response_status,
+                 request_matches=request_matches, provenance="supadata_adapter")
+    previous = operation_event(session, operation, LATE_EXTERNAL_EVENT)
+    if previous is not None and previous.details == facts:
+        return ProviderDecision(operation.id, "duplicate", review_required=True)
+    if (previous is not None or (reviewed["outcome"] == "not_received") != (outcome == "safe_failure")
+            or not request_matches or (reviewed["response_status"] is not None
+                                       and reviewed["response_status"] != response_status)):
+        operation.state = "needs_reconciliation"
+        return _record_conflict(session, operation, job, facts)
+    event(session, operation.user_id, LATE_EXTERNAL_EVENT, operation.id, facts)
+    return ProviderDecision(operation.id, "corroborated", changed=True, review_required=True)
+
+
 def record_confirmed_outcome(session, operation, job, outcome, *, provenance, response_status=None, verified_duration=None):
     """Record canonical evidence, or an immutable conflict, under the operation lock."""
     no_send = outcome in {"safe_failure", "not_invoked"}
@@ -134,14 +197,7 @@ def record_confirmed_outcome(session, operation, job, outcome, *, provenance, re
                operation_id=operation.id, level=logging.DEBUG)
         return ProviderDecision(operation.id, "duplicate")
     if previous is not None or historical_conflict:
-        reference = f"{operation.id}:{hash_payload(facts)}"
-        key = f"{CONFLICT_EVENT}:{reference}"
-        exists = session.scalar(select(UsageEvent.id).where(UsageEvent.event_key == key))
-        if exists is None:
-            event(session, operation.user_id, CONFLICT_EVENT, reference, facts)
-            report("PROVIDER_EVIDENCE_CONFLICT", operation.reservation_id, job_id=facts["job_id"],
-                   operation_id=operation.id, level=logging.WARNING)
-        return ProviderDecision(operation.id, "conflict", exists is None, review_required=True)
+        return _record_conflict(session, operation, job, facts)
     event(session, operation.user_id, OUTCOME_EVENT, operation.id, facts)
     return ProviderDecision(operation.id, "recorded", True)
 
