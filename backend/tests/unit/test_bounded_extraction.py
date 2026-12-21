@@ -252,6 +252,33 @@ def metadata():
     return {"platform":"youtube","type":"video","url":URL,"title":"Synthetic education", "media":{"duration":30},"stats":{"views":1234,"likes":20,"comments":3}}
 
 
+@pytest.mark.parametrize("delayed_body", [False, True])
+def test_configured_transport_bounds_preserve_uncertain_outcome(db_session, owned, monkeypatch, delayed_body):
+    owned[-1].http_connect_timeout_seconds = 10
+    owned[-1].extraction_timeout_seconds = 90
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        assert request.extensions["timeout"]["connect"] == 10
+        assert request.extensions["timeout"]["read"] == 90
+        if not delayed_body:
+            raise httpx.ReadTimeout("synthetic-timeout")
+        return httpx.Response(200, json=metadata())
+
+    if delayed_body:
+        ticks = iter((100, 191))
+        monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: next(ticks, 191)))
+    fake_transport(monkeypatch, respond)
+    with pytest.raises(policy.ExtractionSafetyError) as error:
+        provider.request(owned[1], "content_1", URL, "youtube", "metadata")
+    assert error.value.failure.code == "PROVIDER_TIMEOUT"
+    assert error.value.failure.reconciliation and not error.value.failure.retryable
+    assert len(calls) == 1
+    row = db_session.scalar(select(ProviderOperation))
+    assert row.state == "needs_reconciliation" and row.provider_details["actual_billed_cost_usd"] is None
+
+
 def test_native_metadata_transcript_pipeline_and_no_audio_fallback(db_session,owned,monkeypatch):
     calls=[]
     def handler(request):

@@ -14,7 +14,7 @@ from app.core.failures import Failure, OperationFailure
 from app.core.logging import report_failure
 from app.db.session import database_session
 from app.services.analysis_lifecycle import WorkspaceVisibility, list_workspace
-from app.services.evidence_quality import validate_extraction
+from app.services.evidence_quality import validate_extraction, has_usable_analysis_evidence
 from app.models.project import (
     MetadataAvailabilityItem,
     MetadataAvailabilityResponse,
@@ -359,6 +359,15 @@ def _extract_and_store_platform(
     extraction_result.metadata.transcript_evidence["validated_cache_reused"] = (
         transcript_reused and extraction_result.metadata.transcript_evidence["status"] == "valid")
     if current_execution.get() is not None:
+        metadata = extraction_result.metadata
+        if not has_usable_analysis_evidence(metadata, {
+            "views": metadata.views, "transcript_evidence": metadata.transcript_evidence,
+        }):
+            from app.extraction.policy import ExtractionSafetyError
+            error = ExtractionSafetyError("The source has no qualifying transcript evidence or verified public views.")
+            error.failure = Failure("INSUFFICIENT_SOURCE_EVIDENCE", "extraction", "evidence_validation",
+                                    str(error), retryable=False, slot=slot)
+            raise error
         from app.db.repositories.storage_repository import persist_extraction_slot
         extraction_result.metadata.slot = slot  # type: ignore[assignment]
         content_hash, metadata_hash, transcript_hash = _cache_hashes(extraction_result)

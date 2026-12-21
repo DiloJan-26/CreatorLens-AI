@@ -120,7 +120,7 @@ def test_pre_admission_closes_expired_job_and_rechecks_account_under_own_claim(
     assert execution.recover_job(foreign_job.id, owner_user_id=principal.user_id).action == "review"
 
 
-def test_original_incident_keeps_credit_and_the_unknown_bill(db_session, owned, clock, monkeypatch):
+def test_verified_ended_incident_releases_credit_and_keeps_unknown_bill(db_session, owned, clock, monkeypatch):
     principal, project, reservation, job, _ = owned
     monkeypatch.setattr("app.extraction.policy.observed_price", lambda *_: None)
     operation = admit(db_session, owned)
@@ -133,16 +133,47 @@ def test_original_incident_keeps_credit_and_the_unknown_bill(db_session, owned, 
     ceiling = db_session.get(BudgetAccount, "global").reserved_usd
     monkeypatch.setattr(celery_app, "send_task", lambda *_, **__: pytest.fail("Terminal job must not publish"))
     result = maintenance.maintain_owner()
-    assert (result.jobs_examined, result.outbox_attempts, result.credits_released) == (0, 0, 0)
+    assert (result.jobs_examined, result.outbox_attempts, result.credits_released) == (0, 0, 1)
     row = db_session.get(ProviderOperation, operation)
     assert row.state == "completed" and row.provider_details["cost_status"] == "pricing_unavailable"
     assert row.provider_details["actual_billed_cost_usd"] is None
-    assert account_usage.balance(db_session, principal.user_id)["available"] == 4
+    assert account_usage.balance(db_session, principal.user_id)["available"] == 5
     assert account_usage.execution_counts(account_usage.reservation_executions(
         db_session, principal.user_id, held_only=True))["active_executions"] == 0
-    assert job.status == "FAILED" and reservation.state == "needs_reconciliation"
+    assert job.status == "FAILED" and reservation.state == "failed"
     assert db_session.get(BudgetAccount, "global").reserved_usd == ceiling
     assert account_usage.reserve(db_session, principal, new_project(db_session, principal), "another-valid-job")[1]
+
+
+def test_shared_maintenance_releases_only_verified_ended_users(db_session, owned, clock):
+    cases = []
+    for outcome in ("completed", "needs_reconciliation"):
+        principal, reservation, job = prepare(db_session)
+        handle = current_principal.set(principal)
+        try:
+            claim = authority.claim_phase(db_session, job, reservation, "extraction", owned[-1], job.id)
+            with authority.execution_scope(claim):
+                identifier = accounting.admit(db_session, principal, job.project_id, "content_1", URL,
+                                              "youtube", "metadata", settings=owned[-1], rate=False)
+                accounting.claim(db_session, identifier, principal)
+                accounting.finish(db_session, identifier, outcome, response_status=200 if outcome == "completed" else None,
+                                  verified_duration=30 if outcome == "completed" else None)
+                assert authority.invalidate_execution(db_session, claim)
+            reservation.state = "needs_reconciliation"
+            cases.append((principal, reservation, identifier))
+        finally:
+            current_principal.reset(handle)
+    money = db_session.get(BudgetAccount, "global").reserved_usd
+    result = shared()
+    assert result.credits_released == 1
+    ended, uncertain = cases
+    assert ended[1].state == "failed" and uncertain[1].state == "needs_reconciliation"
+    assert account_usage.balance(db_session, ended[0].user_id)["available"] == 5
+    assert account_usage.balance(db_session, uncertain[0].user_id)["available"] == 4
+    assert db_session.get(ProviderOperation, uncertain[2]).state == "needs_reconciliation"
+    assert db_session.get(BudgetAccount, "global").reserved_usd == money
+    clock.now += timedelta(seconds=60)
+    assert shared().credits_released == 0
 
 
 @pytest.mark.parametrize("provider_state", ["admitted", "running", None])

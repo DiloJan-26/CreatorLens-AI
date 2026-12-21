@@ -228,6 +228,7 @@ def retry_or_fail_job(
                 message = "Bounded extraction unavailable; analysis credit released."
             else:
                 JobRepository(session).fail(job_id, error_code=failure.code, error_message=message)
+                ProjectRepository(session).update_status(project_id, "failed")
                 settle(session, reservation.id, "needs_reconciliation")
             if job.status in TERMINAL_JOB_STATUSES:
                 job.lease_expires_at = None

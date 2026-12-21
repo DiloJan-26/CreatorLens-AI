@@ -149,6 +149,9 @@ def _credit_decision(session, reservation_id, owner_user_id, *, apply):
         return replace(decision, reason="already_closed", review_required=False)
     if not _closed_execution(session, job, reservation):
         return decision
+    project = session.get(Project, reservation.project_id, with_for_update=True, populate_existing=True)
+    if project is None or project.owner_user_id != owner_user_id:
+        return replace(decision, reason="operation_identity_mismatch")
     operations = session.scalars(select(ProviderOperation).where(
         ProviderOperation.reservation_id == reservation.id,
     ).order_by(ProviderOperation.id).with_for_update().execution_options(populate_existing=True)).all()
@@ -156,13 +159,24 @@ def _credit_decision(session, reservation_id, owner_user_id, *, apply):
         return replace(decision, reason="operation_identity_mismatch")
     if any(row.state in UNRESOLVED_STATES for row in operations):
         return replace(decision, reason="unresolved_provider_operation")
-    if any(not _verified_no_send(session, row) for row in operations):
-        return replace(decision, reason="provider_work_requires_review")
+    verified_ended = any(not _verified_no_send(session, row) for row in operations)
+    if verified_ended:
+        # Reuse the complete, existing credit assessment. This includes confirmed
+        # adapter events, conflicts, receipts, publication protection and ledger checks.
+        from app.services.operator_credit import _snapshot
+        review = _snapshot(session, entitlement, job, reservation, project, apply=True)
+        if not review["permitted"]:
+            return replace(decision, reason=review["reason"])
     if not failed_credit_ledger(session, reservation, entitlement)["consistent"]:
         return replace(decision, reason="financial_ledger_mismatch")
     if not apply:
         return replace(decision, reason="eligible", review_required=False)
     settle_locked(session, reservation, entitlement, "failed", verified_no_active_work=True)
+    if verified_ended:
+        event(session, reservation.user_id, "automatic_credit_release", reservation.id, {
+            "policy": "verified-ended-failure-1", "job_id": job.id,
+            "operation_ids": [row.id for row in operations], "monetary_budget_delta_usd": "0",
+        })
     return replace(decision, reason="credit_released", changed=True, review_required=False, credits_released=1)
 
 
@@ -272,8 +286,7 @@ def credit_candidates(session, *, owner_user_id=None, reservation_id=None, after
         ~select(outbox.id).where(outbox.reservation_id == reservation.id, ~valid_outbox).exists(),
         ~select(op.id).where(op.reservation_id == reservation.id, or_(
             op.user_id != reservation.user_id, op.project_id != reservation.project_id,
-            ~or_(and_(op.kind.in_(EXTRACTION_KINDS), op.state == "safe_failure"),
-                 and_(op.kind.not_in(EXTRACTION_KINDS), op.state == "not_invoked")),
+            op.state.not_in(("safe_failure", "not_invoked", "completed", "unavailable")),
         )).exists(),
     )
     if owner_user_id is not None:

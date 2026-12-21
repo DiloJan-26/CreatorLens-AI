@@ -165,6 +165,21 @@ def verify_maintenance_races(engine, monkeypatch):
             assert session.get(UserEntitlement, principal.user_id).reserved == 1
             assert session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".01")
 
+        credits = race(
+            lambda: financial.reconcile_failed_reservation(reservation_id, owner_user_id=principal.user_id),
+            lambda: financial.reconcile_failed_reservation(reservation_id, owner_user_id=principal.user_id),
+        )
+        assert sum(decision.credits_released for decision in credits) == 1
+        with database() as session:
+            assert session.get(AnalysisReservation, reservation_id).state == "failed"
+            assert session.get(UserEntitlement, principal.user_id).reserved == 0
+            assert session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".01")
+            assert session.get(ProviderOperation, identifier).state == "completed"
+            assert len(session.scalars(select(UsageEvent).where(
+                UsageEvent.reference_id == reservation_id,
+                UsageEvent.kind == "automatic_credit_release",
+            )).all()) == 1
+
         principal, _, reservation_id, job_id = prepare()
         calls = []
         patch.setattr(celery_app, "send_task", lambda *_, **kwargs: calls.append(kwargs))

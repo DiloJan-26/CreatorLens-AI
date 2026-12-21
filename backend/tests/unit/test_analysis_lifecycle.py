@@ -87,6 +87,9 @@ def test_cancellation_respects_provider_dispatch_and_late_evidence(
     if operation_state == "admitted":
         assert (op.state, result.credit_disposition) == ("safe_failure", "released")
         assert op.provider_details["cost_status"] == "known_no_request_sent"
+    elif operation_state == "completed":
+        assert op.state == "completed"
+        assert result.credit_disposition == "released" and not result.reconciliation_required
     else:
         assert op.state == operation_state
         assert result.credit_disposition == "held" and result.reconciliation_required

@@ -82,7 +82,8 @@ def request(project_id, slot, url, platform, operation):
     stage = "provider_transport"
     try:
         # No SDK retries, redirects, cookies, remote media fetch or environment proxy.
-        with httpx.Client(timeout=httpx.Timeout(settings.extraction_timeout_seconds),
+        with httpx.Client(timeout=httpx.Timeout(settings.extraction_timeout_seconds,
+                          connect=min(setting_value(settings, "http_connect_timeout_seconds"), settings.extraction_timeout_seconds)),
                           transport=httpx.HTTPTransport(retries=0), follow_redirects=False,
                           trust_env=False) as client:
             with client.stream("GET", BASE_URL + endpoint, params=params,
@@ -113,9 +114,13 @@ def request(project_id, slot, url, platform, operation):
                 chunks, size = [], 0
                 for chunk in response.iter_raw():
                     size += len(chunk)
-                    if size > settings.extraction_max_response_bytes or time.monotonic() - started > settings.extraction_timeout_seconds:
-                        raise ExtractionSafetyError("Provider response exceeded the approved size/time bound.")
+                    if size > settings.extraction_max_response_bytes:
+                        raise ExtractionSafetyError("Provider response exceeded the approved size bound.")
+                    if time.monotonic() - started > settings.extraction_timeout_seconds:
+                        raise httpx.ReadTimeout("Provider response exceeded the approved time bound.")
                     chunks.append(chunk)
+                if time.monotonic() - started > settings.extraction_timeout_seconds:
+                    raise httpx.ReadTimeout("Provider response exceeded the approved time bound.")
                 payload = json.loads(b"".join(chunks))
                 if not isinstance(payload, dict) or payload.get("jobId"):
                     raise ExtractionSafetyError("Unexpected or asynchronous provider outcome; no polling or paid replay.")
@@ -207,8 +212,13 @@ def extract(project_id, slot, platform, url, *, cached_metadata=None, cached_tra
                     raise
     metadata = cached_metadata
     if metadata is None:
-        payload = safe_request("metadata", setting_value(settings, "extraction_metadata_attempts_per_slot"))
-        metadata = _normalized_metadata(project_id, slot, platform, url, canonical, payload, settings)
+        if platform == "youtube":
+            from app.extraction.youtube_enrichment import verified_metadata
+            metadata = verified_metadata(project_id, canonical, settings)
+        if metadata is None:
+            payload = safe_request("metadata", setting_value(settings, "extraction_metadata_attempts_per_slot"))
+            metadata = _normalized_metadata(project_id, slot, platform, url, canonical, payload, settings,
+                                            enrich_missing=False)
     metadata.slot, metadata.url = slot, url
     from app.services.execution_authority import current_execution
     if current_execution.get() is not None:
@@ -219,8 +229,18 @@ def extract(project_id, slot, platform, url, *, cached_metadata=None, cached_tra
     if combined is not None:
         combined.metadata.transcript_evidence["raw_cache_reused"] = True
         return combined
+    transcript_failure = {}
     try:
         transcript = safe_request("native_transcript", setting_value(settings, "extraction_transcript_attempts_per_slot")) or {}
+    except ConfirmedProviderRejection as exc:
+        # A durably rejected caption request has ended. Keep the verified metadata
+        # and let the existing evidence/receipt checks determine partial eligibility.
+        metadata.error_message = exc.failure.public_message
+        transcript_failure = {"acquisition_status": "provider_rejected", "provider_error_code": exc.failure.code,
+                              "provider_status": exc.failure.provider_status}
+        transcript = {}
+        report_failure(logger, "extraction.transcript_unavailable", exc.failure, level=logging.WARNING,
+                       project_id=project_id, slot=slot, platform=platform)
     except Exception as exc:
         if current_execution.get() is not None:
             report_failure(logger, "extraction.metadata_retained", classify_failure(exc, Failure(
@@ -235,15 +255,16 @@ def extract(project_id, slot, platform, url, *, cached_metadata=None, cached_tra
     if segments:
         metadata.missing_fields = [field for field in metadata.missing_fields if field != "transcript"]
     metadata.transcript_evidence = {"provenance": {
-        **metadata._capture["provenance"], "caption_track_language": transcript.get("lang"),
+        **metadata._capture["provenance"], "provider": "supadata", "caption_track_language": transcript.get("lang"),
         "requested_languages": [settings.transcript_language] if settings.transcript_language != "multi" else settings.transcript_fallback_language_list[:1],
         "caption_kind": "translated" if transcript.get("isTranslated") is True else "unknown",
         "audio_language_verified": False, "selection_reason": "bounded_native_preferred_language_with_provider_fallback",
+        **transcript_failure,
     }}
     return validate_extraction(VideoExtractionResult(metadata=metadata, transcript_segments=segments))
 
 
-def _normalized_metadata(project_id, slot, platform, url, canonical, payload, settings):
+def _normalized_metadata(project_id, slot, platform, url, canonical, payload, settings, *, enrich_missing=True):
     if payload is None:
         raise ExtractionSafetyError("Provider metadata is unavailable; no transcript request was made.")
     if payload.get("platform") != platform or payload.get("type") != "video" or input_url(payload.get("url"), platform, settings) != canonical:
@@ -265,7 +286,7 @@ def _normalized_metadata(project_id, slot, platform, url, canonical, payload, se
             "follower_count": public_count(extra.get("followerCount",author.get("followerCount"))) if platform != "youtube" else None}
 
     field_provenance = {}
-    if platform == "youtube" and any(info.get(k) is None for k in ("view_count","like_count","comment_count","subscriber_count","upload_date")):
+    if enrich_missing and platform == "youtube" and any(info.get(k) is None for k in ("view_count","like_count","comment_count","subscriber_count","upload_date")):
         from app.extraction.youtube_enrichment import enrich
         info, field_provenance = enrich(project_id, canonical, info, settings)
 

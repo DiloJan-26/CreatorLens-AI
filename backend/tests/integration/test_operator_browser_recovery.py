@@ -94,9 +94,19 @@ def test_callback_binds_to_browser_and_accepts_one_valid_code(callback, capsys):
     assert code not in capsys.readouterr().err
 
 
-def test_expired_callback_cannot_complete(callback):
+def test_expired_callback_cannot_complete(callback, monkeypatch):
     server, get = callback
     _, headers, _ = get(server.start_path)
+    original_accept = server.get_request
+
+    def accept_complete_request():
+        connection, address = original_accept()
+        # Isolate the callback's expiry decision from the independent socket
+        # deadline, which can close an expired connection before HTTP parsing.
+        connection.settimeout(2)
+        return connection, address
+
+    monkeypatch.setattr(server, "get_request", accept_complete_request)
     server.deadline = 0
     cookie = headers["Set-Cookie"].split(";", 1)[0]
     assert get(f"{browser.CALLBACK_PATH}?code=expired", Cookie=cookie)[0] == 400
