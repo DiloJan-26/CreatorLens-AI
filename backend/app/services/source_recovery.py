@@ -165,20 +165,21 @@ def _uncertain_evidence(session, row, reservation, owner, key, settings):
 
 
 def _history(session, owner_id, key, settings, *, reservation_id=None, uncertain_operation=None):
+    from app.services.legacy_reconciliation import recorded_closure
+
     # Admission, dispatch, settlement and operator apply serialize on the owner entitlement.
     # Preview is read-only, and apply recomputes this snapshot under that lock.
     query = historical_source_query(owner_id, key, reservation_id=reservation_id, blocking_only=False)
     rows = session.execute(query.order_by(ProviderOperation.id).limit(MAX_OPERATIONS + 1)
                            .execution_options(populate_existing=True)).all()
-    evidence, executions = [], {}
+    evidence, executions, legacy_closures = [], {}, {}
     has_blockers = False
     for row, reservation in rows[:MAX_OPERATIONS]:
         blocking = row.state != "safe_failure" and reservation.state != "completed"
-        has_blockers |= blocking
         reason = None
         review = {"id": row.id, "reservation_id": reservation.id, "kind": row.kind, "slot": row.slot,
                   "attempt": row.attempt, "state": row.state, "blocking": blocking}
-        if (row.user_id, row.project_id) != (reservation.user_id, reservation.project_id):
+        if row.user_id != owner_id or (row.user_id, row.project_id) != (reservation.user_id, reservation.project_id):
             reason = "historical_identity_unverified"
         elif _has_conflict(session, row):
             reason = "historical_provider_evidence_unresolved"
@@ -190,16 +191,35 @@ def _history(session, owner_id, key, settings, *, reservation_id=None, uncertain
         elif row.state == "safe_failure" and not _verified_no_send(session, row):
             reason = "historical_no_send_unverified"
         elif blocking:
-            if reservation.id not in executions:
-                executions[reservation.id] = _execution_evidence(
-                    session, reservation, owner_id, uncertain_operation=uncertain_operation,
-                )
-            job, project, execution, reason = executions[reservation.id]
-            review.update(execution=execution, outcome=_provider_state(session, row, job, reservation))
-            if reason is None and not _matching_historical_source(row, project, owner_id, key, settings):
-                reason = "historical_source_identity_unverified"
-            if reason is None and review["outcome"]["certainty"] not in {"confirmed_ended", "externally_verified_closed"}:
-                reason = "historical_provider_end_unverified"
+            if reservation.id not in legacy_closures:
+                job = (session.get(IngestionJob, reservation.job_id, populate_existing=True)
+                       if reservation.job_id else None)
+                project, closure = None, None
+                if job is not None and job.execution_generation == 0:
+                    project = session.get(Project, reservation.project_id, populate_existing=True)
+                    if project is not None:
+                        closure = recorded_closure(session, reservation, job, project)
+                legacy_closures[reservation.id] = project, closure
+            project, closure = legacy_closures[reservation.id]
+            if closure is not None:
+                if not _matching_historical_source(row, project, owner_id, key, settings):
+                    reason = "historical_source_identity_unverified"
+                else:
+                    review.update(blocking=False, legacy_closure={
+                        "audit_id": closure.id, "evidence_fingerprint": closure.details["evidence_fingerprint"],
+                    })
+            else:
+                if reservation.id not in executions:
+                    executions[reservation.id] = _execution_evidence(
+                        session, reservation, owner_id, uncertain_operation=uncertain_operation,
+                    )
+                job, project, execution, reason = executions[reservation.id]
+                review.update(execution=execution, outcome=_provider_state(session, row, job, reservation))
+                if reason is None and not _matching_historical_source(row, project, owner_id, key, settings):
+                    reason = "historical_source_identity_unverified"
+                if reason is None and review["outcome"]["certainty"] not in {"confirmed_ended", "externally_verified_closed"}:
+                    reason = "historical_provider_end_unverified"
+        has_blockers |= review["blocking"]
         evidence.append(dict(review, reason=reason))
     reason = ("too_much_historical_evidence" if len(rows) > MAX_OPERATIONS else
               next((item["reason"] for item in evidence if item["reason"]), None))
