@@ -15,7 +15,9 @@ from app.services.account_usage import event, settle_locked
 from app.services.execution_authority import _utc, database_now, execution_publication_id
 from app.services.hash_service import hash_payload
 from app.services.operator_access import OperatorDenied, canonical_id, diagnostic, require_fresh
-from app.services.provider_settlement import EXTRACTION_KINDS, OUTCOME_EVENT, UNRESOLVED_STATES, lock_reservation_scope
+from app.services.provider_settlement import (
+    EXTRACTION_KINDS, OUTCOME_EVENT, UNRESOLVED_STATES, external_resolution, lock_reservation_scope,
+)
 from app.services.usage_reconciliation import _closed_execution, _has_conflict, _verified_no_send, failed_credit_ledger
 
 
@@ -120,6 +122,9 @@ def _provider_state(session, operation, job, reservation):
         certainty = "verified_no_send"
     elif _ended_evidence(operation, job, evidence, extraction):
         certainty = "confirmed_ended"
+    elif (review := external_resolution(session, operation, job)) is not None:
+        certainty = "externally_verified_closed"
+        evidence[review.kind] = review
     units = details.get("known_billable_quantity")
     status = details.get("response_status")
     cost_status = details.get("cost_status")
@@ -165,7 +170,8 @@ def _snapshot(session, entitlement, job, reservation, project, *, apply):
     legacy = recorded_closure(session, reservation, job, project)
     if legacy is not None:
         providers = [dict(row, certainty="verified_legacy_closed", response_confirmed=True) for row in providers]
-    accepted_certainties = {"verified_no_send", "confirmed_ended", "verified_legacy_closed"}
+    accepted_certainties = {"verified_no_send", "confirmed_ended", "verified_legacy_closed",
+                            "externally_verified_closed"}
     known_namespaces = (
         {execution_publication_id(job.id, generation) for generation in range(1, job.execution_generation + 1)}
         if job is not None and 0 <= job.execution_generation <= 128 else set()
@@ -220,7 +226,8 @@ def _snapshot(session, entitlement, job, reservation, project, *, apply):
         "remaining_exposure": "provider_outcome_unverified" if len(operations) > MAX_OPERATIONS or any(
             row["certainty"] not in accepted_certainties for row in providers
         ) else "actual_cost_unconfirmed" if any(
-            row["response_confirmed"] and row["actual_billed_cost_usd"] is None for row in providers
+            (row["response_confirmed"] or row["certainty"] == "externally_verified_closed")
+            and row["actual_billed_cost_usd"] is None for row in providers
         ) else "no_unresolved_provider_outcome",
     }
     return {"action": ACTION, "permitted": reason == "eligible", "reason": reason, "state": review,

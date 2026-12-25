@@ -188,6 +188,15 @@ def settle_outcome(session, operation_id, state, *, response_status=None, reques
         report("SETTLEMENT_IDENTITY_UNVERIFIED", None, operation_id=operation_id)
         return ProviderDecision(operation_id, "identity_unverified", review_required=True)
     previous = row.state
+    from app.services.provider_settlement import (
+        EXTERNAL_CLOSED, EXTERNAL_EVENT, operation_event, reconcile_late_external_outcome,
+    )
+    if previous == EXTERNAL_CLOSED or (previous == "needs_reconciliation"
+                                       and operation_event(session, row, EXTERNAL_EVENT) is not None):
+        if state == "needs_reconciliation":
+            return ProviderDecision(operation_id, "unchanged", review_required=True)
+        return reconcile_late_external_outcome(session, row, job, state,
+                                               response_status=response_status, request_id=request_id)
     details = dict(row.provider_details or {})
     review_required = financial_review_required(job, reservation)
     if state == "needs_reconciliation":

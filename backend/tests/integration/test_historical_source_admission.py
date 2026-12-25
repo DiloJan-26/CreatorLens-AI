@@ -50,7 +50,7 @@ def draft(session, owner, first=URL, second=OTHER):
         )["project_id"]
 
 
-def historical_operation(session, owner, config, *, slot="content_1", cache=None, verified=True):
+def historical_operation(session, owner, config, *, slot="content_1", cache=None, verified=True, uncertain=False):
     project_id = draft(session, owner)
     url = URL if slot == "content_1" else OTHER
     with owner_scope(owner):
@@ -66,7 +66,10 @@ def historical_operation(session, owner, config, *, slot="content_1", cache=None
             operation = accounting.admit(session, owner, project_id, slot, url, "youtube", "metadata",
                                          settings=config, rate=False)
             accounting.claim(session, operation, owner)
-            assert accounting.finish(session, operation, "completed", response_status=200, verified_duration=30)
+            if uncertain:
+                assert accounting.finish(session, operation, "needs_reconciliation")
+            else:
+                assert accounting.finish(session, operation, "completed", response_status=200, verified_duration=30)
             if cache is not None:
                 result = validate_extraction(VideoExtractionResult(metadata=VideoMetadata(
                     platform="youtube", slot=slot, url=url, title="Public evidence", duration_seconds=30,

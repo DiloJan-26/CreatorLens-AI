@@ -20,7 +20,7 @@ from app.schemas.ingestion import IngestionJobStatus as Status, TERMINAL_JOB_STA
 from app.services.account_usage import event, settle_locked
 from app.services.execution_authority import ExecutionClaim, _utc, database_now, end_execution, matching_outbox
 from app.services.provider_settlement import (
-    CONFLICT_EVENT, EXTRACTION_KINDS, OUTCOME_EVENT, UNRESOLVED_STATES, ProviderDecision,
+    CONFLICT_EVENT, EXTERNAL_CLOSED, EXTRACTION_KINDS, OUTCOME_EVENT, UNRESOLVED_STATES, ProviderDecision,
     financial_review_required, flag_uncertain, lock_provider_operation, lock_reservation_scope,
     record_confirmed_outcome, report,
 )
@@ -286,7 +286,7 @@ def credit_candidates(session, *, owner_user_id=None, reservation_id=None, after
         ~select(outbox.id).where(outbox.reservation_id == reservation.id, ~valid_outbox).exists(),
         ~select(op.id).where(op.reservation_id == reservation.id, or_(
             op.user_id != reservation.user_id, op.project_id != reservation.project_id,
-            op.state.not_in(("safe_failure", "not_invoked", "completed", "unavailable")),
+            op.state.not_in(("safe_failure", "not_invoked", "completed", "unavailable", EXTERNAL_CLOSED)),
         )).exists(),
     )
     if owner_user_id is not None:
