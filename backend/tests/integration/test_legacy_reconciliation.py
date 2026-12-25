@@ -33,9 +33,9 @@ from tests.integration.test_source_recovery import open_claim
 from tests.unit.test_bounded_extraction import settings
 
 
-def legacy_fixture(session, *, incomplete=False):
+def legacy_fixture(session, *, incomplete=False, owner=None):
     """Reproduce the original admission/start/finish transactions with pre-fencing rows."""
-    owner = account(session)
+    owner = owner or account(session)
     project = draft(session, owner)
     with owner_scope(owner):
         reservation, _ = reserve(session, owner, project, str(uuid4()))
