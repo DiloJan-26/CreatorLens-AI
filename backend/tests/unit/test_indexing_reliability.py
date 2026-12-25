@@ -24,6 +24,12 @@ from tests.unit.test_execution_recovery import recovery_clock, claim_index  # no
 
 @pytest.fixture
 def index_work(db_session, owned, recovery_clock, offline_vector_index, monkeypatch, request):
+    return prepare_index_work(db_session, owned, monkeypatch, reservation_has_uncertainty=(
+        getattr(request, "param", None) == "uncertain"
+    ))
+
+
+def prepare_index_work(db_session, owned, monkeypatch, *, reservation_has_uncertainty=False):
     principal, project, reservation, job, settings = owned
     monkeypatch.setattr(settings, "indexing_recovery_max_attempts", 2, raising=False)
     for module, names in (
@@ -44,7 +50,7 @@ def index_work(db_session, owned, recovery_clock, offline_vector_index, monkeypa
     for slot in ("content_1", "content_2"):
         persist_slot(project, slot)
     metrics.ensure_public_metric_records(project)
-    if getattr(request, "param", None) == "uncertain":
+    if reservation_has_uncertainty:
         from app.extraction import accounting
         from tests.unit.test_bounded_extraction import admit
         identifier = admit(db_session, owned)

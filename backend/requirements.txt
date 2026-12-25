@@ -8,7 +8,7 @@ pytest
 celery[redis]
 httpx
 sse-starlette
-qdrant-client
+qdrant-client==1.19.0
 fastembed
 langchain
 langchain-google-genai

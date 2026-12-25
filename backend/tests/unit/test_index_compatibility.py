@@ -1,10 +1,17 @@
 from copy import deepcopy
 from dataclasses import replace
+import json
+import math
+from types import SimpleNamespace
+from uuid import uuid4
 
+import httpx
 import pytest
+from qdrant_client.http.exceptions import ResponseHandlingException
 from qdrant_client.models import Distance, PointStruct, VectorParams
 
 from app.core.config import get_settings
+from app.core.logging import SafeEventFormatter
 from app.models.rag import RetrieveRequest
 from app.rag import index_compatibility as contract, indexing_service, retrieval_service
 from app.schemas.retrieval import RetrievalMode
@@ -110,6 +117,12 @@ def test_partial_upsert_stays_unpublished_and_retry_reuses_verified_points(offli
         diagnostic = next(entry for entry in caplog.records if entry.msg == "indexing.failed")
         assert diagnostic.failure.code == "INDEX_VERIFICATION_FAILED"
         assert diagnostic.failure.stage == "vector_readback"
+        logged = json.loads(SafeEventFormatter("worker", ()).format(diagnostic))["vector_readback"]
+        assert logged["phase"] == "after_upsert" and logged["upsert_status"] == "completed"
+        assert (logged["expected_records"], logged["compatible_records"], logged["requested_points"]) == (2, 2, 2)
+        assert (logged["returned_points"], logged["accepted_points"], logged["missing_expected_ids"]) == (1, 1, 1)
+        assert logged["rejections"] == {"missing_expected_id": 1}
+        assert logged["samples"][0]["batch"] == 1
     assert _index(state).status == "indexed"
     assert state.embeddings == [chunk.text for chunk in state.chunks] + [state.chunks[1].text]
     assert _status(state) == "ready"
@@ -230,3 +243,66 @@ def test_index_failure_events_do_not_change_failure_or_publish(
     assert event.failure.code == code and event.failure.stage == stage
     assert event.diagnostic_exceptions[0]["exception_type"] == "RuntimeError"
     assert "synthetic private dependency details" not in caplog.text
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("local_hash", "invalid_local_record"),
+    ("unexpected_id", "unexpected_id"),
+    ("payload_type", "invalid_payload_type"),
+    ("missing_null", "missing_payload_fields"),
+    ("timestamp_ulp", "mismatched_payload_values"),
+    ("wrong_dimension", "wrong_vector_shape"),
+    ("named_vector", "unexpected_named_vector"),
+    ("non_finite_vector", "non_finite_vector"),
+])
+def test_readback_distinguishes_rejection_predicates(offline_vector_index, monkeypatch, change, reason):
+    state = offline_vector_index
+    assert _index(state).status == "indexed"
+    record = {**state.sql[0], "start_time": 116.759}
+    point_id = record["qdrant_point_id"]
+    payload = {key: value for key, value in record.items() if key != "qdrant_point_id"}
+    point = SimpleNamespace(id=point_id, payload=payload, vector=[0.6, 0.8])
+    if change == "local_hash":
+        record["embedding_hash"] = "incorrect"
+    elif change == "unexpected_id":
+        point.id = str(uuid4())
+    elif change == "payload_type":
+        point.payload = None
+    elif change == "missing_null":
+        del payload["end_time"]
+    elif change == "timestamp_ulp":
+        payload["start_time"] = math.nextafter(record["start_time"], math.inf)
+    elif change == "wrong_dimension":
+        point.vector = [1.0]
+    elif change == "named_vector":
+        point.vector = {"unexpected": [0.6, 0.8]}
+    elif change == "non_finite_vector":
+        point.vector = [0.6, math.inf]
+    monkeypatch.setattr(state.client, "retrieve", lambda **_: [point])
+    stats = qdrant_service.ReadbackDiagnostics("test", 1, 2)
+    assert qdrant_service.read_compatible_vectors([record], state.compatibility, diagnostics=stats) == {}
+    assert stats.rejections[reason] == 1 and stats.accepted_points == 0
+    if change == "missing_null":
+        assert stats.samples[0]["fields"] == [{
+            "field": "end_time", "expected_type": "NoneType", "returned_type": "missing",
+        }]
+    if change == "timestamp_ulp":
+        assert stats.samples[0]["fields"] == [{
+            "field": "start_time", "expected_type": "float", "returned_type": "float",
+        }]
+
+
+def test_readback_transport_diagnostics_keep_exception_and_redaction(offline_vector_index, monkeypatch, caplog):
+    state = offline_vector_index
+
+    def unavailable(**_):
+        raise ResponseHandlingException(httpx.ConnectError("private response details"))
+
+    monkeypatch.setattr(state.client, "retrieve", unavailable)
+    assert _index(state).status == "failed" and not state.publications
+    event = next(entry for entry in caplog.records if entry.msg == "indexing.failed")
+    logged = json.loads(SafeEventFormatter("worker", ()).format(event))
+    assert event.failure.retryable and event.failure.stage == "vector_readback"
+    assert logged["vector_readback"]["batch"] == 1
+    assert logged["vector_readback"]["rejections"] == {"readback_transport_failure": 1}
+    assert "private response details" not in json.dumps(logged)
