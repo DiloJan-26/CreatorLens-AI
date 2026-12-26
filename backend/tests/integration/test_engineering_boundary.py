@@ -142,6 +142,62 @@ def test_global_aggregate_path_never_queries_private_run_details(boundary,monkey
     assert r.status_code==200 and r.json()['project_id'] is None and r.json()['runs']==[]
 
 
+@pytest.mark.parametrize('role', ['user', 'admin'])
+def test_cost_reporting_scopes_all_aggregates_to_owned_runtime_rows(boundary, role):
+    from decimal import Decimal
+    from sqlalchemy import delete
+    from app.db.models.llm_observability import CostEvent
+    from tests.unit.test_operation_observability import record
+
+    client, _, _, a, b, b_project, session = boundary
+
+    def project_for(principal):
+        token = current_principal.set(principal)
+        try:
+            return ProjectRepository(session).create(project_id=str(uuid4()), content_1_url='one',
+                content_2_url='two', content_1_platform='youtube', content_2_platform='youtube',
+                status='created')['project_id']
+        finally:
+            current_principal.reset(token)
+
+    a_paid, a_other = project_for(a), project_for(a)
+    paid = record(session, a_paid, cost=Decimal('.0044059'), latency=8000)
+    missing = record(session, a_other, latency=10000)
+    session.execute(delete(CostEvent).where(CostEvent.llm_run_id == missing.id))
+    record(session, a_other, det=True)
+    record(session, b_project, op='diagnostic_generation', latency=30000)
+    record(session, project_for(b), op='semantic_feature_extraction')
+    record(session, None, op='diagnostic_generation')
+    paid.telemetry = {'outcome': 'validated_answer'}
+    session.get(AppUser, a.user_id).role = role
+    session.flush()
+
+    assert unlock(client).status_code == unlock(client, 'b').status_code == 200
+    response = client.get('/api/metrics/cost', headers=headers(), params={'owner_id': b.user_id})
+    assert response.status_code == 200
+    data = response.json()
+    totals, analytics = data['totals'], data['analytics']
+    assert data['project_id'] is None and data['runs'] == []
+    assert (totals['total_operations'], totals['model_invocations'], totals['event_count']) == (3, 2, 2)
+    assert totals['total_tokens'] == 2 * 7749
+    assert totals['cost_status'] == 'partial' and totals['pricing_coverage'] == .5
+    assert Decimal(totals['priced_subtotal_usd']) == Decimal('.0044059')
+    assert analytics['operations'] == {'rag_assistant_generation': 2, 'deterministic_metric_answer': 1}
+    assert analytics['latencies']['gemini_inference']['mean_ms'] == 9000
+    assert analytics['reliability']['outcomes'] == {'validated_answer': 1, 'unknown': 2}
+    [day] = analytics['daily']
+    for field in ('total_tokens', 'event_count', 'unpriced_inference_events', 'cost_status', 'pricing_coverage'):
+        assert day[field] == totals[field]
+    assert day['operations'] == 3 and day['model_invocations'] == 2
+
+    scoped = client.get('/api/metrics/cost', headers=headers(), params={'project_id': a_paid}).json()
+    assert scoped['totals']['total_operations'] == 1 and scoped['runs'][0]['id'] == paid.id
+    assert client.get('/api/metrics/cost', headers=headers(), params={'project_id': b_project}).status_code == 404
+    other = client.get('/api/metrics/cost', headers=headers('b')).json()
+    assert other['totals']['total_operations'] == 2
+    assert other['analytics']['operations'] == {'diagnostic_generation': 1, 'semantic_feature_extraction': 1}
+
+
 def test_only_admin_with_engineering_unlock_can_publish(boundary,monkeypatch):
     client,settings,redis,a,b,project,session=boundary
     from app.api import evaluations

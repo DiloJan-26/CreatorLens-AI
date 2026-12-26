@@ -104,7 +104,12 @@ def admit(session,principal,project_id,kind,*,slot="",snapshot_id=None,settings=
     operation=ProviderOperation(id=str(uuid4()),reservation_id=reservation.id,project_id=project_id,user_id=principal.user_id,kind=kind,slot=slot,attempt=len(operations)+1,state="admitted",ceiling_usd=ceiling,snapshot_id=snapshot_id,operation_key=operation_key)
     if kind in {"assistant","semantic","diagnostic"}:
         registry = active_registry(settings.llm_active_pricing_json,"llm") if getattr(settings,"llm_active_pricing_json",None) is not None else load_pricing_registry()
-        operation.provider_details={"pricing":resolve_price(registry,settings.llm_provider,settings.llm_model,settings.llm_estimate_service_tier,datetime.now(UTC).date()),"model":settings.llm_model}
+        operation.provider_details = {
+            "pricing": resolve_price(registry, settings.llm_provider, settings.llm_model,
+                                     settings.llm_estimate_service_tier, datetime.now(UTC).date()),
+            "pricing_registry_version": registry["version"],
+            "model": settings.llm_model,
+        }
     session.add(operation);session.flush()
     event(session,principal.user_id,"provider_admitted",operation.id,{"kind":kind,"ceiling_usd":str(ceiling)})
     return operation.id

@@ -8,6 +8,7 @@ import React from "react";
 import {renderToStaticMarkup} from "react-dom/server";
 const root=path.resolve("src");
 let proxyThrows=false,proxyError=null,token="synthetic-access-token",sessionError=null,callbackError=null,callbackThrows=false,proxyClaims=null;
+let navigationPath="/login",navigationParams="";
 const cookieJar=()=>{const rows=[];return {set(...args){rows.push(args.length===1?args[0]:{name:args[0],value:args[1],...args[2]});},getAll:()=>rows};};
 const calls=[],events=[];
 const storage=()=>{const data=new Map();return {get length(){return data.size;},key:i=>[...data.keys()][i],getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};};
@@ -25,10 +26,10 @@ function load(file){
     if(name==="@/lib/supabase/server")return {siteOrigin:()=>"http://localhost:3000",serverAuth:async()=>({auth:{exchangeCodeForSession:async code=>{calls.push({code});if(callbackThrows)throw Error("Synthetic SDK failure");return {error:callbackError};}}})};
     if(name==="@supabase/ssr")return {createServerClient:(url,key,options)=>({auth:{getClaims:async()=>{if(proxyThrows)throw Error("Synthetic verification outage");options.cookies.setAll([{name:"sb-fixture",value:"synthetic-cookie",options:{path:"/"}}]);return {data:proxyClaims?{claims:proxyClaims}:null,error:proxyError};}}})};
     if(name==="next/server")return {NextResponse:class {constructor(body,init){this.body=body;this.status=init?.status;}static next(){return {headers:new Headers(),cookies:cookieJar()};}static redirect(location,init){return {location:String(location),headers:init?.headers??new Headers(),cookies:cookieJar()};}}};
-    if(name==="next/navigation")return {usePathname:()=>"/login"};
+    if(name==="next/navigation")return {usePathname:()=>navigationPath,useSearchParams:()=>new URLSearchParams(navigationParams)};
     if(name==="next/image")return function MockImage(props){const imageProps={...props};delete imageProps.unoptimized;delete imageProps.priority;return React.createElement("img",imageProps);};
     if(name==="next/link")return function MockLink({children,...props}){return React.createElement("a",props,children);};
-    if(name==="./ui")return {Dialog:function MockDialog({children,title,open}){return open?React.createElement("section",null,React.createElement("h2",null,title),children):null;}};
+    if(name==="./ui")return {Icon:()=>null,Dialog:function MockDialog({children,title,open}){return open?React.createElement("section",null,React.createElement("h2",null,title),children):null;}};
     if(name.startsWith("@/")||name.startsWith("./")){
       const base=name.startsWith("@/")?path.join(root,name.slice(2)):path.resolve(path.dirname(file),name);
       const target=[base,base+".ts",base+".tsx"].find(file=>fs.existsSync(file)&&fs.statSync(file).isFile());
@@ -297,3 +298,25 @@ assert(homeSource.includes('Compare two videos <Icon'));
 assert(!navbarSource.includes("Your analyses"));
 assert(fs.readFileSync(path.join(root,"components/AccountProvider.tsx"),"utf8").includes('>Workspace</Link>'));
 console.log("Landing session contracts passed: signed-out Google entries, signed-in Workspace links, session-restoration state, logout labels and generic navigation. OAuth callback remains fixed to /workspace.");
+
+const originalAccountMenu=accountExports.AccountMenu;
+accountExports.useAccount=()=>({account:{id:"synthetic-signed-in"}});
+accountExports.AccountMenu=function MockAccountMenu(){return null;};
+const {AppNavbar}=load(path.join(root,"components/AppNavbar.tsx"));
+session.setActiveProjectId("remembered-project");
+const navMarkup=(page,params)=>{
+  navigationPath=page;
+  navigationParams=params;
+  return renderToStaticMarkup(React.createElement(AppNavbar,null,"Fixture"));
+};
+const analysesNav=navMarkup("/workspace","project=remembered-project");
+assert.match(analysesNav,/href="\/dashboard"[^>]*>LLM Observability/);
+assert(!analysesNav.includes("scope=comparison"));
+for(const page of ["/analyze","/chat"]) {
+  assert.match(navMarkup(page,"project=selected-project"),/href="\/dashboard\?scope=comparison&amp;project=selected-project"[^>]*>LLM Observability/);
+}
+navigationPath="/login";navigationParams="";
+session.clearActiveProjectId();
+accountExports.useAccount=originalUseAccount;
+accountExports.AccountMenu=originalAccountMenu;
+console.log("Observability navigation contracts passed: Analyses opens account-wide reporting and Compare and Assistant links carry the active comparison.");

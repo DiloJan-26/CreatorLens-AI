@@ -30,13 +30,29 @@ def revision():
 def test_operation_telemetry_api_scope_pagination_history_and_no_inference(db_session,monkeypatch):
     from app.services import llm_observability_service as service
     from app.api import metrics
+    from app.core.access import current_principal, provision
+    from app.core.identity import Principal
+    from app.db.models.project import Project
+    from uuid import uuid4
+
     project=_create_project(db_session)
+    principal = Principal(str(uuid4()), str(uuid4()), 1)
+    provision(db_session, principal)
+    db_session.get(Project, project).owner_user_id = principal.user_id
+    db_session.flush()
     record(db_session,project,cost=Decimal('.0044059'));record(db_session,project,det=True);record(db_session,project)
     @contextmanager
     def session():yield db_session
     monkeypatch.setattr(service,'database_session',session)
     monkeypatch.setattr(service,'is_database_configured',lambda:True)
     app=FastAPI();app.include_router(metrics.cost_router)
+    @app.middleware('http')
+    async def authenticate_fixture(request, call_next):
+        token = current_principal.set(principal)
+        try:
+            return await call_next(request)
+        finally:
+            current_principal.reset(token)
     with TestClient(app) as client:
         response=client.get('/api/metrics/cost',params={'project_id':project,'limit':1})
     assert response.status_code==200
@@ -97,10 +113,17 @@ def test_operation_telemetry_postgresql_migration_and_aggregates():
                         with pytest.raises(RuntimeError):revision().downgrade()
                     diagnostic_fixture.rollback()
                 with session.begin_nested() as precision_fixture:
+                    from app.core.access import provision
+                    from app.core.identity import Principal
+                    from app.db.models.project import Project
                     from app.llm.cost_estimation import estimate_model_cost
                     from app.llm.token_usage import parse_token_usage
                     from datetime import date
+                    from uuid import uuid4
                     tiny_project = _create_project(session)
+                    owner = Principal(str(uuid4()), str(uuid4()), 1)
+                    provision(session, owner)
+                    session.get(Project, tiny_project).owner_user_id = owner.user_id
                     tiny_run = record(session, tiny_project)
                     cached = parse_token_usage({'usage_metadata': {'input_tokens': 1, 'output_tokens': 0,
                         'input_token_details': {'cache_read': 1}}})
@@ -110,8 +133,15 @@ def test_operation_telemetry_postgresql_migration_and_aggregates():
                     costs.record(llm_run_id=tiny_run.id, project_id=tiny_project, llm_provider='gemini',
                         llm_model='gemini-3.6-flash', usage=cached, estimated_cost_usd=estimate['estimated_cost_usd'],
                         estimate_details=estimate, event_key='disposable-cached-token')
-                    assert costs.summary(project_id=tiny_project)['priced_subtotal_usd'] == Decimal('.000000075')
-                    assert Decimal(operation_analytics(session, tiny_project)['daily'][0]['priced_subtotal_usd']) == Decimal('.000000075')
+                    retry = costs.record(llm_run_id=tiny_run.id, project_id=tiny_project, llm_provider='gemini',
+                        llm_model='gemini-3.6-flash', usage=None, estimated_cost_usd=None, event_key='disposable-cached-token')
+                    assert retry.estimate_details == estimate
+                    summary = costs.summary(owner_id=owner.user_id)
+                    assert summary['total_operations'] == 1 and summary['event_count'] == 2
+                    assert summary['priced_subtotal_usd'] == Decimal('.000000075')
+                    [day] = operation_analytics(session, owner_id=owner.user_id)['daily']
+                    assert Decimal(day['priced_subtotal_usd']) == Decimal('.000000075')
+                    assert day['unpriced_inference_events'] == summary['unpriced_inference_events'] == 1
                     precision_fixture.rollback()
                 with Operations.context(MigrationContext.configure(connection)):
                     revision().downgrade();revision().upgrade()

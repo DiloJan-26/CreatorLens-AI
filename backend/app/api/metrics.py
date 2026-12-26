@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Query, status
+from app.core.access import require_principal
 
 from app.models.metrics import (
     MetricSummaryResponse,
@@ -43,7 +44,8 @@ def get_cost_metrics_endpoint(
     limit: int = Query(default=50, ge=1, le=200),
     operation_type: OperationType | None = Query(default=None),
 ) -> CostMetricsResponse:
-    return get_cost_metrics(project_id=project_id, limit=limit, include_runs=project_id is not None, operation_type=operation_type)
+    return get_cost_metrics(owner_id=require_principal().user_id, project_id=project_id, limit=limit,
+                            include_runs=project_id is not None, operation_type=operation_type)
 
 
 @router.get(

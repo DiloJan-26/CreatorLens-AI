@@ -43,7 +43,11 @@ def test_stream_delivers_and_persists_validated_manifest_references(monkeypatch,
     ))
     monkeypatch.setattr(chat_service, "start_llm_run", lambda **_: "run")
     monkeypatch.setattr(chat_service, "annotate_operation", lambda *_, **kw: operations.append(kw))
-    monkeypatch.setattr(chat_service, "record_cost_event", lambda **kw: costs.append(kw))
+    def record_cost(**kwargs):
+        costs.append(kwargs)
+        return True
+
+    monkeypatch.setattr(chat_service, "record_cost_event", record_cost)
     monkeypatch.setattr(chat_service, "complete_llm_run", lambda *_, **__: None)
     monkeypatch.setattr(chat_service, "fail_llm_run", lambda *_, **__: pytest.fail("The provider completed."))
     monkeypatch.setattr(provider_admission, "admit_current", lambda *_: "synthetic-admission")

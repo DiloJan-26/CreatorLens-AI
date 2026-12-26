@@ -9,7 +9,7 @@ const write=(name,value)=>{const file=path.join(temp,name);fs.writeFileSync(file
 const loader=write('loader.cjs',`const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=s=>ts.transpileModule(s,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText;`);
 const account=write('account.cjs',`exports.useAccount=()=>({account:{id:window.fixture.user}});`);
 const next=write('navigation.cjs',`exports.usePathname=()=>location.pathname;`);
-const api=write('api.cjs',`exports.checkEngineeringLlm=async()=>{window.fixture.inference++;throw Error('No automatic inference permitted');};exports.getCostMetrics=async(project,limit,operation)=>{window.fixture.reads++;window.fixture.filters.push(operation??null);if(window.fixture.fail)throw Error('Telemetry temporarily unavailable.');return structuredClone(operation?window.fixture.responses[operation]:window.fixture.metrics);};`);
+const api=write('api.cjs',`exports.checkEngineeringLlm=async()=>{window.fixture.inference++;throw Error('No automatic inference permitted');};exports.getCostMetrics=async(project,limit,operation)=>{const fixture=window.fixture;fixture.reads++;fixture.projects.push(project);fixture.filters.push(operation??null);if(fixture.fail)throw Error('Telemetry temporarily unavailable.');const response=structuredClone(operation?fixture.responses[operation]:fixture.metrics);if(!project)return {...response,project_id:null,runs:[]};if(fixture.pauseComparison){await new Promise(resolve=>{fixture.resumeComparison=resolve;});}return {...response,project_id:project};};`);
 const session=write('session.cjs',`exports.getActiveProjectId=()=> 'owned-project';exports.subscribeToActiveProject=()=>()=>{};`);
 const auth=write('auth.cjs',`exports.ApiError=class ApiError extends Error {};`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
@@ -17,7 +17,7 @@ const entry=write('entry.tsx',`
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {CostDashboard} from '${components}/CostDashboard';
 import {observabilityFixture} from '${path.join(root,'scripts/observability-fixture.mjs').replaceAll('\\','/')}';
-window.fixture={metrics:observabilityFixture(),responses:{rag_assistant_generation:observabilityFixture('rag_assistant_generation'),deterministic_metric_answer:observabilityFixture('deterministic_metric_answer')},filters:[],reads:0,inference:0,fail:false};
+window.fixture={metrics:observabilityFixture(),responses:{rag_assistant_generation:observabilityFixture('rag_assistant_generation'),deterministic_metric_answer:observabilityFixture('deterministic_metric_answer')},projects:[],filters:[],reads:0,inference:0,fail:false};
 createRoot(document.getElementById('root')).render(<CostDashboard/>);
 `);
 await new Promise((resolve,reject)=>webpack({mode:'development',devtool:false,entry,output:{path:temp,filename:'bundle.js'},resolve:{extensions:['.tsx','.ts','.js','.mjs'],modules:[path.join(root,'node_modules'),'node_modules'],alias:{'@/lib/api':api,'@/lib/app-session':session,'@/lib/auth-transport':auth,'next/navigation':next,'react$':require.resolve('react'),'react-dom/client':require.resolve('react-dom/client'),'react/jsx-runtime':require.resolve('react/jsx-runtime')}},plugins:[new webpack.NormalModuleReplacementPlugin(/^\.\/AccountProvider$/,account)],module:{rules:[{test:/\.tsx?$/,use:loader}]}},(err,stats)=>err||stats.hasErrors()?reject(err??Error(stats.toString())):resolve()));
@@ -33,6 +33,22 @@ try {
  await context.route('**/*',route=>route.request().url().startsWith(origin)?route.continue():route.abort());
  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto(origin);
  await page.getByRole('heading',{name:'Latency by stage',exact:true}).waitFor();
+ const scopes=page.getByRole('group',{name:'Observability scope'});
+ const comparison=scopes.getByRole('button',{name:'Selected comparison',exact:true});
+ const accountScope=scopes.getByRole('button',{name:'All my comparisons',exact:true});
+ assert.equal(await accountScope.getAttribute('aria-pressed'),'true');
+ assert.deepEqual(await page.evaluate(()=>window.fixture.projects),[null]);
+ assert(await page.getByRole('button',{name:'Check LLM availability',exact:true}).isDisabled());
+ await page.evaluate(()=>{window.fixture.pauseComparison=true;});
+ await comparison.click();
+ await page.waitForFunction(()=>typeof window.fixture.resumeComparison==='function');
+ await accountScope.click();
+ await page.getByRole('heading',{name:'Latency by stage',exact:true}).waitFor();
+ await page.evaluate(async()=>{window.fixture.pauseComparison=false;window.fixture.resumeComparison();await new Promise(resolve=>requestAnimationFrame(resolve));});
+ assert.equal(await page.getByRole('region',{name:'Selected run telemetry',exact:true}).count(),0);
+ assert.equal(await accountScope.getAttribute('aria-pressed'),'true');
+ await comparison.click();
+ await page.getByText('Latest run traced',{exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>window.fixture.inference),0);
  assert.equal(await page.locator('.obs-latency-table tbody tr').count(),6);
  assert.equal(await page.locator('.obs-latency-table tr').filter({hasText:'Model inference'}).locator('td').last().textContent(),'1');
@@ -60,6 +76,7 @@ try {
  assert((await inspector.textContent()).includes('0 model calls'));
  await page.getByRole('button').filter({hasText:'RAG assistant'}).last().click();
  assert((await inspector.textContent()).includes('$0.00440590'));
+ assert((await inspector.textContent()).includes('Token inference estimate only; actual billed cost unavailable.'));
  await page.getByText('Usage & provenance',{exact:true}).click();await inspector.locator('pre').waitFor({state:'visible'});
  await page.getByText('Usage & provenance',{exact:true}).click();
  const reads=await page.evaluate(()=>window.fixture.reads);

@@ -6,7 +6,6 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from decimal import Decimal
 from time import perf_counter
 from typing import Any
 from functools import partial
@@ -171,6 +170,7 @@ async def stream_chat_answer(
     request_started = perf_counter()
     provider_invocations = 0
     inference_at = None
+    admitted_operation = None
     cost_recorded = False
     context_ms = None
     direct_started = None
@@ -187,6 +187,19 @@ async def stream_chat_answer(
     usage = TokenUsage()
     llm_latency_ms: int | None = None
     langsmith_trace_id: str | None = None
+
+    def persist_cost() -> bool:
+        deterministic = direct_started is not None
+        return record_cost_event(
+            llm_run_id=llm_run_id,
+            project_id=project_id,
+            llm_provider="internal" if deterministic else settings.llm_provider,
+            llm_model="deterministic_metric_answer" if deterministic else settings.llm_model,
+            usage=usage,
+            provider_invocation_count=provider_invocations,
+            inference_at=inference_at,
+            admitted_operation_id=admitted_operation,
+        )
     root_trace_context: Any = None
     root_trace: Any = None
     trace_status = "error"
@@ -353,16 +366,7 @@ async def stream_chat_answer(
                 embedding_reused=runtime_signals.embedding_reused,
                 langsmith_trace_id=langsmith_trace_id,
             )
-            record_cost_event(
-                llm_run_id=llm_run_id,
-                project_id=project_id,
-                llm_provider="internal",
-                llm_model="deterministic_metric_answer",
-                usage=usage,
-                estimated_cost_usd=Decimal("0"),
-                pricing_source="deterministic-no-llm", provider_invocation_count=0,
-            )
-            cost_recorded = True
+            cost_recorded = persist_cost()
             yield sse_event(
                 "citations",
                 {"citations": [citation.model_dump() for citation in citations]},
@@ -594,7 +598,6 @@ async def stream_chat_answer(
                 citations=citations,
             )
 
-        estimated_cost = None  # Resolved per exact model/tier by the cost-event boundary.
         if provider_failure:
             fail_llm_run(llm_run_id,error_code="ASSISTANT_PROVIDER_FAILURE",usage=usage, provider_invocation_count=provider_invocations,
                 retrieval_latency_ms=rag_context.retrieval_latency_ms,llm_latency_ms=llm_latency_ms,
@@ -614,19 +617,8 @@ async def stream_chat_answer(
                 embedding_reused=runtime_signals.embedding_reused,
                 langsmith_trace_id=langsmith_trace_id,
             )
-        record_cost_event(
-            llm_run_id=llm_run_id,
-            project_id=project_id,
-            llm_provider=settings.llm_provider,
-            llm_model=settings.llm_model,
-            usage=usage,
-            estimated_cost_usd=estimated_cost, provider_invocation_count=provider_invocations,inference_at=inference_at,
-            pricing_source=(
-                "configured-env-per-million" if estimated_cost is not None else None
-            ),
-        )
+        cost_recorded = persist_cost()
 
-        cost_recorded = True
         yield sse_event(
             "citations",
             {"citations": [citation.model_dump() for citation in citations]},
@@ -755,10 +747,7 @@ async def stream_chat_answer(
                 context_latency_ms=context_ms,end_to_end_latency_ms=round((perf_counter()-request_started)*1000),
                 deterministic_latency_ms=round((perf_counter()-direct_started)*1000) if direct_started is not None else None))
             if not cost_recorded:
-                finalize_optional("assistant.cost_telemetry_failed", lambda: record_cost_event(
-                    llm_run_id=llm_run_id, project_id=project_id, llm_provider=settings.llm_provider,
-                    llm_model=settings.llm_model, usage=usage, provider_invocation_count=provider_invocations,
-                    inference_at=inference_at))
+                finalize_optional("assistant.cost_telemetry_failed", persist_cost)
         if root_trace is not None:
             finalize_optional("assistant.trace_output_failed", lambda: root_trace.set_outputs({
                 "status": "error" if settlement_failed else trace_status,

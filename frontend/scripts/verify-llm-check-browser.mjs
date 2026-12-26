@@ -9,15 +9,15 @@ const write=(name,value)=>{const file=path.join(temp,name);fs.writeFileSync(file
 const loader=write('loader.cjs',`const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=s=>ts.transpileModule(s,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText;`);
 const account=write('account.cjs',`exports.useAccount=()=>({account:{id:window.fixture.user}});`);
 const next=write('navigation.cjs',`exports.usePathname=()=>location.pathname;`);
-const api=write('api.cjs',`exports.checkEngineeringLlm=async project=>{window.fixture.calls.push(project);return new Promise(resolve=>window.fixture.resolve=resolve);};exports.getCostMetrics=async()=>({project_id:'owned-project',totals:{event_count:1,input_tokens:null,output_tokens:null,total_tokens:null,estimated_cost_usd:null},runs:[{id:'historical',status:'COMPLETED',prompt_name:'assistant',prompt_version:null,created_at:'2026-11-20T00:00:00Z',source_balance:{},input_tokens:null,output_tokens:null,total_tokens:null,retrieved_chunk_count:null,retrieval_latency_ms:null,llm_latency_ms:null,usage:{},llm_provider:'gemini',llm_model:'fixture'}]});`);
+const api=write('api.cjs',`exports.checkEngineeringLlm=async project=>{window.fixture.calls.push(project);return new Promise(resolve=>window.fixture.resolve=resolve);};exports.getCostMetrics=async project=>{window.fixture.reads.push(project);return {project_id:project,totals:{event_count:1,input_tokens:null,output_tokens:null,total_tokens:null,estimated_cost_usd:null},runs:[{id:'historical',status:'COMPLETED',prompt_name:'assistant',prompt_version:null,created_at:'2026-11-20T00:00:00Z',source_balance:{},input_tokens:null,output_tokens:null,total_tokens:null,retrieved_chunk_count:null,retrieval_latency_ms:null,llm_latency_ms:null,usage:{},llm_provider:'gemini',llm_model:'fixture'}]};};`);
 const session=write('session.cjs',`exports.getActiveProjectId=()=> 'owned-project';exports.subscribeToActiveProject=()=>()=>{};`);
 const auth=write('auth.cjs',`exports.ApiError=class ApiError extends Error {};`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
 const entry=write('entry.tsx',`
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {CostDashboard} from '${components}/CostDashboard';
-window.fixture={calls:[],resolve:null};
-createRoot(document.getElementById('root')).render(<CostDashboard/>);
+window.fixture={calls:[],reads:[],resolve:null};
+createRoot(document.getElementById('root')).render(<CostDashboard initialScope="comparison"/>);
 `);
 await new Promise((resolve,reject)=>webpack({mode:'development',devtool:false,entry,output:{path:temp,filename:'bundle.js'},resolve:{extensions:['.tsx','.ts','.js'],modules:[path.join(root,'node_modules'),'node_modules'],alias:{'@/lib/api':api,'@/lib/app-session':session,'@/lib/auth-transport':auth,'next/navigation':next,'react$':require.resolve('react'),'react-dom/client':require.resolve('react-dom/client'),'react/jsx-runtime':require.resolve('react/jsx-runtime')}},plugins:[new webpack.NormalModuleReplacementPlugin(/^\.\/AccountProvider$/,account)],module:{rules:[{test:/\.tsx?$/,use:loader}]}},(err,stats)=>err||stats.hasErrors()?reject(err??Error(stats.toString())):resolve()));
 function cssFiles(dir){if(!fs.existsSync(dir))return [];return fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?cssFiles(path.join(dir,e.name)):e.name.endsWith('.css')?[path.join(dir,e.name)]:[]);}
@@ -41,8 +41,11 @@ try {
  assert.equal(await page.evaluate(()=>window.fixture.calls.length),0);
  await button.click();assert(await button.isDisabled());assert(await page.locator('.llm-check-checking').count());
  await page.evaluate(()=>document.querySelector('.llm-check-button').click());assert.equal(await page.evaluate(()=>window.fixture.calls.length),1);
+ const reads=await page.evaluate(()=>window.fixture.reads.length);
  await page.evaluate(()=>window.fixture.resolve({status:'reachable',provider:'gemini',model:'fixture',checked_at:new Date().toISOString(),provider_invocation_count:1,retry_after_seconds:0,message:'The last check received a valid Gemini response.'}));
  await page.locator('.llm-check-reachable').waitFor();assert(await button.isDisabled());
+ await page.waitForFunction(count=>window.fixture.reads.length===count+1,reads);
+ assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['owned-project']);
  assert((await button.getAttribute('title')).includes('fixture'));assert(await page.getByText('Latest run untraced',{exact:true}).count());
  await page.screenshot({path:path.join(temp,'llm-check-desktop.png'),fullPage:true});
  await page.clock.fastForward(60001);assert.equal(await page.evaluate(()=>window.fixture.calls.length),1);await button.click();

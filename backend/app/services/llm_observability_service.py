@@ -132,6 +132,7 @@ def record_cost_event(
     pricing_source: str | None = None,
     provider_invocation_count: int | None = None,
     inference_at=None,
+    admitted_operation_id: str | None = None,
 ) -> bool:
     if llm_run_id is None or not is_database_configured():
         return False
@@ -144,22 +145,30 @@ def record_cost_event(
             usage=usage or TokenUsage()
             model=usage.model_id or llm_model
             admitted_registry=None
+            quote=None
             from app.services.provider_admission import active_operation
-            operation_id=active_operation.get()
+            operation_id=admitted_operation_id or active_operation.get()
             if operation_id:
                 from app.db.models.account import ProviderOperation
                 with database_session() as admission_session:
                     operation=admission_session.get(ProviderOperation,operation_id)
-                    quote=(operation.provider_details or {}).get("pricing") if operation and operation.project_id==project_id else None
+                    admission_metadata = (operation.provider_details or {}) if operation and operation.project_id == project_id else {}
+                    quote = admission_metadata.get("pricing")
                     if quote:
-                        admitted_registry={"version":quote["policy_version"],"entries":[quote]}
+                        admitted_registry={"version":admission_metadata.get("pricing_registry_version"),"entries":[quote]}
+                    elif admitted_operation_id:
+                        admitted_registry={"version":None,"entries":[]}
+            tier = usage.service_tier if usage.service_tier is not None else settings.llm_estimate_service_tier
             details=estimate_model_cost(usage,provider=llm_provider,model=model,
-                service_tier=usage.service_tier or settings.llm_estimate_service_tier,
+                service_tier=tier,
                 caching_mode=settings.llm_cache_billing_mode,deterministic=provider_invocation_count==0,at=inference_at,pricing_registry=admitted_registry)
+            if admitted_operation_id and not quote and provider_invocation_count:
+                details['reason']='The admitted pricing quote is unavailable or does not match the comparison.'
             if provider_invocation_count and (inference_at is None or getattr(inference_at,'tzinfo',None) is None):
                 details.update(status='pricing_unavailable',estimated_cost_usd=None,priced_subtotal_usd=None,components={},
                     reason='Actual timezone-aware inference timestamp unavailable; no current-date repricing.')
             details.update(requested_model=llm_model, observed_model=usage.model_id,
+                reported_service_tier=usage.service_tier, provider_operation_id=operation_id,
                 model_identity_status='reported' if usage.model_id else 'unreported')
             if inference_at is not None: details['inference_started_at']=inference_at.isoformat()
             estimated_cost_usd=details['estimated_cost_usd'];pricing_source=details.get('policy_version');llm_model=model
@@ -182,6 +191,7 @@ def record_cost_event(
 
 def get_cost_metrics(
     *,
+    owner_id: str,
     project_id: str | None = None,
     limit: int = 50,
     include_runs: bool = True,
@@ -194,15 +204,19 @@ def get_cost_metrics(
             runs=[],
         )
     with database_session() as session:
-        totals = CostRepository(session).summary(project_id=project_id, operation_type=operation_type)
+        totals = CostRepository(session).summary(project_id=project_id, owner_id=owner_id, operation_type=operation_type)
         from app.llm.operation_analytics import operation_analytics
-        analytics=operation_analytics(session,project_id,operation_type=operation_type)
-        # Global Engineering summaries expose no per-user/project/session/trace IDs.
-        runs = LlmRunRepository(session).list_recent(project_id=project_id, limit=limit, operation_type=operation_type) if include_runs else []
+        analytics=operation_analytics(session,project_id,owner_id=owner_id,operation_type=operation_type)
+        # Account-wide reports remain aggregate-only.
+        runs = LlmRunRepository(session).list_recent(
+            project_id=project_id, owner_id=owner_id, limit=limit, operation_type=operation_type,
+        ) if include_runs and project_id is not None else []
         # One scoped query for the displayed run cost breakdowns; no inference.
         from sqlalchemy import select
         from app.db.models.llm_observability import CostEvent
-        events=session.scalars(select(CostEvent).where(CostEvent.llm_run_id.in_([r['id'] for r in runs]))).all() if runs else []
+        events=session.scalars(select(CostEvent).where(
+            CostEvent.project_id == project_id, CostEvent.llm_run_id.in_([r['id'] for r in runs]),
+        )).all() if runs else []
         by_run={}
         for event in events: by_run.setdefault(event.llm_run_id,[]).append(CostRepository.to_record(event))
         for run in runs: run['cost_events']=by_run.get(run['id'],[])
