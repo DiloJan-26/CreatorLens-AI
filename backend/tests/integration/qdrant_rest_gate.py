@@ -31,6 +31,7 @@ from app.services import embedding_service, execution_authority as authority, ex
 from app.services import qdrant_service as vectors, vector_maintenance  # noqa: E402
 from app.services.hash_service import hash_chunk  # noqa: E402
 from app.workers import indexing_tasks, job_runtime  # noqa: E402
+from tests.extraction_receipt_fixtures import PRODUCTION_READBACK_TIMESTAMP, PRODUCTION_TIMESTAMP  # noqa: E402
 from tests.unit.test_bounded_extraction import owned, unclaimed  # noqa: E402, F401
 from tests.unit.test_execution_authority import local_boundaries  # noqa: E402, F401
 from tests.unit.test_execution_recovery import recovery_clock  # noqa: E402, F401
@@ -95,7 +96,7 @@ def db_session():
         engine.dispose()
 
 
-def _manifest(count, compatibility=COMPATIBILITY):
+def _manifest(count, compatibility=COMPATIBILITY, *, transcript_end=116.759):
     project, content = str(uuid4()), str(uuid4())
     namespace = authority.execution_publication_id(str(uuid4()), 2)
     revision = "fixture-revision"
@@ -108,7 +109,7 @@ def _manifest(count, compatibility=COMPATIBILITY):
             chunk_id=str(uuid4()), project_id=project, content_id=content, slot="content_1",
             platform="youtube", source_type="transcript" if index % 2 else "metadata",
             chunk_index=index, start_time=58.92 if index % 2 else None,
-            end_time=116.759 if index % 2 else None, title="Synthetic test", creator=None,
+            end_time=transcript_end if index % 2 else None, title="Synthetic test", creator=None,
             text=value, evidence_revision=revision, content_hash="fixture-content-hash",
             chunk_hash=digest, embedding_hash=compatibility.embedding_hash(digest, revision),
             citation_label="Synthetic citation", embedding_model_name=compatibility.model,
@@ -129,6 +130,26 @@ def _verify(chunks, compatibility=COMPATIBILITY, update=None):
         [chunk.model_dump() for chunk in chunks], compatibility, diagnostics=stats,
     )
     return accepted, stats
+
+
+@pytest.mark.parametrize("sent", [PRODUCTION_TIMESTAMP, PRODUCTION_READBACK_TIMESTAMP])
+def test_rest_production_timestamp_representation(rest_collection, sent):
+    client, collection = rest_collection
+    _, transcript = _manifest(2, transcript_end=sent)
+    point_id = transcript.qdrant_point_id
+    update = vectors.upsert_chunk_vectors([transcript], [FIXTURE_VECTOR])
+    assert update.status.value == "completed"
+    [point] = client.retrieve(collection, [point_id], with_payload=True, with_vectors=False)
+    actual = point.payload["end_time"]
+    assert type(actual) is float
+    print(f"Timestamp REST round trip: sent={sent!r} ({sent.hex()}), returned={actual!r} ({actual.hex()})")
+    assert actual in (PRODUCTION_TIMESTAMP, PRODUCTION_READBACK_TIMESTAMP)
+    accepted, stats = _verify([transcript], update=update)
+    assert set(accepted) == {point_id} and not stats.rejections, stats.summary()
+
+    client.set_payload(collection, {"end_time": sent + 1}, [point_id], wait=True)
+    accepted, stats = _verify([transcript])
+    assert not accepted and stats.rejections == {"mismatched_payload_values": 1}
 
 
 def test_rest_roundtrip_multiple_batches_and_scoped_maintenance(rest_collection, monkeypatch):

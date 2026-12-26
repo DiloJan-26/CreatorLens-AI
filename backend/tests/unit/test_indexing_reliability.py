@@ -13,10 +13,14 @@ from app.core.indexing_failures import IndexingFailure, classify_index_failure
 from app.db.models.account import BudgetAccount, DispatchOutbox, ProviderOperation, UsageEvent, UserEntitlement
 from app.db.models.project import Project
 from app.db.repositories import storage_repository as storage
-from app.rag import chunk_builder, index_compatibility, indexing_service
+from app.models.rag import RetrieveRequest
+from app.rag import chunk_builder, index_compatibility, indexing_service, retrieval_service
+from app.schemas.retrieval import RetrievalMode
 from app.services import execution_authority as authority, execution_recovery as recovery, metric_source_service as metrics
+from app.services import qdrant_service
+from app.services.hash_service import hash_payload
 from app.workers import indexing_tasks, job_runtime, owned_execution
-from tests.extraction_receipt_fixtures import persist_slot
+from tests.extraction_receipt_fixtures import PRODUCTION_READBACK_TIMESTAMP, PRODUCTION_TIMESTAMP, persist_slot
 from tests.unit.test_bounded_extraction import owned, unclaimed  # noqa: F401
 from tests.unit.test_execution_authority import local_boundaries  # noqa: F401
 from tests.unit.test_execution_recovery import recovery_clock, claim_index  # noqa: F401
@@ -26,10 +30,10 @@ from tests.unit.test_execution_recovery import recovery_clock, claim_index  # no
 def index_work(db_session, owned, recovery_clock, offline_vector_index, monkeypatch, request):
     return prepare_index_work(db_session, owned, monkeypatch, reservation_has_uncertainty=(
         getattr(request, "param", None) == "uncertain"
-    ))
+    ), caption_end=PRODUCTION_TIMESTAMP if getattr(request, "param", None) == "timed" else None)
 
 
-def prepare_index_work(db_session, owned, monkeypatch, *, reservation_has_uncertainty=False):
+def prepare_index_work(db_session, owned, monkeypatch, *, reservation_has_uncertainty=False, caption_end=None):
     principal, project, reservation, job, settings = owned
     monkeypatch.setattr(settings, "indexing_recovery_max_attempts", 2, raising=False)
     for module, names in (
@@ -48,7 +52,10 @@ def prepare_index_work(db_session, owned, monkeypatch, *, reservation_has_uncert
     from app.extraction import bounded_provider
     monkeypatch.setattr(bounded_provider, "request", lambda *args: pytest.fail("Indexing repeated paid extraction"))
     for slot in ("content_1", "content_2"):
-        persist_slot(project, slot)
+        if slot == "content_1" and caption_end is not None:
+            persist_slot(project, slot, captions=True, caption_end=caption_end)
+        else:
+            persist_slot(project, slot)
     metrics.ensure_public_metric_records(project)
     if reservation_has_uncertainty:
         from app.extraction import accounting
@@ -83,6 +90,74 @@ def test_index_metrics_are_read_only_and_worker_completes_once(db_session, index
     assert len(db_session.scalars(select(UsageEvent).where(
         UsageEvent.kind == "analysis_completed", UsageEvent.reference_id == reservation.id,
     )).all()) == 1
+
+
+@pytest.mark.parametrize("index_work", ["timed"], indirect=True)
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_worker_timestamp_readback_preserves_publication_and_citations(
+    db_session, index_work, offline_vector_index, monkeypatch, caplog, corrupt,
+):
+    principal, project, reservation, job, _ = index_work
+    client = offline_vector_index.client
+    collection = indexing_service.get_settings().qdrant_collection
+    original_upsert = indexing_service.upsert_chunk_vectors
+    returned = PRODUCTION_READBACK_TIMESTAMP + 1 if corrupt else PRODUCTION_READBACK_TIMESTAMP
+    altered_ids = []
+
+    def simulate_timestamp_readback(chunks, vectors):
+        update = original_upsert(chunks, vectors)
+        for chunk in chunks:
+            if chunk.source_type == "transcript":
+                assert chunk.end_time.hex() == PRODUCTION_TIMESTAMP.hex()
+                altered_ids.append(chunk.qdrant_point_id)
+        assert altered_ids
+        client.set_payload(collection, {"end_time": returned}, altered_ids, wait=True)
+        return update
+
+    monkeypatch.setattr(indexing_service, "upsert_chunk_vectors", simulate_timestamp_readback)
+    if corrupt:
+        with pytest.raises(job_runtime.WorkerTaskFailedError, match="local recovery"):
+            indexing_tasks.index_project_task.run(job.id)
+        event = next(row for row in caplog.records if row.msg == "indexing.failed")
+        stats = event.diagnostic_fields["vector_readback"]
+        assert event.failure.code == "INDEX_VERIFICATION_FAILED"
+        assert stats["rejections"] == {"mismatched_payload_values": len(altered_ids)}
+        assert stats["samples"][0]["fields"] == [{
+            "field": "end_time", "expected_type": "float", "returned_type": "float",
+        }]
+        assert storage.get_rag_chunks(project) == [] and job.index_publication_digest is None
+        assert reservation.state == "processing"
+        assert db_session.get(UserEntitlement, principal.user_id).consumed == 0
+        return
+
+    assert indexing_tasks.index_project_task.run(job.id)["status"] == "PARTIAL_READY"
+    assert all(row.msg != "indexing.failed" for row in caplog.records)
+    published = storage.get_rag_chunks(project)
+    assert job.index_publication_digest == hash_payload(published)
+    assert reservation.state == "completed"
+    assert db_session.get(UserEntitlement, principal.user_id).consumed == 1
+    stats = qdrant_service.ReadbackDiagnostics("test", len(published), 2)
+    accepted = qdrant_service.read_compatible_vectors(published, offline_vector_index.compatibility, diagnostics=stats)
+    assert set(accepted) == {row["qdrant_point_id"] for row in published} and not stats.rejections
+    assert all(p.payload["end_time"].hex() == PRODUCTION_READBACK_TIMESTAMP.hex()
+               for p in client.retrieve(collection, altered_ids, with_payload=True))
+
+    for name in ("get_project_record", "get_rag_chunks"):
+        monkeypatch.setattr(retrieval_service, name, getattr(storage, name))
+    monkeypatch.setattr(retrieval_service, "read_source_snapshot", index_compatibility.read_source_snapshot)
+    response = retrieval_service.retrieve_project_chunks(project, RetrieveRequest(
+        query="synthetic caption with support", purpose="evidence_search",
+        source_type="transcript", retrieval_mode=RetrievalMode.TRANSCRIPT_DEEP,
+    ))
+    assert response.diagnostics.vector_index_status == "ready"
+    assert response.diagnostics.vector_matches == len(altered_ids)
+    citations = {row["chunk_id"]: row for row in published if row["qdrant_point_id"] in altered_ids}
+    assert response.results
+    for hit in response.results:
+        authoritative = citations[hit.chunk_id]
+        assert hit.start_time == authoritative["start_time"]
+        assert hit.end_time.hex() == authoritative["end_time"].hex() == PRODUCTION_TIMESTAMP.hex()
+        assert hit.citation_label == authoritative["citation_label"]
 
 
 @pytest.mark.parametrize("damage", ["generation", "owner", "project", "lease", "outbox", "reservation"])

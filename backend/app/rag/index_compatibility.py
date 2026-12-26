@@ -1,6 +1,7 @@
 """Identity shared by index publication, cache reuse and both retrieval paths."""
 
 from dataclasses import dataclass, field
+import math
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -152,9 +153,26 @@ def published_point_ids(
     return list(ids.values())
 
 
+def matches_payload_field(key: str, expected: Any, returned: Any) -> bool:
+    if key not in {"start_time", "end_time"}:
+        return expected == returned
+    if expected is None or returned is None:
+        return expected is None and returned is None
+    for value in (expected, returned):
+        if type(value) not in (int, float) or value < 0:
+            return False
+        if type(value) is float and not math.isfinite(value):
+            return False
+    # Compare integers exactly. Converting them to float could hide a mismatch.
+    return expected == returned or (
+        type(expected) is float and type(returned) is float
+        and math.nextafter(expected, returned) == returned
+    )
+
+
 def matches_point(record: ChunkRecord, payload: Any, point_id: str) -> bool:
     """Check every schema field, including the SQL link and exact represented text."""
     return isinstance(payload, dict) and record.get("qdrant_point_id") == point_id and all(
-        key in payload and payload[key] == value
+        key in payload and matches_payload_field(key, value, payload[key])
         for key, value in record.items() if key != "qdrant_point_id"
     )

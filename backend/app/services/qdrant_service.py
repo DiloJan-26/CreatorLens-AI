@@ -22,7 +22,7 @@ from qdrant_client.models import (
 
 from app.core.config import get_settings, setting_value
 from app.models.rag import OwnedIndexChunk, RagChunk
-from app.rag.index_compatibility import IndexCompatibility, matches_point, point_payload
+from app.rag.index_compatibility import IndexCompatibility, matches_payload_field, matches_point, point_payload
 
 
 class QdrantConfigurationError(Exception):
@@ -308,7 +308,7 @@ def _describe_payload_rejection(diagnostics, record, payload, point_id):
         expected = record[name]
         if name not in payload:
             missing.append({"field": name, "expected_type": type(expected).__name__, "returned_type": "missing"})
-        elif payload[name] != expected:
+        elif not matches_payload_field(name, expected, payload[name]):
             mismatched.append({"field": name, "expected_type": type(expected).__name__,
                                "returned_type": type(payload[name]).__name__})
     if missing:

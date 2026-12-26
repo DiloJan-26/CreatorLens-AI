@@ -16,6 +16,7 @@ from app.models.rag import RetrieveRequest
 from app.rag import index_compatibility as contract, indexing_service, retrieval_service
 from app.schemas.retrieval import RetrievalMode
 from app.services import qdrant_service
+from tests.extraction_receipt_fixtures import PRODUCTION_READBACK_TIMESTAMP, PRODUCTION_TIMESTAMP
 
 
 def _index(state):
@@ -250,7 +251,8 @@ def test_index_failure_events_do_not_change_failure_or_publish(
     ("unexpected_id", "unexpected_id"),
     ("payload_type", "invalid_payload_type"),
     ("missing_null", "missing_payload_fields"),
-    ("timestamp_ulp", "mismatched_payload_values"),
+    ("timestamp_two_ulps", "mismatched_payload_values"),
+    ("hash_with_adjacent_timestamp", "mismatched_payload_values"),
     ("wrong_dimension", "wrong_vector_shape"),
     ("named_vector", "unexpected_named_vector"),
     ("non_finite_vector", "non_finite_vector"),
@@ -258,7 +260,7 @@ def test_index_failure_events_do_not_change_failure_or_publish(
 def test_readback_distinguishes_rejection_predicates(offline_vector_index, monkeypatch, change, reason):
     state = offline_vector_index
     assert _index(state).status == "indexed"
-    record = {**state.sql[0], "start_time": 116.759}
+    record = {**state.sql[0], "start_time": PRODUCTION_TIMESTAMP}
     point_id = record["qdrant_point_id"]
     payload = {key: value for key, value in record.items() if key != "qdrant_point_id"}
     point = SimpleNamespace(id=point_id, payload=payload, vector=[0.6, 0.8])
@@ -270,8 +272,10 @@ def test_readback_distinguishes_rejection_predicates(offline_vector_index, monke
         point.payload = None
     elif change == "missing_null":
         del payload["end_time"]
-    elif change == "timestamp_ulp":
-        payload["start_time"] = math.nextafter(record["start_time"], math.inf)
+    elif change == "timestamp_two_ulps":
+        payload["start_time"] = math.nextafter(PRODUCTION_READBACK_TIMESTAMP, math.inf)
+    elif change == "hash_with_adjacent_timestamp":
+        payload.update(start_time=PRODUCTION_READBACK_TIMESTAMP, content_hash="corrupted")
     elif change == "wrong_dimension":
         point.vector = [1.0]
     elif change == "named_vector":
@@ -286,10 +290,54 @@ def test_readback_distinguishes_rejection_predicates(offline_vector_index, monke
         assert stats.samples[0]["fields"] == [{
             "field": "end_time", "expected_type": "NoneType", "returned_type": "missing",
         }]
-    if change == "timestamp_ulp":
+    if change == "timestamp_two_ulps":
         assert stats.samples[0]["fields"] == [{
             "field": "start_time", "expected_type": "float", "returned_type": "float",
         }]
+    if change == "hash_with_adjacent_timestamp":
+        assert stats.samples[0]["fields"] == [{
+            "field": "content_hash", "expected_type": "str", "returned_type": "str",
+        }]
+
+
+@pytest.mark.parametrize("field", ["start_time", "end_time"])
+@pytest.mark.parametrize(("expected", "returned", "accepted"), [
+    (PRODUCTION_TIMESTAMP, PRODUCTION_TIMESTAMP, True),
+    (PRODUCTION_TIMESTAMP, PRODUCTION_READBACK_TIMESTAMP, True),
+    (PRODUCTION_READBACK_TIMESTAMP, PRODUCTION_TIMESTAMP, True),
+    (PRODUCTION_TIMESTAMP, math.nextafter(PRODUCTION_READBACK_TIMESTAMP, math.inf), False),
+    (PRODUCTION_TIMESTAMP, 205.08, False),
+    (None, None, True),
+    (None, 0.0, False),
+    (0.0, None, False),
+    (4.0, 4, True),
+    (4, 4.0, True),
+    (4, math.nextafter(4.0, math.inf), False),
+    (2**53 + 1, float(2**53), False),
+    (1.0, True, False),
+    (False, 0.0, False),
+    (4.0, "4.0", False),
+    (4.0, [4.0], False),
+    (math.inf, math.inf, False),
+    (-math.inf, -math.inf, False),
+    (math.nan, math.nan, False),
+    (0.0, math.nextafter(0.0, -math.inf), False),
+])
+def test_timestamp_readback_comparison(field, expected, returned, accepted):
+    record = {"qdrant_point_id": "point", field: expected}
+    assert contract.matches_point(record, {field: returned}, "point") is accepted
+    assert not contract.matches_point(record, {}, "point")
+
+
+@pytest.mark.parametrize("field", [
+    "project_id", "content_id", "source_type", "slot", "publication_id", "content_hash",
+    "chunk_hash", "embedding_hash", "embedding_model_name", "embedding_model_version",
+])
+def test_adjacent_timestamp_does_not_mask_payload_identity_mismatch(field):
+    record = {"qdrant_point_id": "point", "end_time": PRODUCTION_TIMESTAMP, field: "expected"}
+    payload = {"end_time": PRODUCTION_READBACK_TIMESTAMP, field: "different"}
+    assert not contract.matches_point(record, payload, "point")
+    assert not contract.matches_point(record, {**payload, field: "expected"}, "unexpected-point")
 
 
 def test_readback_transport_diagnostics_keep_exception_and_redaction(offline_vector_index, monkeypatch, caplog):
