@@ -1,7 +1,12 @@
 import math
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
+import httpx
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import (
     Distance,
     HasIdCondition,
@@ -11,12 +16,13 @@ from qdrant_client.models import (
     MatchValue,
     PayloadSchemaType,
     PointStruct,
+    UpdateResult,
     VectorParams,
 )
 
 from app.core.config import get_settings, setting_value
-from app.models.rag import RagChunk
-from app.rag.index_compatibility import IndexCompatibility, matches_point, point_payload
+from app.models.rag import OwnedIndexChunk, RagChunk
+from app.rag.index_compatibility import IndexCompatibility, matches_payload_field, matches_point, point_payload
 
 
 class QdrantConfigurationError(Exception):
@@ -31,6 +37,55 @@ FILTER_PAYLOAD_FIELDS = (
     "project_id", "slot", "platform", "source_type",
     "embedding_model_name", "embedding_model_version",
 )
+READBACK_BATCH_SIZE = 32
+READBACK_SAMPLE_LIMIT = 5
+READBACK_FIELD_LIMIT = 6
+
+
+@dataclass
+class ReadbackDiagnostics:
+    phase: str
+    expected_records: int
+    vector_dimension: int
+    upsert_status: str | None = None
+    compatible_records: int = 0
+    requested_points: int = 0
+    returned_points: int = 0
+    accepted_points: int = 0
+    batch: int = 0
+    rejections: Counter[str] = field(default_factory=Counter)
+    samples: list[dict[str, Any]] = field(default_factory=list)
+
+    def reject(self, reason: str, point_id: str | None = None, *, fields=None) -> None:
+        self.rejections[reason] += 1
+        if (point_id is None or len(self.samples) >= READBACK_SAMPLE_LIMIT
+                or any(sample["reason"] == reason for sample in self.samples)):
+            return
+        try:
+            safe_id = str(UUID(point_id))
+        except (ValueError, TypeError, AttributeError):
+            return
+        sample = {"reason": reason, "point_id": safe_id, "batch": self.batch}
+        if fields:
+            sample["fields"] = fields[:READBACK_FIELD_LIMIT]
+        self.samples.append(sample)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "expected_records": self.expected_records,
+            "compatible_records": self.compatible_records,
+            "requested_points": self.requested_points,
+            "returned_points": self.returned_points,
+            "accepted_points": self.accepted_points,
+            "missing_expected_ids": self.rejections["missing_expected_id"],
+            "unexpected_ids": self.rejections["unexpected_id"],
+            "upsert_status": self.upsert_status,
+            "batch": self.batch,
+            "vector_dimension": self.vector_dimension,
+            "rejections": dict(self.rejections),
+            "samples": self.samples,
+        }
 
 
 def get_qdrant_client() -> QdrantClient:
@@ -134,7 +189,7 @@ def delete_project_points(project_id: str, keep_point_ids: list[str] | None = No
 def upsert_chunk_vectors(
     chunks: list[RagChunk],
     vectors: list[list[float]],
-) -> list[str]:
+) -> UpdateResult | None:
     if len(chunks) != len(vectors):
         raise ValueError("Chunk and vector counts must match.")
 
@@ -155,54 +210,128 @@ def upsert_chunk_vectors(
     ]
 
     if points:
-        client.upsert(
+        return client.upsert(
             collection_name=collection_name,
             points=points,
             wait=True,
         )
 
-    return [str(point_id) for point_id in point_ids]
+    return None
 
 
 def read_compatible_vectors(
     records: list[dict[str, Any]], compatibility: IndexCompatibility,
+    *, diagnostics: ReadbackDiagnostics | None = None,
 ) -> dict[str, list[float]]:
     """Read back stored vectors only when their payload and SQL linkage agree."""
     if not records:
         return {}
-    collection = get_settings().qdrant_collection
-    client = get_qdrant_client()
-    _require_dense_cosine(client, collection, compatibility.dimension)
-    compatible_records = [row for row in records if compatibility.matches(row)]
-    return {
-        str(point.id): point.vector
-        for point in _matching_points(client, collection, compatible_records, with_vectors=True)
-        if valid_vector(point.vector, compatibility.dimension)
-    }
+    verified = {}
+    try:
+        collection = get_settings().qdrant_collection
+        client = get_qdrant_client()
+        _require_dense_cosine(client, collection, compatibility.dimension, diagnostics=diagnostics)
+        compatible_records = []
+        for row in records:
+            if compatibility.matches(row):
+                compatible_records.append(row)
+                if diagnostics is not None and not row.get("qdrant_point_id"):
+                    diagnostics.reject("invalid_local_record")
+            elif diagnostics is not None:
+                diagnostics.reject("invalid_local_record", row.get("qdrant_point_id"))
+        if diagnostics is not None:
+            diagnostics.compatible_records = len(compatible_records)
+        for point in _matching_points(
+            client, collection, compatible_records, with_vectors=True, diagnostics=diagnostics,
+        ):
+            reason = _vector_rejection(point.vector, compatibility.dimension)
+            if reason is None:
+                verified[str(point.id)] = point.vector
+            elif diagnostics is not None:
+                diagnostics.reject(reason, str(point.id))
+    except (ResponseHandlingException, UnexpectedResponse, httpx.HTTPError, OSError) as exc:
+        if diagnostics is not None:
+            cause = exc.source if isinstance(exc, ResponseHandlingException) else exc
+            if isinstance(cause, (httpx.TransportError, OSError)):
+                diagnostics.reject("readback_transport_failure")
+            elif isinstance(exc, UnexpectedResponse):
+                diagnostics.reject("readback_http_error")
+            else:
+                diagnostics.reject("readback_response_error")
+        raise
+    finally:
+        if diagnostics is not None:
+            diagnostics.accepted_points = len(verified)
+    return verified
 
 
 def _matching_points(
     client: QdrantClient, collection: str, records: list[dict[str, Any]], *, with_vectors: bool,
+    diagnostics: ReadbackDiagnostics | None = None,
 ):
     by_id = {row["qdrant_point_id"]: row for row in records if row.get("qdrant_point_id")}
     ids = list(by_id)
-    for offset in range(0, len(ids), 32):
+    for batch, offset in enumerate(range(0, len(ids), READBACK_BATCH_SIZE), start=1):
+        requested = ids[offset:offset + READBACK_BATCH_SIZE]
+        if diagnostics is not None:
+            diagnostics.batch = batch
+            diagnostics.requested_points += len(requested)
         points = client.retrieve(
-            collection_name=collection, ids=ids[offset:offset + 32],
+            collection_name=collection, ids=requested,
             with_payload=True, with_vectors=with_vectors,
         )
+        if diagnostics is not None:
+            returned = {str(point.id) for point in points}
+            diagnostics.returned_points += len(points)
+            for point_id in requested:
+                if point_id not in returned:
+                    diagnostics.reject("missing_expected_id", point_id)
+            for point_id in sorted(returned.difference(requested)):
+                diagnostics.reject("unexpected_id", point_id)
         for point in points:
             point_id = str(point.id)
             row = by_id.get(point_id)
             if row is not None and matches_point(row, point.payload, point_id):
                 yield point
+            elif row is not None and diagnostics is not None:
+                _describe_payload_rejection(diagnostics, row, point.payload, point_id)
+
+
+def _describe_payload_rejection(diagnostics, record, payload, point_id):
+    if not isinstance(payload, dict):
+        diagnostics.reject("invalid_payload_type", point_id)
+        return
+    missing, mismatched = [], []
+    for name in OwnedIndexChunk.model_fields:
+        if name not in record or name == "qdrant_point_id":
+            continue
+        expected = record[name]
+        if name not in payload:
+            missing.append({"field": name, "expected_type": type(expected).__name__, "returned_type": "missing"})
+        elif not matches_payload_field(name, expected, payload[name]):
+            mismatched.append({"field": name, "expected_type": type(expected).__name__,
+                               "returned_type": type(payload[name]).__name__})
+    if missing:
+        diagnostics.reject("missing_payload_fields", point_id, fields=missing)
+    if mismatched:
+        diagnostics.reject("mismatched_payload_values", point_id, fields=mismatched)
 
 
 def valid_vector(vector: Any, dimension: int) -> bool:
-    return isinstance(vector, list) and len(vector) == dimension and all(
-        isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-        for value in vector
-    )
+    return _vector_rejection(vector, dimension) is None
+
+
+def _vector_rejection(vector: Any, dimension: int) -> str | None:
+    if isinstance(vector, dict):
+        return "unexpected_named_vector"
+    if not isinstance(vector, list) or len(vector) != dimension:
+        return "wrong_vector_shape"
+    for value in vector:
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return "invalid_vector_element"
+        if not math.isfinite(value):
+            return "non_finite_vector"
+    return None
 
 
 def index_points_present(
@@ -303,10 +432,15 @@ def _point_to_search_result(point: Any) -> dict[str, Any]:
     }
 
 
-def _require_dense_cosine(client: QdrantClient, collection: str, dimension: int) -> None:
+def _require_dense_cosine(
+    client: QdrantClient, collection: str, dimension: int, *, diagnostics: ReadbackDiagnostics | None = None,
+) -> None:
     info = client.get_collection(collection)
     vectors = _nested_attr(info, ["config", "params", "vectors"])
     if _nested_attr(vectors, ["size"]) != dimension or _nested_attr(vectors, ["distance"]) != Distance.COSINE:
+        if diagnostics is not None:
+            diagnostics.reject("unexpected_named_vector_configuration" if isinstance(vectors, dict)
+                               else "incompatible_collection_vector")
         raise QdrantCollectionError(
             f"Qdrant collection requires one unnamed {dimension}-dimensional cosine vector."
         )

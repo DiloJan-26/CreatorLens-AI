@@ -148,6 +148,9 @@ class SafeEventFormatter(logging.Formatter):
                 key: value for key, value in summary.items()
                 if key in _MAINTENANCE_SUMMARY_FIELDS and isinstance(value, (int, str))
             }
+        readback = context.get("vector_readback")
+        if event == "indexing.failed" and isinstance(readback, dict):
+            payload["vector_readback"] = readback
         if isinstance(failure, Failure):
             payload.update({key: value for key, value in asdict(failure).items()
                             if value is not None and key != "public_message"})

@@ -9,9 +9,14 @@ from app.services.evidence_quality import validate_extraction
 from app.services.project_service import _cache_hashes
 
 
-def persist_slot(project_id, slot="content_1", *, title="Fixture evidence", captions=False, views=12):
+PRODUCTION_TIMESTAMP = float.fromhex("0x1.9828f5c28f5c2p+7")
+PRODUCTION_READBACK_TIMESTAMP = float.fromhex("0x1.9828f5c28f5c3p+7")
+
+
+def persist_slot(project_id, slot="content_1", *, title="Fixture evidence", captions=False, views=12, caption_end=4.0):
     project = storage.get_project_record(project_id)
-    segments = [TranscriptSegment(segment_index=0, start_time=0, end_time=4, text="Synthetic caption with support.")] if captions else []
+    segments = [TranscriptSegment(segment_index=0, start_time=0, end_time=caption_end,
+                                  text="Synthetic caption with support.")] if captions else []
     result = validate_extraction(VideoExtractionResult(
         metadata=VideoMetadata(
             platform=project[f"{slot}_platform"], slot=slot, url=project[f"{slot}_url"],

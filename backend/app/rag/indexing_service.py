@@ -14,7 +14,7 @@ from app.services.embedding_service import EmbeddingInputError, embed_texts, val
 from app.services.execution_authority import ExecutionRejected, checkpoint, current_execution
 from app.services.hash_service import hash_chunk
 from app.services.qdrant_service import (
-    QdrantCollectionError, QdrantConfigurationError, ensure_qdrant_collection,
+    QdrantCollectionError, QdrantConfigurationError, ReadbackDiagnostics, ensure_qdrant_collection,
     is_qdrant_configured, read_compatible_vectors, upsert_chunk_vectors, valid_vector,
 )
 from app.services.storage_compat_service import (
@@ -47,6 +47,7 @@ def _index_project(project_id: str) -> IndexProjectResponse:
         _fail_index(project_id, [], "VECTOR_STORE_UNCONFIGURED", "collection_validation", "Qdrant is not configured.")
 
     chunks: list[RagChunk] = []
+    readback = None
     stage = "source_snapshot"
     try:
         from app.db.repositories.storage_repository import verify_index_extraction
@@ -89,7 +90,8 @@ def _index_project(project_id: str) -> IndexProjectResponse:
         ensure_qdrant_collection(compatibility.dimension)
         # Current-generation points may already exist after a crash before SQL publication.
         stage = "vector_readback"
-        verified = read_compatible_vectors(records, compatibility)
+        readback = ReadbackDiagnostics("current_generation", len(records), compatibility.dimension)
+        verified = read_compatible_vectors(records, compatibility, diagnostics=readback)
         reused_all = len(verified) == len(records)
         if not reused_all:
             missing = [chunk for chunk in chunks if chunk.qdrant_point_id not in verified]
@@ -110,12 +112,19 @@ def _index_project(project_id: str) -> IndexProjectResponse:
             ]
             stage = "vector_upsert"
             checkpoint(project_id, stage, "index")
-            upsert_chunk_vectors(missing, vectors)
+            update = upsert_chunk_vectors(missing, vectors)
             stage = "vector_readback"
-            verified.update(read_compatible_vectors([chunk.model_dump() for chunk in missing], compatibility))
+            readback = ReadbackDiagnostics(
+                "after_upsert", len(missing), compatibility.dimension,
+                upsert_status=update.status.value if update is not None else None,
+            )
+            verified.update(read_compatible_vectors(
+                [chunk.model_dump() for chunk in missing], compatibility, diagnostics=readback,
+            ))
             if len(verified) != len(records):
                 _fail_index(project_id, chunks, "INDEX_VERIFICATION_FAILED", stage,
-                            "Vector write was incomplete or incompatible. Retry indexing.", retryable=True)
+                            "Vector write was incomplete or incompatible. Retry indexing.", retryable=True,
+                            readback=readback)
             reused_all = not to_embed
 
         stage = "source_freshness"
@@ -143,13 +152,15 @@ def _index_project(project_id: str) -> IndexProjectResponse:
                 else "VECTOR_STORE_UNAVAILABLE")
         # These application-owned exceptions contain controlled configuration or
         # token-budget diagnostics. Preserve their existing public error contract.
-        _fail_index(project_id, chunks, code, stage, str(exc), exc=exc)
+        _fail_index(project_id, chunks, code, stage, str(exc), exc=exc,
+                    readback=readback if stage == "vector_readback" else None)
     except Exception as exc:
         code = {"collection_validation": "VECTOR_STORE_UNAVAILABLE",
                 "vector_readback": "INDEX_VERIFICATION_FAILED",
                 "vector_upsert": "INDEX_UPSERT_FAILED",
                 "sql_publication": "INDEX_PUBLICATION_FAILED"}.get(stage, "INDEXING_FAILED")
-        _fail_index(project_id, chunks, code, stage, "Could not build or verify the evidence index.", exc=exc)
+        _fail_index(project_id, chunks, code, stage, "Could not build or verify the evidence index.", exc=exc,
+                    readback=readback if stage == "vector_readback" else None)
 
     # Leave unreferenced generations untouched so failed or concurrent builds cannot
     # delete a valid publication. Retrieval filters to the exact verified manifest.
@@ -160,10 +171,21 @@ def _index_project(project_id: str) -> IndexProjectResponse:
     )
 
 
-def _fail_index(project_id, chunks, code, stage, message, *, retryable=False, exc=None):
+def _fail_index(project_id, chunks, code, stage, message, *, retryable=False, exc=None, readback=None):
     failure = (classify_index_failure(exc, stage, code, message=message) if exc is not None
                else Failure(code, "indexing", stage, message, retryable=retryable))
-    report_failure(logger, "indexing.failed", failure, exc, level=logging.WARNING, project_id=project_id)
+    execution = current_execution.get()
+    fields = {"project_id": project_id}
+    if readback is not None:
+        fields["vector_readback"] = {
+            **readback.summary(),
+            "manifest_records": len(chunks),
+            "manifest_accepted_points": len(chunks) - readback.expected_records + readback.accepted_points,
+        }
+        if execution is not None:
+            fields.update(job_id=execution.job_id, reservation_id=execution.reservation_id,
+                          execution_generation=execution.generation, publication_id=execution.publication_id)
+    report_failure(logger, "indexing.failed", failure, exc, level=logging.WARNING, **fields)
     raise IndexingFailure(failure, chunks) from exc
 
 
