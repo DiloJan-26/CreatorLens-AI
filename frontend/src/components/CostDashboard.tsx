@@ -17,9 +17,16 @@ import type {
   OperationType,
 } from "@/types/cost";
 
-export function CostDashboard() {
-  const [projectId, setProjectId] = useState<string | null>(null);
+type Scope = "account" | "comparison";
+
+export function CostDashboard({initialScope = "account", initialProjectId}: {
+  initialScope?: Scope; initialProjectId?: string;
+}) {
+  const [scope, setScope] = useState<Scope>(initialScope);
+  const [comparisonId, setComparisonId] = useState<string | null>(initialProjectId ?? null);
+  const projectId = scope === "comparison" ? comparisonId : null;
   const [scopeReady, setScopeReady] = useState(false);
+  const [refreshRevision, setRefreshRevision] = useState(0);
   const requestVersion = useRef(0);
   const [metrics, setMetrics] = useState<CostMetricsResponse | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -35,6 +42,7 @@ export function CostDashboard() {
     try {
       const response = await getCostMetrics(projectId, 50, operationType);
       if (version !== requestVersion.current) return;
+      if (response.project_id !== projectId) throw new Error("The telemetry response used a different scope.");
       setMetrics(response);
       setSelectedRunId((current) =>
         response.runs.some((run) => run.id === current)
@@ -48,33 +56,54 @@ export function CostDashboard() {
     }
   }, [projectId, operationType]);
 
+  const invalidateRequests = useCallback(() => {
+    requestVersion.current++;
+  }, []);
+
+  const clearScope = useCallback(() => {
+    invalidateRequests();
+    setMetrics(null);
+    setSelectedRunId(null);
+    setError(null);
+    setIsLoading(true);
+  }, [invalidateRequests]);
+
   useEffect(() => {
-    const invalidateRequests = () => {
-      requestVersion.current++;
-    };
     const timer = window.setTimeout(() => {
-      setProjectId(getActiveProjectId());
+      const selected = initialProjectId ?? getActiveProjectId();
+      setComparisonId(selected);
+      if (!selected) setScope("account");
       setScopeReady(true);
     }, 0);
+    return () => window.clearTimeout(timer);
+  }, [initialProjectId]);
+
+  useEffect(() => {
     const unsubscribe = subscribeToActiveProject((next) => {
-      invalidateRequests();
-      setProjectId(next);
-      setMetrics(null);
-      setSelectedRunId(null);
+      if (next === comparisonId) return;
+      if (scope === "comparison") clearScope();
+      setComparisonId(next);
+      if (!next) setScope("account");
     });
-    return () => {
-      window.clearTimeout(timer);
-      unsubscribe();
-      invalidateRequests();
-    };
-  }, []);
+    return unsubscribe;
+  }, [clearScope, comparisonId, scope]);
+
   useEffect(() => {
     if (!scopeReady) return;
     const timer = window.setTimeout(() => {
       void loadMetrics();
     }, 0);
-    return () => window.clearTimeout(timer);
-  }, [loadMetrics, scopeReady]);
+    return () => {
+      window.clearTimeout(timer);
+      invalidateRequests();
+    };
+  }, [loadMetrics, scopeReady, refreshRevision, invalidateRequests]);
+
+  function switchScope(next: Scope) {
+    if (next === scope || (next === "comparison" && !comparisonId)) return;
+    clearScope();
+    setScope(next);
+  }
 
   const selectedRun = useMemo(
     () =>
@@ -98,7 +127,8 @@ export function CostDashboard() {
         <PageHeading
           eyebrow="Engineering"
           title="LLM Observability"
-          titleAction={<LlmAvailabilityCheck key={projectId ?? "global"} projectId={projectId}/>}
+          titleAction={<LlmAvailabilityCheck key={projectId ?? "account"} projectId={projectId}
+            onCompleted={()=>setRefreshRevision(value=>value+1)}/>}
           icon="chart"
           action={
             <div className="engineering-header-actions">
@@ -114,9 +144,7 @@ export function CostDashboard() {
         />
         <div className="engineering-meta flex flex-wrap gap-3 justify-between items-center">
           <p className="muted text-sm">
-            {projectId
-              ? `Project ${shortId(projectId)}`
-              : "All projects"}
+            {projectId ? `Selected comparison ${shortId(projectId)}` : "All my comparisons"}
           </p>
           {isLoading ? (
             <span role="status" className="muted text-sm">
@@ -128,10 +156,14 @@ export function CostDashboard() {
             <CoverageBadge run={metrics?.runs[0] ?? null} aggregate={!projectId}/>
           )}
         </div>
+        <div className="obs-operation-filter" role="group" aria-label="Observability scope">
+          <button type="button" aria-pressed={scope === "comparison"} disabled={!comparisonId} onClick={()=>switchScope("comparison")}>Selected comparison</button>
+          <button type="button" aria-pressed={scope === "account"} onClick={()=>switchScope("account")}>All my comparisons</button>
+        </div>
         <div className="obs-operation-filter" role="group" aria-label="Operation filter">
           {([[null,"All operations"],["rag_assistant_generation","RAG Assistant"],["deterministic_metric_answer","Metric answers"],["diagnostic_generation","LLM checks"],["semantic_feature_extraction","Semantic analysis"]] as const).map(([value,label])=><button type="button" key={value??"all"} aria-pressed={operationType===value} onClick={()=>{
             if(value===operationType)return;
-            requestVersion.current++;setMetrics(null);setSelectedRunId(null);setIsLoading(true);setOperationType(value);
+            clearScope(); setOperationType(value);
           }}>{label}</button>)}
         </div>
         {error ? <ErrorBanner message={error} onRetry={loadMetrics} /> : null}
@@ -150,13 +182,13 @@ export function CostDashboard() {
             <OperationCoverage metrics={metrics} />
             <div className="engineering-grid">
               <UsagePanel metrics={metrics} averages={averages} />
-              <RunInspection run={selectedRun} />
+              {projectId && <RunInspection run={selectedRun} />}
             </div>
-            <RunHistory
+            {projectId && <RunHistory
               runs={metrics.runs}
               selectedRunId={selectedRun?.id ?? null}
               onSelect={setSelectedRunId}
-            />
+            />}
           </>
         ) : null}
       </div>
@@ -171,11 +203,13 @@ export function SummaryCards({
   metrics: CostMetricsResponse;
   averages: { retrieval: number | null; llm: number | null };
 }) {
+  const {cost_status: costStatus, estimated_cost_usd: estimate} = metrics.totals;
+  const knownZero = metrics.totals.model_invocations === 0 && estimate != null && Number(estimate) === 0;
   const cards = [
     {
       label: "Application operations",
       value: formatInteger(metrics.totals.total_operations ?? metrics.totals.event_count),
-      note: `${formatInteger(metrics.totals.model_invocations)} model ${metrics.totals.model_invocations === 1 ? "call" : "calls"} / ${metrics.runs.length} recent runs`,
+      note: `${formatInteger(metrics.totals.model_invocations)} model ${metrics.totals.model_invocations === 1 ? "call" : "calls"}`,
     },
     {
       label: "Reported tokens",
@@ -183,12 +217,10 @@ export function SummaryCards({
       note: `${formatInteger(metrics.totals.input_tokens)} in · ${formatInteger(metrics.totals.output_tokens)} out`,
     },
     {
-      label: metrics.totals.cost_status === "partial" ? "Partial inference estimate" : "Inference estimate",
-      value: formatCost(metrics.totals.estimated_cost_usd ?? (metrics.totals.cost_status === "partial" ? metrics.totals.priced_subtotal_usd ?? null : null)),
-      note:
-        metrics.totals.cost_status === "partial" ? "Pricing incomplete" : metrics.totals.estimated_cost_usd === null
-          ? "Pricing unavailable"
-          : "Paid-tier equivalent",
+      label: costStatus === "partial" ? "Partial inference estimate" : "Inference estimate",
+      value: formatCost(costStatus === "partial" ? metrics.totals.priced_subtotal_usd ?? null : estimate),
+      note: costStatus === "partial" ? "Pricing incomplete" : estimate == null ? "Pricing unavailable"
+        : knownZero ? "No model calls" : costStatus === "legacy_unverified" ? "Unverified estimate" : "Paid-tier equivalent",
     },
     {
       label: "Mean model latency",
@@ -232,7 +264,23 @@ export function UsagePanel({ metrics }: { metrics: CostMetricsResponse; averages
     <div className="obs-section-heading"><h3>Operation mix</h3><span>{operations.length ? `${formatInteger(operationTotal)} recorded` : "Not recorded"}</span></div>
     {operations.length ? <div className="obs-operation-list">{operations.map(([name, count]) => <div key={name}><span>{operationLabel(name)}</span><div className="obs-mini-track"><span style={{width:`${operationTotal ? count / operationTotal * 100 : 0}%`}}/></div><strong>{formatInteger(count)}</strong></div>)}</div> : <p className="obs-empty-inline">No operation breakdown recorded.</p>}
     <div className="obs-section-heading"><h3>Recent activity</h3><span>UTC / recorded days</span></div>
-    {days.length ? <><div className="obs-activity-chart" role="img" aria-label="Daily application operations and model calls">{days.map(day => <div className="obs-activity-day" key={day.date} title={`${day.date}: ${day.operations} operations, ${day.model_invocations} model calls`}><div className="obs-activity-bars"><span className="obs-activity-operations" style={{height:`${day.operations / dailyMax * 100}%`}}/><span className="obs-activity-calls" style={{height:`${day.model_invocations / dailyMax * 100}%`}}/></div><span>{day.date.slice(5)}</span><span className="sr-only">{day.operations} operations; {day.model_invocations} model calls</span></div>)}</div><div className="obs-chart-legend"><span className="obs-key obs-input">Operations</span><span className="obs-key obs-output">Model calls</span></div></> : <p className="obs-empty-inline">No activity recorded.</p>}
+    {days.length ? <>
+      <div className="obs-activity-chart" role="img" aria-label="Daily application operations and model calls">
+        {days.map(day => {
+          const counts = `${day.operations} operations, ${day.model_invocations} model calls`;
+          const pricing = day.unpriced_inference_events == null ? "" :
+            `, ${day.unpriced_inference_events} events without a complete estimate`;
+          return <div className="obs-activity-day" key={day.date} title={`${day.date}: ${counts}${pricing}`}>
+            <div className="obs-activity-bars">
+              <span className="obs-activity-operations" style={{height:`${day.operations / dailyMax * 100}%`}}/>
+              <span className="obs-activity-calls" style={{height:`${day.model_invocations / dailyMax * 100}%`}}/>
+            </div>
+            <span>{day.date.slice(5)}</span><span className="sr-only">{counts}{pricing}</span>
+          </div>;
+        })}
+      </div>
+      <div className="obs-chart-legend"><span className="obs-key obs-input">Operations</span><span className="obs-key obs-output">Model calls</span></div>
+    </> : <p className="obs-empty-inline">No activity recorded.</p>}
   </section>;
 }
 
@@ -318,8 +366,10 @@ export function RunInspection({ run }: { run: LlmRunSummary | null }) {
         <div className="obs-cost-heading"><strong>{formatCost(value)}</strong><span className={`obs-badge ${event.estimated_cost_usd != null && estimate?.status === 'estimated' ? 'obs-positive' : 'obs-caution'}`}>{partial ? "Partial estimate" : estimate?.status ? friendlyLabel(estimate.status) : "Unverified estimate"}</span></div>
         <dl className="obs-cost-components">{Object.entries(estimate?.components ?? {}).map(([name, cost]) => <div key={name}><dt>{({input_cost_usd:"Input",cached_input_cost_usd:"Cached input",output_cost_usd:"Output + thinking"} as Record<string,string>)[name] ?? friendlyLabel(name)}</dt><dd>{formatCost(cost)}</dd></div>)}</dl>
         <div className="obs-cost-meta"><span>{estimate?.service_tier ?? "Tier not recorded"}</span><span title={estimate?.policy_version}>{estimate?.policy_version ?? "Policy not recorded"}</span></div>
+        {estimate?.reason && <p className="muted text-sm">{estimate.reason}</p>}
       </div>;
-    }) : <p className="obs-empty-inline">No stored cost estimate.</p>}
+    }) : <p className="obs-empty-inline">{run.provider_invocation_count
+      ? "Inference estimate unavailable. No cost event was recorded." : "No stored cost estimate."}</p>}
     {run.error_code && <p className="obs-run-error" role="status"><Icon name="evidence" size={14}/>{run.error_code}</p>}
     <details className="obs-audit-details"><summary>Usage & provenance</summary>
       <dl className="obs-usage-categories"><div><dt>Deployment</dt><dd>{run.telemetry?.deployment_revision??"Not recorded"}</dd></div></dl>
@@ -583,8 +633,8 @@ export function OperationCoverage({metrics}: {metrics: CostMetricsResponse}) {
   return <div className="obs-health-grid">
     <section className="observability-panel obs-pricing-coverage" aria-label="Pricing coverage">
       <PanelTitle icon="shield" title="Pricing coverage" detail={friendlyLabel(totals.cost_status ?? "Not recorded")}/>
-      <div className="obs-coverage-overview"><div className="obs-coverage-ring" role="img" aria-label={percent == null ? "Pricing coverage not measured" : `${percent}% of inference events have stored estimates`} style={{background:percent == null ? 'var(--surface-muted)' : `conic-gradient(var(--accent) ${Math.max(0,Math.min(100,percent))}%, var(--surface-muted) 0)`}}><div><strong>{percent == null ? "\u2014" : `${percent}%`}</strong><span>{percent == null ? "\u2014" : "Estimated"}</span></div></div>
-      <div className="obs-coverage-counts"><div><span className="obs-key obs-input">Priced events</span><strong>{formatInteger(totals.priced_inference_events)}</strong></div><div><span className="obs-key obs-warning">Unpriced events</span><strong>{formatInteger(totals.unpriced_inference_events)}</strong></div><div><span>Verified policy</span><strong>{totals.verified_pricing_coverage == null ? "Not measured" : `${Math.round(totals.verified_pricing_coverage*100)}%`}</strong></div></div></div>
+      <div className="obs-coverage-overview"><div className="obs-coverage-ring" role="img" aria-label={percent == null ? "Pricing coverage not measured" : `${percent}% of inference events have complete estimates`} style={{background:percent == null ? 'var(--surface-muted)' : `conic-gradient(var(--accent) ${Math.max(0,Math.min(100,percent))}%, var(--surface-muted) 0)`}}><div><strong>{percent == null ? "\u2014" : `${percent}%`}</strong><span>{percent == null ? "\u2014" : "Estimated"}</span></div></div>
+      <div className="obs-coverage-counts"><div><span className="obs-key obs-input">Complete estimates</span><strong>{formatInteger(totals.priced_inference_events)}</strong></div><div><span className="obs-key obs-warning">No complete estimate</span><strong>{formatInteger(totals.unpriced_inference_events)}</strong></div><div><span>Verified complete</span><strong>{totals.verified_pricing_coverage == null ? "Not measured" : `${Math.round(totals.verified_pricing_coverage*100)}%`}</strong></div></div></div>
       <div className="obs-coverage-footer"><div><strong>{formatInteger(totals.deterministic_operations)}</strong><span>Deterministic</span></div><div><strong>{formatInteger(totals.legacy_invocation_unknown)}</strong><span>Unknown calls</span></div><div><strong>{formatInteger(totals.legacy_estimate_events)}</strong><span>Unverified estimates</span></div></div>
     </section>
     <section className="observability-panel obs-latency-panel" aria-label="Latency distributions">

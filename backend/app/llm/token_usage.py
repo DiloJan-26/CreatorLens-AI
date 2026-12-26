@@ -116,5 +116,5 @@ def parse_token_usage(response):
     if tier is None:
         tier=next((s.get('serviceTier',s.get('service_tier')) for s in sources if s.get('serviceTier',s.get('service_tier')) is not None),None)
     return TokenUsage(prompt,output,total,cached,prompt-cached if prompt is not None and cached is not None else None,
-        candidate,thinking,tools,reported_total,source,str(tier).lower()[:32] if tier is not None else None,model,
+        candidate,thinking,tools,reported_total,source,str(tier)[:64] if tier is not None else None,model,
         'complete' if complete else 'partial' if any(v is not None for v in (prompt,output,total)) else 'unavailable',tuple(warnings))

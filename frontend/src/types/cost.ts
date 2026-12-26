@@ -78,7 +78,7 @@ export type CostMetricsResponse = {
     reliability?: OperationReliability;
     latencies?: Record<string, {samples: number; mean_ms: number | null; p50_ms: number | null; p95_ms: number | null}>;
     operations?: Record<string, number>;
-    daily?: {date: string; operations: number; model_invocations: number}[];
+    daily?: {date: string; operations: number; model_invocations: number; unpriced_inference_events?: number}[];
     legacy_latency_excluded?: number;
     latency_policy?: string;
   };

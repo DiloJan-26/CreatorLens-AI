@@ -17,7 +17,7 @@ def decode(event):
     return lines[0].removeprefix('event: ').strip(),json.loads(lines[1].removeprefix('data: '))
 
 
-@pytest.mark.parametrize('mode',['deterministic','generated','malformed','blocked','truncated','invalid_contract','missing_explanation','unsupported_explanation','wrong_citation','timeout','rate_limited','changed','input_rejected','admission_rejected','settlement_failed','citation_write_failed','cleanup_failed'])
+@pytest.mark.parametrize('mode',['deterministic','generated','malformed','blocked','truncated','invalid_contract','missing_explanation','unsupported_explanation','wrong_citation','timeout','rate_limited','changed','input_rejected','admission_rejected','settlement_failed','citation_write_failed','cleanup_failed','cost_write_retry'])
 def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mode):
     project=configure(monkeypatch,semantic('content_1',{'verbal_hook_clarity':'partial'}),semantic('content_2'))
     monkeypatch.setattr(context_builder,'retrieve_project_chunks',lambda **kwargs:RetrieveResponse(project_id=PROJECT,query='Explain the opening',total_results=0,results=[]))
@@ -61,7 +61,10 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
     def fail(run_id,*,error_code,usage=None,retrieval_latency_ms=None,llm_latency_ms=None,langsmith_trace_id=None,provider_invocation_count=None):
         counts['failed'].append(dict(error_code=error_code,usage=usage,provider_invocation_count=provider_invocation_count,retrieval_latency_ms=retrieval_latency_ms,llm_latency_ms=llm_latency_ms,langsmith_trace_id=langsmith_trace_id))
     monkeypatch.setattr(chat_service,'fail_llm_run',fail)
-    monkeypatch.setattr(chat_service,'record_cost_event',lambda **kwargs:counts['cost'].append(kwargs))
+    def record_cost(**kwargs):
+        counts['cost'].append(kwargs)
+        return mode != 'cost_write_retry' or len(counts['cost']) > 1
+    monkeypatch.setattr(chat_service, 'record_cost_event', record_cost)
     def save_citations(**kwargs):
         if mode == 'citation_write_failed':
             raise RuntimeError("synthetic citation details")
@@ -117,6 +120,8 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
         return
     if mode in {'settlement_failed', 'citation_write_failed'}:
         assert counts['invoke'] == counts['admissions'] == len(counts['settlements']) == 1
+        assert len(counts['cost']) == 1
+        assert counts['cost'][0]['admitted_operation_id'] == 'mocked-stream-admission'
         assert counts['settlements'][0] == {'known_response': True, 'known_not_invoked': False}
         expected_code = 'PROVIDER_SETTLEMENT_FAILED' if mode == 'settlement_failed' else 'PERSISTENCE_FAILED'
         assert [data['code'] for name, data in events if name == 'error'] == [expected_code]
@@ -176,7 +181,9 @@ def test_sse_preserves_canonical_answer_and_tracks_real_execution(monkeypatch,mo
             if mode=='missing_explanation':
                 assert final['telemetry']['native_generation']['grounding']=='not_run'
                 assert not structured[0]['answer']['explanation']
-    assert len(counts['cost'])==1
+    assert len(counts['cost']) == (2 if mode == 'cost_write_retry' else 1)
+    if mode == 'cost_write_retry':
+        assert counts['cost'][0] == counts['cost'][1]
     assert counts['cost'][0]['provider_invocation_count']==(0 if mode=='deterministic' else 1)
     if mode in {'malformed','blocked','truncated','invalid_contract','missing_explanation','timeout','rate_limited'}:assert structured[0]['fallback_used'] and structured[0]['warnings']
 

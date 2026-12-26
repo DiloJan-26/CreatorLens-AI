@@ -7,7 +7,7 @@ import { useEngineering } from "./EngineeringAccess";
 
 type CheckState = "untested" | "checking" | "reachable" | "failed";
 
-export function LlmAvailabilityCheck({projectId}: {projectId: string | null}) {
+export function LlmAvailabilityCheck({projectId,onCompleted}: {projectId: string | null; onCompleted?: () => void}) {
   const {refresh} = useEngineering();
   const [state, setState] = useState<CheckState>("untested");
   const [message, setMessage] = useState("Not checked. A manual check may incur provider charges.");
@@ -31,13 +31,15 @@ export function LlmAvailabilityCheck({projectId}: {projectId: string | null}) {
       if (!["reachable", "blocked", "failed"].includes(result.status) || !Number.isFinite(Date.parse(result.checked_at))) {
         throw new Error("Invalid diagnostic response.");
       }
-      setState(result.status === "reachable" && result.provider_invocation_count === 1 ? "reachable" : "failed");
+      const reachable = result.status === "reachable" && result.provider_invocation_count === 1;
+      setState(reachable ? "reachable" : "failed");
       setMessage(`${result.message} (${result.model}; ${new Date(result.checked_at).toLocaleTimeString()})`);
       const seconds = result.retry_after_seconds || (result.provider_invocation_count ? 60 : 0);
       if (seconds > 0) {
         setCooldown(true);
         cooldownTimer.current = setTimeout(() => {if (mounted.current) setCooldown(false);}, seconds * 1000);
       }
+      if (reachable) onCompleted?.();
     } catch (error) {
       if (!mounted.current) return;
       setState("failed");

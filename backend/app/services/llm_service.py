@@ -185,6 +185,8 @@ async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, tim
     from app.llm.token_usage import TokenUsage,parse_token_usage
     from app.llm.operation_telemetry import outcome_metadata
     from app.services.llm_observability_service import start_llm_run,complete_llm_run,fail_llm_run,record_cost_event,annotate_operation
+    from app.services.provider_admission import active_operation
+    admitted_operation_id = active_operation.get()
     run=start_llm_run(project_id=project_id,llm_provider='gemini',llm_model=model,prompt_name='diagnostic_generation',prompt_version='1.0.0',
         operation_type='diagnostic_generation',execution_mode='runtime',provider_invocation_count=0)
     from app.llm.tracing import trace_span
@@ -227,5 +229,6 @@ async def _tracked_diagnostic_invoke(llm, prompt, model, *, project_id=None, tim
         })
         raise
     finally:
-        record_cost_event(llm_run_id=run,project_id=project_id,llm_provider='gemini',llm_model=model,usage=usage,provider_invocation_count=1,inference_at=inference_at)
+        record_cost_event(llm_run_id=run,project_id=project_id,llm_provider='gemini',llm_model=model,usage=usage,
+                          provider_invocation_count=1,inference_at=inference_at,admitted_operation_id=admitted_operation_id)
         annotate_operation(run,usage=usage,end_to_end_latency_ms=round((perf_counter()-started)*1000),provider_invocation_count=1)

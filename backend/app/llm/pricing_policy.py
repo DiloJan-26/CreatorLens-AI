@@ -6,6 +6,21 @@ from pathlib import Path
 
 REGISTRY_PATH = Path(__file__).with_name('pricing_registry.json')
 
+# Gemini's SDK enum values, their string forms, and the documented default.
+_GEMINI_TIERS = {
+    'standard': 'standard', 'servicetier.standard': 'standard',
+    'unspecified': 'standard', 'servicetier.unspecified': 'standard',
+    'flex': 'flex', 'servicetier.flex': 'flex',
+    'priority': 'priority', 'servicetier.priority': 'priority',
+}
+
+
+def normalize_pricing_tier(provider, tier):
+    """Resolve known Gemini tier representations without guessing a tariff."""
+    if provider != 'gemini' or not isinstance(tier, str):
+        return tier
+    return _GEMINI_TIERS.get(str(tier).strip().casefold(), tier)
+
 
 def load_pricing_registry(path: Path | None = None) -> dict:
     if path is None:

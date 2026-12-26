@@ -4,8 +4,8 @@ import { EngineeringIndicator } from "./EngineeringAccess";
 import { WorkspaceEntry } from "./WorkspaceEntry";
 import Link from "next/link";
 import Image from "next/image";
-import { usePathname } from "next/navigation";
-import { useEffect, useState, type ReactNode } from "react";
+import { usePathname, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { Dialog, Icon } from "./ui";
 const creatorLinks = [
   { href: "/analyze", label: "Compare", icon: "compare" },
@@ -17,6 +17,15 @@ const engineerLinks = [
   { href: "/evaluations", label: "RAG Evaluation", icon: "shield" },
   { href: "/dashboard", label: "LLM Observability", icon: "chart" },
 ];
+function ComparisonObservabilityLink({onClick}: {onClick: () => void}) {
+  const project = useSearchParams().get("project");
+  const query = new URLSearchParams({scope: "comparison"});
+  if (project) query.set("project", project);
+  return <Link className="rail-link" href={`/dashboard?${query}`} onClick={onClick}>
+    <Icon name="chart"/>LLM Observability
+  </Link>;
+}
+
 function Brand() {
   return (
     <Link href="/" className="brand" aria-label="CreatorLens AI home">
@@ -102,7 +111,11 @@ export function AppNavbar({ children }: { children: ReactNode }) {
         </Link>
       ))}
       <div className="engineering-nav-heading"><p className="nav-group-label engineering-label">Engineering</p><EngineeringIndicator/></div>
-      {engineerLinks.map((l) => (
+      {engineerLinks.map((l) => l.href === "/dashboard" && (pathname === "/analyze" || pathname === "/chat") ? (
+        <Suspense key={l.href} fallback={<Link href="/dashboard?scope=comparison" className="rail-link" onClick={()=>setDrawer(false)}><Icon name="chart"/>LLM Observability</Link>}>
+          <ComparisonObservabilityLink onClick={()=>setDrawer(false)}/>
+        </Suspense>
+      ) : (
         <Link
           key={l.href}
           href={l.href}

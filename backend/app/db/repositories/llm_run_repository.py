@@ -156,12 +156,10 @@ class LlmRunRepository:
         project_id: str | None = None,
         limit: int = 50,
         operation_type: str | None = None,
+        owner_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        from app.llm.operation_telemetry import operation_predicate
-        from sqlalchemy import or_
-        statement = select(LlmRun).where(operation_predicate(operation_type), or_(LlmRun.execution_mode.is_(None), LlmRun.execution_mode == 'runtime'))
-        if project_id is not None:
-            statement = statement.where(LlmRun.project_id == project_id)
+        from app.llm.operation_telemetry import operation_scope, runtime_operation
+        statement = select(LlmRun).where(operation_scope(project_id, owner_id, operation_type), runtime_operation())
         runs = self.session.scalars(
             statement.order_by(LlmRun.created_at.desc()).limit(
                 max(1, min(limit, 200))

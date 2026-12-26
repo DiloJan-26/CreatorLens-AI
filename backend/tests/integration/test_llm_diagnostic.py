@@ -1,6 +1,7 @@
 """Engineering diagnostics through real auth, admission, tracking and SQL; mocked SDK only."""
 from contextlib import contextmanager
 from datetime import datetime, UTC, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, func
@@ -32,7 +33,7 @@ def diagnostic(boundary,monkeypatch):
         async def ainvoke(self,prompt):
             calls.append(prompt)
             assert admission.active_operation.get()
-            return SimpleNamespace(content="OK",usage_metadata={"input_tokens":4,"output_tokens":1,"total_tokens":5,"input_token_details":{"cache_read":0}})
+            return SimpleNamespace(content="OK",usage_metadata={"input_tokens":5,"output_tokens":2,"total_tokens":7,"input_token_details":{"cache_read":0}})
     def factory(**kwargs):
         assert kwargs["max_retries"]==0 and kwargs["timeout"]<=15 and kwargs["max_output_tokens"]<=80
         return Model()
@@ -73,7 +74,13 @@ def test_success_separate_diagnostic_tracked_once_no_assistant_usage(diagnostic)
     assert runs[0].provider_invocation_count==1
     assert runs[0].status=="COMPLETED" and runs[0].telemetry['outcome']=='diagnostic_passed'
     from app.db.models.llm_observability import CostEvent
-    cost=session.scalar(select(CostEvent));assert cost and cost.project_id==project and cost.estimated_cost_usd is not None
+    cost=session.scalar(select(CostEvent))
+    assert cost and cost.project_id == project and cost.estimated_cost_usd == Decimal('.00000650')
+    assert cost.estimate_details['reported_service_tier'] is None
+    assert cost.estimate_details['service_tier'] == 'standard'
+    assert cost.estimate_details['policy_version'] == 'gemini-standard-2026-11-14'
+    assert cost.estimate_details['registry_version'] == op.provider_details['pricing_registry_version']
+    assert cost.estimate_details['provider_operation_id'] == op.id
     assert session.scalar(select(func.count()).select_from(ProviderOperation).where(ProviderOperation.kind=="assistant"))==0
     assert check(client,project).json()["status"]=="blocked" and len(calls)==1
     assert session.scalar(select(func.count()).select_from(ProviderOperation))==1
