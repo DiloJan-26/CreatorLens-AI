@@ -63,6 +63,29 @@ export function clearChatSessionId(projectId: string) {
   try { window.sessionStorage.removeItem(`creatorlens_chat_${projectId}`); } catch {}
 }
 
+export type PendingChatSubmission = { message: string; session_id: string; submission_id: string };
+
+function pendingChatKey(projectId: string) {
+  return `creatorlens_chat_pending_${readSession("creatorlens_account") ?? "workspace"}_${projectId}`;
+}
+
+export function getPendingChatSubmission(projectId: string): PendingChatSubmission | null {
+  try {
+    const pending = JSON.parse(readSession(pendingChatKey(projectId)) ?? "null");
+    if (typeof pending?.message === "string" && typeof pending.session_id === "string"
+        && typeof pending.submission_id === "string") return pending;
+  } catch {}
+  return null;
+}
+
+export function setPendingChatSubmission(projectId: string, pending: PendingChatSubmission | null) {
+  try {
+    const key = pendingChatKey(projectId);
+    if (pending) sessionStorage.setItem(key, JSON.stringify(pending));
+    else sessionStorage.removeItem(key);
+  } catch {}
+}
+
 export function getChatDraft(projectId: string): string {
   return chatDrafts.get(projectId) ?? "";
 }

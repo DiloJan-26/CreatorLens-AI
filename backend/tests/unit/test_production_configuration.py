@@ -11,7 +11,7 @@ from app.services.provider_admission import paid_configuration,operation_scope
 
 def test_approved_product_defaults_need_no_environment_overrides():
     s=Settings(_env_file=None)
-    assert (s.initial_free_analyses,s.concurrent_analyses_per_user,s.assistant_admissions_per_analysis,s.semantic_attempts_per_slot)==(5,1,3,2)
+    assert (s.initial_free_analyses,s.concurrent_analyses_per_user,s.assistant_admissions_per_analysis,s.semantic_attempts_per_slot)==(5,1,5,2)
     assert (s.authenticated_requests_per_minute,s.analysis_requests_per_minute,s.paid_requests_per_minute)==(120,2,12)
     assert (s.extraction_max_video_seconds,s.extraction_max_url_bytes,s.extraction_max_response_bytes,s.extraction_timeout_seconds,s.extraction_max_concurrent_operations)==(300,2048,2097152,30,1)
     assert (s.provider_operation_ceiling_usd,s.user_budget_usd,s.global_budget_usd)==(Decimal(".05"),Decimal(".50"),Decimal("2"))

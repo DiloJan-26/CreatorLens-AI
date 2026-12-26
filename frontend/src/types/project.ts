@@ -390,6 +390,7 @@ export type StoredChatMessage = {
   role: "user" | "assistant" | "system";
   content: string;
   created_at: string;
+  citations?: ChatCitation[] | null;
 };
 
 export type ChatHistoryResponse = {
@@ -404,6 +405,7 @@ export type ChatStreamRequest = {
   objective?: ComparisonObjective | null;
   message: string;
   session_id?: string | null;
+  submission_id: string;
 };
 
 export type MetricSourceMethod =

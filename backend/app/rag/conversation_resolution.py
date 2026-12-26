@@ -43,11 +43,12 @@ def scoped_history(
     )
 
 
-def resolve_conversational_request(message: str, history: Sequence[ChatMessage]) -> ResolvedRequest:
+def resolve_conversational_request(message: str, history: Sequence[ChatMessage], *, bind_targets=None) -> ResolvedRequest:
     """Reconstruct referents from user requests. Assistant text can only acknowledge a pending clarification."""
     clarification_slot = _standalone_slot(message)
     if not clarification_slot and not REFERENCE_PENDING.search(QUOTED.sub(" ", message)):
-        return replace(resolve_request(message), original_question=message)
+        plan = replace(resolve_request(message), original_question=message)
+        return bind_targets(plan) if bind_targets else plan
 
     anchor: ResolvedRequest | None = None
     pending: str | None = None
@@ -62,6 +63,8 @@ def resolve_conversational_request(message: str, history: Sequence[ChatMessage])
             else:
                 text = _user_turn(entry.content)
                 resolved = _resolve_with_context(text, anchor, confirmed)
+                if bind_targets:
+                    resolved = bind_targets(resolved)
                 if _needs_clarification(resolved):
                     pending = text if previous is None or previous.role != "user" else None
                     anchor = None
@@ -84,6 +87,8 @@ def resolve_conversational_request(message: str, history: Sequence[ChatMessage])
         previous = entry
 
     resolved = _resolve_with_context(message, anchor, confirmed)
+    if bind_targets:
+        resolved = bind_targets(resolved)
     return replace(resolved, original_question=message, history_messages_inspected=len(history))
 
 
@@ -158,6 +163,13 @@ def _bind(
 
     prior = local[-1] if local else anchor.primary if anchor else None
     slots = local[-1].slots if local else anchor.scoped_slots if anchor else ()
+    if not local and anchor:
+        subject = operation_subject(part)
+        relevant = [op for op in anchor.operations if op.action != "limit" and op.slots
+                    and (op.subject == subject if subject else op.action in {"suggest", "recommend", "rewrite"}
+                         and re.search(r"\b(?:improv|recommend|suggest|experiment|draft|test)\w*\b", part, re.I))]
+        if len(relevant) == 1:
+            prior, slots = relevant[0], relevant[0].slots
     if confirmed_slot:
         slot = confirmed_slot
     elif match.lastgroup == "ordinal":
@@ -216,7 +228,7 @@ def _inherit_operation(prior: RequestedOperation, label: str, subject: str | Non
                   "audience_efficiency": "audience efficiency", "duration_seconds": "duration"}
         fields = " and ".join(labels.get(field, field.replace("_", " ")) for field in prior.fields)
         return f"List {label}'s {fields}."
-    if prior.action in {"source", "recommend"} and subject:
+    if prior.action in {"source", "recommend", "suggest"} and subject:
         verb = "Explain" if prior.action == "source" else "Suggest improvements to"
         return f"{verb} {label}'s {_SUBJECT_LABELS[subject]}."
     return None

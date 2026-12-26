@@ -279,6 +279,8 @@ type StreamChatHandlers = {
   onTrace?: (trace: ChatTrace) => void;
   onStructuredAnswer?: (payload: StructuredAnswerPayload) => void;
   onDone?: () => void;
+  onSubmission?: (remaining: number) => void;
+  onDisposition?: (status: "complete" | "partial" | "failed" | "running") => void;
   onError?: (error: ApiError) => void;
 };
 
@@ -294,7 +296,7 @@ export async function streamChatResponse(
   signal?: AbortSignal,
 ): Promise<void> {
   const { response, checkCurrent } = await authenticatedFetch(
-    `${API_BASE_URL}/api/projects/${projectId}/chat/stream`,
+    `${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/chat/submissions/stream`,
     {
       method: "POST",
       cache: "no-store",
@@ -318,6 +320,7 @@ export async function streamChatResponse(
   const decoder = new TextDecoder();
   let buffer = "";
   let terminal = false;
+  let durable = false;
 
   try {
     while (true) {
@@ -329,8 +332,9 @@ export async function streamChatResponse(
       const parsed = parseSseBuffer(buffer + decoder.decode(value, { stream: true }));
       buffer = parsed.remaining;
       for (const event of parsed.events) {
+        if (event.event === "submission") durable = true;
         handleStreamEvent(event, handlers);
-        terminal = event.event === "done" || event.event === "error";
+        terminal = event.event === "done" || !durable && event.event === "error";
         if (terminal) break;
       }
     }
@@ -485,6 +489,16 @@ function handleStreamEvent(
 ) {
   const data = event.data;
 
+  if (event.event === "submission") {
+    const sessionId = objectValue(data, "session_id");
+    const remaining = objectValue(data, "remaining");
+    if (typeof sessionId === "string") handlers.onSession?.(sessionId);
+    if (typeof remaining === "number" && Number.isInteger(remaining) && remaining >= 0) {
+      handlers.onSubmission?.(remaining);
+    }
+    return;
+  }
+
   if (event.event === "token") {
     const text = objectValue(data, "text");
 
@@ -528,7 +542,10 @@ function handleStreamEvent(
     const hasSession = typeof sessionId === "string" && sessionId.length > 0;
     if (status === "complete" || (status === undefined && hasSession)) {
       if (hasSession) handlers.onSession?.(sessionId);
+      handlers.onDisposition?.("complete");
       handlers.onDone?.();
+    } else if (status === "partial" || status === "failed" || status === "running") {
+      handlers.onDisposition?.(status);
     } else {
       handlers.onError?.(new ApiError(0, "The response ended before completion.", null, "STREAM_INTERRUPTED"));
     }
@@ -664,7 +681,7 @@ export function setAnalysisVisibility(projectId:string,reservationId:string,acti
 }
 export function revokeApplicationSession(){return request("/api/account/logout",{method:"POST"});}
 export function completeAnalysis(projectId:string,metricsOnly:boolean,signal?:AbortSignal){return request(`/api/projects/${encodeURIComponent(projectId)}/complete`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({metrics_only:metricsOnly}),signal});}
-export function getProjectUsage(projectId:string, signal?:AbortSignal){return request<{analysis_state:string;completion_mode:string|null;assistant_remaining:number;semantic_remaining:Record<string,number>} & Partial<AnalysisDisposition>>(`/api/projects/${encodeURIComponent(projectId)}/usage`,{signal});}
+export function getProjectUsage(projectId:string, signal?:AbortSignal){return request<{analysis_state:string;completion_mode:string|null;assistant_remaining:number;assistant_prompt_limit?:number;semantic_remaining:Record<string,number>} & Partial<AnalysisDisposition>>(`/api/projects/${encodeURIComponent(projectId)}/usage`,{signal});}
 
 
 export type EngineeringAccess = {configured:boolean;unlocked:boolean;expires_in:number;duration_seconds:number};

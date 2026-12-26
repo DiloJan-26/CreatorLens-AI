@@ -1,4 +1,5 @@
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, PrivateAttr
 from app.insights.comparison_models import ComparisonObjective
@@ -46,6 +47,7 @@ class ChatMessage(BaseModel):
     role: ChatRole
     content: str
     created_at: str
+    citations: list["Citation"] | None = None
 
 
 class ChatSession(BaseModel):
@@ -77,6 +79,7 @@ class ChatStreamRequest(BaseModel):
     objective: ComparisonObjective | None = None
     message: str
     session_id: str | None = None
+    submission_id: UUID | None = None
 
 
 class Citation(BaseModel):

@@ -15,6 +15,9 @@ import {
   clearChatSessionId,
   getChatDraft,
   getChatSessionId,
+  getPendingChatSubmission,
+  setPendingChatSubmission,
+  type PendingChatSubmission,
   setChatDraft,
   setChatSessionId,
 } from "@/lib/app-session";
@@ -33,6 +36,8 @@ type CreatorChatPanelProps = {
   allowLimited?: boolean;
   allowance?: ReactNode;
   onResponseComplete?: () => void;
+  promptsRemaining?: number | null;
+  onPromptsRemaining?: (value: number) => void;
 };
 
 export function CreatorChatPanel({
@@ -41,6 +46,8 @@ export function CreatorChatPanel({
   allowLimited = false,
   allowance,
   onResponseComplete,
+  promptsRemaining,
+  onPromptsRemaining,
 }: CreatorChatPanelProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -48,6 +55,7 @@ export function CreatorChatPanel({
   const [isStreaming, setIsStreaming] = useState(false);
   const [isRestoringSession, setIsRestoringSession] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingChatSubmission | null>(null);
   const [, setCurrentAssistantText] = useState("");
   const [, setCurrentCitations] = useState<ChatCitation[]>([]);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -59,7 +67,8 @@ export function CreatorChatPanel({
     if (followRef.current && scrollRef.current)
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [messages, isStreaming]);
-  const canChat = Boolean(projectId && (indexReady || allowLimited) && !isRestoringSession);
+  const canChat = Boolean(projectId && (indexReady || allowLimited) && !isRestoringSession
+    && promptsRemaining !== null && promptsRemaining !== 0 && !pending);
 
   useEffect(() => {
     let isActive = true;
@@ -70,6 +79,7 @@ export function CreatorChatPanel({
       setCurrentAssistantText("");
       setCurrentCitations([]);
       setError(null);
+      setPending(projectId ? getPendingChatSubmission(projectId) : null);
 
       if (!projectId) {
         setInput("");
@@ -149,7 +159,7 @@ export function CreatorChatPanel({
     }
 
     if (!canChat) {
-      setError("Verify the comparison before sending a question.");
+      setError(promptsRemaining === 0 ? "This comparison has no prompts remaining." : "The Assistant is not ready to accept a new prompt.");
       return;
     }
 
@@ -159,19 +169,31 @@ export function CreatorChatPanel({
       return;
     }
 
+    const submission = {
+      message: question,
+      session_id: sessionId ?? window.crypto.randomUUID(),
+      submission_id: window.crypto.randomUUID(),
+    };
+    setPendingChatSubmission(projectId, submission);
+    setPending(submission);
+    await deliverSubmission(projectId, submission, false);
+  }
+
+  async function deliverSubmission(projectId: string, submission: PendingChatSubmission, reconnecting: boolean) {
+    if (activeStream.current) return;
     const controller = new AbortController();
     activeStream.current = controller;
     followRef.current = true;
-    setInput("");
+    if (!reconnecting) setInput("");
     setError(null);
     setIsStreaming(true);
     setCurrentAssistantText("");
     setCurrentCitations([]);
-    setMessages((previousMessages) => [
+    if (!reconnecting) setMessages((previousMessages) => [
       ...previousMessages,
       {
         role: "user",
-        content: question,
+        content: submission.message,
       },
       {
         role: "assistant",
@@ -181,22 +203,29 @@ export function CreatorChatPanel({
     ]);
 
     let streamCompleted = false;
+    let disposition: "complete" | "partial" | "failed" | "running" | undefined;
+    let accepted = false;
     try {
       await streamChatResponse(
         projectId,
-        {
-          message: question,
-          session_id: sessionId,
-        },
+        submission,
         {
           onDone: () => {
             streamCompleted = true;
+          },
+          onDisposition: (status) => {
+            disposition = status;
+          },
+          onSubmission: (remaining) => {
+            accepted = true;
+            onPromptsRemaining?.(remaining);
           },
           onSession: (nextSessionId) => {
             setSessionId(nextSessionId);
             setChatSessionId(projectId, nextSessionId);
           },
           onToken: (text) => {
+            if (reconnecting) return;
             setCurrentAssistantText((currentText) => currentText + text);
             setMessages((previousMessages) =>
               updateLastAssistantMessage(previousMessages, {
@@ -205,6 +234,7 @@ export function CreatorChatPanel({
             );
           },
           onCitations: (citations) => {
+            if (reconnecting) return;
             setCurrentCitations(citations);
             setMessages((previousMessages) =>
               updateLastAssistantMessage(previousMessages, {
@@ -213,6 +243,7 @@ export function CreatorChatPanel({
             );
           },
           onStructuredAnswer: (structuredAnswer) => {
+            if (reconnecting) return;
             setMessages((previousMessages) =>
               updateLastAssistantMessage(previousMessages, {
                 structuredAnswer,
@@ -225,14 +256,33 @@ export function CreatorChatPanel({
         },
         controller.signal,
       );
-      if (!streamCompleted)
+      if (controller.signal.aborted) return;
+      if (disposition === "running") {
+        setError("This prompt is still running. Check its response again in a moment.");
+      } else if (disposition || streamCompleted) {
+        if (reconnecting) {
+          const history = await getChatHistory(projectId, submission.session_id, timedSignal(controller.signal));
+          setMessages(history.messages.filter((message) => message.role !== "system").map(chatHistoryMessage));
+        }
+        setPendingChatSubmission(projectId, null);
+        setPending(null);
+      } else {
         setError(
           (current) =>
             current ??
-            "The response ended before completion. Review the partial answer or retry.",
+            "The response ended early. Reconnect to check this prompt.",
         );
+      }
     } catch (caughtError) {
-      if (!controller.signal.aborted) setError(getErrorMessage(caughtError));
+      if (!controller.signal.aborted) {
+        if (!accepted && caughtError instanceof ApiError && [400,401,403,404,409,413,422,429].includes(caughtError.status)) {
+          setPendingChatSubmission(projectId, null);
+          setPending(null);
+          if (!reconnecting) setMessages((previous) => previous.slice(0, -2));
+          setInput(submission.message);
+        }
+        setError(getErrorMessage(caughtError));
+      }
     } finally {
       if (activeStream.current === controller) {
         activeStream.current = null;
@@ -325,15 +375,21 @@ export function CreatorChatPanel({
                 ? "Response ready"
                 : "Ready for a question"}
         </p>
-        {!canChat && !isRestoringSession && (
+        {promptsRemaining === 0 && <p className="muted text-sm">You’ve used all five prompts for this comparison. Your conversation is still available.</p>}
+        {!canChat && !isRestoringSession && !pending && promptsRemaining !== 0 && (
           <p className="muted text-sm">
-            Analyze content and prepare its evidence index before chatting.
+            {promptsRemaining === null ? "Waiting for the Assistant prompt allowance." : "Verify the comparison before chatting."}
           </p>
+        )}
+        {pending && !isStreaming && projectId && promptsRemaining !== null && (
+          <button type="button" className="button-quiet" onClick={() => void deliverSubmission(projectId, pending, true)}>
+            Reconnect to response
+          </button>
         )}
         {error && (
           <div role="alert" className="notice notice-error mb-3">
             {error}
-            <button
+            {!pending && promptsRemaining !== 0 && <button
               className="button-quiet"
               onClick={() => {
                 const last = [...messages]
@@ -344,7 +400,7 @@ export function CreatorChatPanel({
               }}
             >
               Edit and retry
-            </button>
+            </button>}
           </div>
         )}
         <form onSubmit={handleSubmit}>
@@ -397,6 +453,8 @@ function AssistantMarkdown({ content }: { content: string }) {
     <div className="answer-prose mt-2 text-sm leading-6">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        skipHtml
+        disallowedElements={["img"]}
         components={{
           table: ({ children }) => (
             <div className="table-scroll">
@@ -626,7 +684,7 @@ function chatHistoryMessage(message: StoredChatMessage): ChatMessage {
   return {
     role: message.role === "assistant" ? "assistant" : "user",
     content: message.content,
-    citations: [],
+    citations: message.citations ?? [],
   };
 }
 

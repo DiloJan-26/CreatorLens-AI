@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     # Operational allowances; stored grants and historical money are never rewritten.
     initial_free_analyses: int = Field(default=5, alias="INITIAL_FREE_ANALYSES", ge=0, le=10000)
     concurrent_analyses_per_user: int = Field(default=1, alias="CONCURRENT_ANALYSES_PER_USER", ge=1, le=16)
-    assistant_admissions_per_analysis: int = Field(default=3, alias="ASSISTANT_ADMISSIONS_PER_ANALYSIS", ge=0, le=100)
+    assistant_admissions_per_analysis: int = Field(default=5, alias="ASSISTANT_ADMISSIONS_PER_ANALYSIS", ge=0, le=100)
     semantic_attempts_per_slot: int = Field(default=2, alias="SEMANTIC_ATTEMPTS_PER_SLOT", ge=0, le=10)
     extraction_metadata_attempts_per_slot: int = Field(default=1, alias="EXTRACTION_METADATA_ATTEMPTS_PER_SLOT", ge=1, le=10)
     extraction_transcript_attempts_per_slot: int = Field(default=2, alias="EXTRACTION_TRANSCRIPT_ATTEMPTS_PER_SLOT", ge=1, le=10)

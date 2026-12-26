@@ -29,7 +29,7 @@ ATTRIBUTION = re.compile(
 CLAUSE = re.compile(
     r"\s*(?:,\s*|\s+and\s+|\s+then\s+|[;?]\s*|[.!]\s+)(?:also\s+)?"
     r"(?=(?:list|show|give|report|tell|explain|summarize|summarise|compare|contrast|suggest|recommend|"
-    r"rewrite|draft|how|which|what|why|is|does|did|would|will)\b)", re.I
+    r"rewrite|draft|identify|describe|outline|how|which|what|why|is|does|did|would|will)\b)", re.I
 )
 QUOTED = re.compile(r'"[^"]*"|\u201c[^\u201d]*\u201d')
 UNSUPPORTED = re.compile(
@@ -76,7 +76,6 @@ AVAILABILITY = re.compile(
 HOOK = re.compile(r"\b(?:hooks?|openings?|beginning|first (?:few |five |[1-8] )?seconds)\b")
 POSSESSIVE_INTRO = re.compile(r"\b(?:its|(?:content|video|clip)\s*[12]['\u2019]s)\s+intro(?:duction)?\b")
 OPENING_LOCATION = re.compile(r"\b(?:in|during|at|from|of)\s+(?:the\s+|its\s+)?(?:(?:both|two)\s+)?(?:opening|beginning|intro|first (?:few |five |[1-8] )?seconds)\b")
-OUT_OF_SCOPE = re.compile(r"^(?:hello|hi|hey|thanks|thank you|help|what can you do)[!.?]*$|\b(?:write (?:me )?a (?:python|javascript)|weather forecast)\b")
 REFERENCE_PENDING = re.compile(
     r"\b(?:it|its|the other (?:video|clip|one)|the former|the latter|(?:this|that|the same) (?:one|video|clip)|(?:first|second) one)\b"
     r"|\b(?:this|that)[?.! ]*$", re.I,
@@ -213,6 +212,20 @@ class ResolvedRequest:
         return next((op for op in self.operations if op.retrieves), None)
 
     @property
+    def flexible(self) -> bool:
+        substantive = [op for op in self.operations if op.action != "limit"]
+        return (len(substantive) > 1
+                or any(op.action in {"general", "suggest"}
+                       or len(op.fields) > 1 and op.action == "metric_comparison"
+                       or op.action == "source" and re.search(
+                           r"\b(?:storytelling|framing|communication style|interpret|implications)\b", op.text, re.I,
+                       ) for op in substantive))
+
+    @property
+    def generates(self) -> bool:
+        return any(op.retrieves or op.action in {"general", "recommend", "suggest"} for op in self.operations)
+
+    @property
     def primary(self) -> RequestedOperation:
         return self.analytical or self.operations[0]
 
@@ -271,7 +284,9 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
     attributed = bool(source and (not source[1] or source[1].strip() not in {"you", "i", "we"}))
     fields = tuple(dict.fromkeys(match.lastgroup for match in METRIC_TERMS.finditer(text)))
     comparison = bool(COMPARE_PATTERN.search(text) or fields and DESCRIPTIVE_GAP.search(text))
-    if (attributed or SOURCE_REQUEST.search(text)) and not (AVAILABILITY.search(text) and re.search(r"^(?:is|are|has|do we have)\b", text)):
+    if (attributed or SOURCE_REQUEST.search(text) or re.search(r"\bwhat (?:it|they) (?:says?|shows?|explains?)\b", text)) and not (
+        AVAILABILITY.search(text) and re.search(r"^(?:is|are|has|do we have)\b", text)
+    ):
         intent = "hook_analysis" if OPENING_LOCATION.search(text) or HOOK.search(text) and re.search(r"\b(?:quote|words|phrases?)\b", text) else "content_summary"
         return "source", intent, (), comparison, None
     outcome = bool(fields or OUTCOME.search(text))
@@ -282,11 +297,13 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
             or (outcome or _FEATURE_CHANGE.search(text)) and CAUSAL.search(text)):
         return "limit", "general", (), False, CAUSAL_LIMITATION
     if UNSUPPORTED.search(text):
+        if re.match(r"^(?:what (?:is|does)|define|explain (?:what|the concept of))\b", text) and not re.search(
+            r"\b(?:content [12]|video|clip|comparison|our|their|its|recorded|measured|have|for)\b", text,
+        ):
+            return "general", "general", (), False, None
         return "limit", "general", (), False, (
             "This analysis contains public metrics and source wording. It has no measurements for the requested outcome or causal effect."
         )
-    if OUT_OF_SCOPE.search(text):
-        return "limit", "general", (), False, "I can answer questions about this comparison's videos, public metrics, and available source evidence."
     if AVAILABILITY.search(text) and (fields or re.search(r"\b(?:data|metadata|transcripts?|captions?|descriptions?|sources?|evidence|fields?)\b", text)):
         return "availability", "metadata_missing", fields, False, None
     if REWRITE.search(text):
@@ -300,7 +317,7 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
     if not fields and (HOOK.search(text) or OPENING_LOCATION.search(text) or POSSESSIVE_INTRO.search(text)):
         return "source", "hook_analysis", (), comparison, None
     analytical = re.search(r"^(?:why|explain why|what (?:might|could))\b|\b(?:perform(?:ed|s)?|outperform(?:ed|s)?)\b", text)
-    if fields and analytical:
+    if fields and analytical and not comparison:
         return "performance", "performance_reasoning", fields, comparison or bool(re.search(r"\b(?:better|stronger|than)\b", text)), None
     if not fields and re.search(r"\b(?:show|give|list|report|what are)\b.{0,50}\b(?:public )?metrics\b", text):
         return "metric", "metrics", ("views", "likes", "comments"), False, None
@@ -316,7 +333,12 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
     creator = tuple(name for name, pattern in CREATOR_FIELDS.items() if pattern.search(text))
     if creator:
         return "metric", "creator_info", creator, False, None
-    return "source", "content_summary" if re.search(r"\b(?:summary|summari[sz]e|about|topic|story|message|transcript)\b", text) or comparison else "general", (), comparison, None
+    if re.match(r"^what can the\b", text) or re.search(
+        r"\b(?:summari[sz]e|storytelling|transcripts?|descriptions?|passages?|evidence|content [12]|"
+        r"(?:the|this|that|first|second|both|each)\s+(?:introductory\s+)?(?:videos?|clips?))\b", text,
+    ):
+        return "source", "content_summary", (), comparison, None
+    return "general", "general", (), False, None
 
 
 def _request_parts(message: str) -> tuple[list[str], str | None, str | None]:
@@ -352,15 +374,16 @@ def resolve_request(
     bind_reference: Callable[[str, tuple[RequestedOperation, ...]], ReferenceBinding | None] | None = None,
 ) -> ResolvedRequest:
     parts, directive_target, directive_kind = _request_parts(message)
-    if not parts or len(parts) > 2:
-        return ResolvedRequest((_limitation(message, "Please ask for one operation or one source operation with one canonical result."),))
+    if not any(parts):
+        return ResolvedRequest((_limitation(message, "Enter a question to continue."),))
     operations = []
     for part in parts:
         if not operations and directive_target:
             target_slots, _, _ = _scope(directive_target.casefold())
             clause_slots, _, clause_explicit = _scope(QUOTED.sub(" ", part.casefold()))
             if clause_explicit and clause_slots != target_slots:
-                return ResolvedRequest((_limitation(message, REFERENCE_CLARIFICATION),))
+                operations.append(_limitation(part, REFERENCE_CLARIFICATION))
+                continue
         text = " ".join(part.casefold().replace("\u2019", "'").split())
         fallback = SOURCE_FALLBACK.search(text) is not None
         action, intent, fields, compare, limitation = _classify(SOURCE_FALLBACK.sub("", text))
@@ -368,19 +391,33 @@ def resolve_request(
             # Keep the clause as the operation. The preceding selection supplies its scope.
             part = f"For Content {target_slots[0][-1]}, {part}"
             text = f"for content {target_slots[0][-1]}, {text}"
-        bound = bind_reference(part, tuple(operations)) if bind_reference and not limitation else None
+        local_general_reference = action == "general" and re.search(r"\b(?:and|or) its\b", text)
+        bound = bind_reference(part, tuple(operations)) if bind_reference and not limitation and not local_general_reference else None
         if bound:
             if bound.limitation:
-                return ResolvedRequest((_limitation(part, bound.limitation, bound.slots),))
+                operations.append(_limitation(part, bound.limitation, bound.slots))
+                continue
             part = bound.text
             text = " ".join(part.casefold().replace("\u2019", "'").split())
             action, intent, fields, compare, limitation = _classify(SOURCE_FALLBACK.sub("", text))
         scope_text = QUOTED.sub(" ", text)
         slots, reference, explicit = _scope(scope_text)
+        if operations and re.search(r"\b(?:actual numbers|these metrics|those metrics)\b", text):
+            prior_metrics = next((op for op in reversed(operations) if op.fields), None)
+            if prior_metrics and not fields:
+                if re.search(r"\b(?:conclude|infer|tell us|interpret)\b", text):
+                    operations.append(_limitation(part, "These public snapshots compare reported performance. They cannot establish why either video performed differently, retention, or other private analytics."))
+                continue
         if limitation:
             if not explicit and operations and operations[-1].explicit and limitation in {CAUSAL_LIMITATION, PREDICTION_LIMITATION}:
                 slots = operations[-1].slots
             operations.append(_limitation(part, limitation, slots))
+            fields = tuple(dict.fromkeys(match.lastgroup for match in METRIC_TERMS.finditer(text)))
+            if fields and re.search(r"\b(?:compare|show|report|list)\b", text) and UNSUPPORTED.search(text) and not CAUSAL.search(text) and not _FORECAST.search(text):
+                operations.append(RequestedOperation(
+                    "metric_comparison" if len(slots) == 2 and COMPARE_PATTERN.search(text) else "metric",
+                    "metrics", part, slots, fields, explicit=explicit,
+                ))
             continue
         attribution = ATTRIBUTION.search(scope_text)
         if action == "source" and attribution and attribution[1]:
@@ -389,15 +426,18 @@ def resolve_request(
                 slots, reference, explicit = subject_slots, None, True
         if bound:
             slots, reference, explicit = bound.slots, bound.reference, True
+        if action == "general" and explicit:
+            action, intent = "source", "content_summary"
         if not explicit and operations and not compare and action != "limit":
             previous = operations[-1]
             if previous.explicit or previous.comparative and not REFERENCE_PENDING.search(scope_text):
                 slots, explicit = previous.slots, previous.explicit
-        if not explicit and not compare and REFERENCE_PENDING.search(scope_text):
-            return ResolvedRequest((_limitation(part, REFERENCE_CLARIFICATION),))
+        if not explicit and not compare and not local_general_reference and REFERENCE_PENDING.search(scope_text):
+            operations.append(_limitation(part, REFERENCE_CLARIFICATION))
+            continue
         compare = len(slots) == 2 and (compare or explicit and action in {"source", "performance"})
         if action == "metric_comparison" and not compare:
-            return ResolvedRequest((_limitation(part, "Please specify both videos for a comparison, or ask for the selected video's value.", slots),))
+            action = "metric" if fields else "overview"
         operations.append(RequestedOperation(
             action, intent, part, slots, fields, reference, compare, explicit,
             subject=bound.subject if bound else operation_subject(part),
@@ -408,23 +448,36 @@ def resolve_request(
     if len(operations) == 2:
         a, b = operations
         if a.action == b.action == "metric" and a.slots == b.slots:
-            return ResolvedRequest((replace(a, fields=tuple(dict.fromkeys(a.fields + b.fields)), contextual=a.contextual or b.contextual),))
-        canonical_with_limit = (
-            {a.action, b.action} in ({"metric", "limit"}, {"metric_comparison", "limit"})
-            and any(op.limitation in {CAUSAL_LIMITATION, PREDICTION_LIMITATION} for op in operations)
-        )
-        if not canonical_with_limit and (
-            a.retrieves == b.retrieves
-            or any(op.action not in {"source", "performance", "metric", "metric_comparison", "recommend", "limit"} for op in operations)
-        ):
-            return ResolvedRequest((_limitation(message, "Please separate those operations into two questions so each can use the correct evidence and scope."),))
-    return ResolvedRequest(tuple(operations))
+            return ResolvedRequest((replace(a, fields=tuple(dict.fromkeys(a.fields + b.fields)), contextual=a.contextual or b.contextual),), original_question=message)
+    return ResolvedRequest(tuple(operations), original_question=message)
 
 
 def bind_descriptive_targets(request, contents, source_evidence):
     """Resolve an explicit named clip from current public metadata, or ask which one."""
     operations = []
     for operation in request.operations:
+        text = QUOTED.sub(" ", operation.text).casefold()
+        creators = tuple(dict.fromkeys(
+            item["slot"] for item in contents if item.get("creator")
+            and re.search(r"(?<!\w)" + re.escape(item["creator"].casefold()) + r"(?!\w)", text)
+        ))
+        if len(creators) == 1 and not SLOT_PATTERN.search(text) and operation.action != "limit":
+            operation = replace(operation, slots=creators, explicit=True, comparative=False)
+        if operation.action in {"general", "overview"} and (
+            creators or operation.action == "general" and (operation.explicit or operation.comparative)
+            or operation.action == "overview" and "storytelling" in text
+        ):
+            operation = replace(operation, action="source", intent="content_summary",
+                                comparative=(len(operation.slots) == 2 and len(creators) == 2) or operation.comparative)
+        if operation.action == "recommend" and not creators and not operation.explicit and not re.search(
+            r"\b(?:this|these|the first|the second|both|each|the)\s+(?:videos?|clips?|comparisons?|openings?|hooks?)\b",
+            text,
+        ):
+            operation = replace(operation, action="general", intent="general", slots=())
+        elif operation.action == "recommend":
+            operation = replace(operation, action="suggest", explicit=True)
+        if operation.action == "general":
+            operation = replace(operation, slots=())
         match = DESCRIPTIVE_TARGET.search(operation.text) if not operation.explicit and not operation.comparative else None
         if not match or operation.action not in {"metric", "availability", "source", "performance"}:
             operations.append(operation)

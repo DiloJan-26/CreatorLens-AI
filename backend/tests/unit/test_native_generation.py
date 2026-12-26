@@ -37,11 +37,15 @@ PAYLOADS = {
         "hypothetical_draft": {"target_content_id": "content-fixture", "recommendation_id": "action-fixture",
                                "source_evidence_ids": ["opening-fixture"], "text": "Start with the topic."},
     },
+    StructuredAnswerType.MULTI_PART: {"sections": [
+        {"operation": 1, "kind": "background", "text": "A general explanation.", "citation_labels": []},
+    ]},
 }
 REQUIRED_FIELDS = {
     StructuredAnswerType.METRIC: {"summary", "explanation"},
     StructuredAnswerType.COMPARISON: {"winner", "confidence", "explanation"},
     StructuredAnswerType.RECOMMENDATION: {"summary", "explanation"},
+    StructuredAnswerType.MULTI_PART: {"sections"},
 }
 
 
@@ -103,9 +107,15 @@ def test_native_schema_reaches_serialized_transport_for_every_allowed_model(mode
     schema = generation["responseJsonSchema"]
     assert schema == provider_schema(answer_type)
     assert set(schema["required"]) == REQUIRED_FIELDS[answer_type]
-    assert schema["properties"]["explanation"] == {
-        "type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ExplanationPoint"},
-    }
+    if answer_type == StructuredAnswerType.MULTI_PART:
+        assert set(schema["properties"]) == {"sections"}
+        assert schema["properties"]["sections"]["items"]["properties"]["kind"]["enum"] == [
+            "observation", "interpretation", "suggestion", "background",
+        ]
+    else:
+        assert schema["properties"]["explanation"] == {
+            "type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ExplanationPoint"},
+        }
     assert generation["maxOutputTokens"] == 1400 and generation["temperature"] == .2
     assert "responseSchema" not in generation and not payload.get("tools") and not payload.get("toolConfig")
     assert payload["systemInstruction"]["parts"][0]["text"] == MESSAGES[0].content
@@ -132,7 +142,7 @@ def test_schema_projection_preserves_nested_model_contract_and_backend_constrain
     assert runtime["$defs"]["ExplanationPoint"]["properties"]["text"]["maxLength"] == 600
 
 
-@pytest.mark.parametrize("answer_type", list(StructuredAnswerType))
+@pytest.mark.parametrize("answer_type", [t for t in StructuredAnswerType if t != StructuredAnswerType.MULTI_PART])
 @pytest.mark.parametrize("state", ["omitted", "null", "empty", "populated"])
 def test_native_explanation_requires_an_array_but_allows_abstention(answer_type, state):
     payload = PAYLOADS[answer_type].copy()
@@ -158,6 +168,17 @@ def test_native_explanation_requires_an_array_but_allows_abstention(answer_type,
         assert outcome.status == "accepted"
         assert outcome.answer.model_dump()["explanation"] == payload["explanation"]
         assert outcome.answer.limitations == payload.get("limitations", [])
+
+
+@pytest.mark.parametrize("sections,expected", [(None, "invalid_contract"), ([], "accepted"),
+                                                ([{"operation": 0}], "accepted")])
+def test_multi_part_schema_validates_components_independently(sections, expected):
+    kind = StructuredAnswerType.MULTI_PART
+    raw, _ = asyncio.run(exchange(model="gemini-3.5-flash-lite", answer_type=kind,
+                                  reply=wire_reply(json.dumps({"sections": sections}))))
+    outcome = decode_native_answer(raw, kind)
+    assert outcome.status == expected
+    assert outcome.invalid_sections == (1 if sections else 0)
 
 
 @pytest.mark.parametrize("question", ["What should Content 1 improve?", "Rewrite Content 1 opening"])

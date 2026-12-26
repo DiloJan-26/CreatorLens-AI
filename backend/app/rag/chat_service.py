@@ -5,12 +5,13 @@ import json
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from decimal import Decimal
 from time import perf_counter
 from typing import Any
 from functools import partial
 
-from anyio import CapacityLimiter, to_thread
+from anyio import CancelScope, CapacityLimiter, fail_after, to_thread
 from anyio.lowlevel import checkpoint_if_cancelled
 from httpx import TimeoutException as HttpxTimeout
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -19,6 +20,7 @@ from app.core.config import get_settings
 from app.core.failures import Failure, classify_failure
 from app.core.http_errors import stream_error
 from app.core.logging import bind_diagnostics, report_failure
+from app.db.session import database_session
 from app.services.llm_observability_service import annotate_operation, intelligence_policy_metadata
 from app.llm.token_usage import TokenUsage, parse_token_usage
 from app.llm.operation_telemetry import outcome_metadata
@@ -68,6 +70,7 @@ from app.services.llm_observability_service import (
     start_llm_run,
 )
 from app.services.storage_compat_service import save_chat_citations
+from app.services.chat_submissions import SUBMISSION_TIMEOUT_SECONDS, Submission, record_result
 
 
 logger = logging.getLogger(__name__)
@@ -77,9 +80,93 @@ logger = logging.getLogger(__name__)
 _stream_context_limiter = CapacityLimiter(1)
 
 
+async def stream_submission(submission: Submission, request: ChatStreamRequest) -> AsyncIterator[str]:
+    session_id = submission.session_id
+    yield sse_event("submission", {
+        "session_id": session_id, "submission_id": str(request.submission_id),
+        "remaining": submission.remaining, "message_id": submission.user_message_id,
+        "status": "running" if submission.result is None else submission.result["status"],
+    })
+    if not submission.accepted:
+        result = submission.result
+        if result is None:
+            yield sse_event("done", {"session_id": session_id, "status": "running"})
+            return
+        if result.get("answer"):
+            yield sse_event("token", {"text": result["answer"]})
+            yield sse_event("citations", {"citations": result["citations"]})
+        if result.get("error"):
+            yield sse_event("error", result["error"])
+        yield sse_event("done", {"session_id": session_id, "status": result["status"]})
+        return
+
+    tokens = []
+    citations = []
+    output = []
+    error = None
+    completed = False
+    partial_result = False
+    try:
+        with fail_after(SUBMISSION_TIMEOUT_SECONDS):
+            async with aclosing(stream_chat_answer(submission.project_id, request, submission=submission)) as stream:
+                async for item in stream:
+                    header, data = item.splitlines()[:2]
+                    name = header.removeprefix("event: ")
+                    payload = json.loads(data.removeprefix("data: "))
+                    if name in {"trace", "structured_answer"}:
+                        output.append(item)
+                    elif name == "token":
+                        tokens.append(payload["text"])
+                        output.append(item)
+                    elif name == "citations":
+                        citations = payload["citations"]
+                        output.append(item)
+                    elif name == "error":
+                        error = payload
+                    elif name == "done":
+                        completed = True
+                        partial_result = payload["status"] == "partial"
+    except TimeoutError:
+        error = {"code": "ASSISTANT_TIMEOUT", "message": "The Assistant could not finish this prompt in time."}
+    finally:
+        with CancelScope(shield=True):
+            if not completed and not error:
+                error = {"code": "ASSISTANT_INTERRUPTED", "message": "The Assistant response was interrupted."}
+            answer = "".join(tokens).strip() if completed or citations else ""
+
+            def persist():
+                with database_session(purpose="assistant_prompt_result") as session:
+                    return record_result(session, submission, answer=answer, citations=citations, error=error,
+                                         partial=partial_result)
+
+            try:
+                saved = await to_thread.run_sync(persist)
+            except Exception as exc:
+                report_failure(logger, "assistant.result_recording_failed",
+                               Failure("ASSISTANT_RESULT_RECORDING_FAILED", "assistant", "answer_persistence",
+                                       "The accepted response could not be saved."),
+                               exc, project_id=submission.project_id, chat_session_id=session_id)
+                saved = None
+    if saved is None:
+        yield sse_event("error", {"message": "The response could not be saved. Reconnect to check this prompt."})
+        yield sse_event("done", {"session_id": session_id, "status": "running"})
+        return
+    if saved and answer:
+        for item in output:
+            yield item
+    if not saved:
+        error = {"code": "ASSISTANT_SUBMISSION_INACTIVE", "message": "This prompt is no longer active. Check its saved status."}
+    if error:
+        yield sse_event("error", error)
+    disposition = ("partial" if error or partial_result else "complete") if saved and answer else "failed"
+    yield sse_event("done", {"session_id": session_id, "status": disposition})
+
+
 async def stream_chat_answer(
     project_id: str,
     request: ChatStreamRequest,
+    *,
+    submission: Submission | None = None,
 ) -> AsyncIterator[str]:
     request_started = perf_counter()
     provider_invocations = 0
@@ -120,11 +207,10 @@ async def stream_chat_answer(
         if not question:
             raise ChatValidationError("Message must not be empty.")
 
-        session = create_or_get_session(
-            project_id=project_id,
-            session_id=session_id,
-        )
-        session_id = session.session_id
+        if submission:
+            session_id = submission.session_id
+        else:
+            session_id = create_or_get_session(project_id=project_id, session_id=session_id).session_id
         bind_diagnostics(project_id=project_id, chat_session_id=session_id)
         root_trace_context = trace_span(
             "creatorlens.rag_response",
@@ -141,16 +227,14 @@ async def stream_chat_answer(
         # Take the authorized snapshot before appending this turn.
         stage = "conversation_persistence"
         recent_messages = scoped_history(
-            get_recent_messages(project_id=project_id, session_id=session_id, limit=HISTORY_LIMIT),
+            [message for message in get_recent_messages(
+                project_id=project_id, session_id=session_id, limit=HISTORY_LIMIT + int(submission is not None),
+            ) if submission is None or message.message_id != submission.user_message_id],
             project_id,
             session_id,
         )
-        add_message(
-            project_id=project_id,
-            session_id=session_id,
-            role="user",
-            content=question,
-        )
+        if submission is None:
+            add_message(project_id=project_id, session_id=session_id, role="user", content=question)
         stage = "context_preparation"
         with trace_span(
             "creatorlens.retrieval",
@@ -172,6 +256,7 @@ async def stream_chat_answer(
                     **({"objective": request.objective} if request.objective is not None else {}),
                 ),
                 limiter=_stream_context_limiter,
+                abandon_on_cancel=submission is not None,
             )
             await checkpoint_if_cancelled()
             if langsmith_trace_id is None:
@@ -251,31 +336,9 @@ async def stream_chat_answer(
                 yield sse_event("token", {"text": token})
 
             stage = "answer_persistence"
-            assistant_message = add_message(
-                project_id=project_id,
-                session_id=session_id,
-                role="assistant",
-                content=assistant_answer,
-            )
-            with trace_span(
-                "creatorlens.citations",
-                inputs={"citation_count": len(citations)},
-                metadata=build_trace_metadata(
-                    project_id=project_id,
-                    session_id=session_id,
-                    intent=rag_context.intent,
-                    retrieval_run_id=rag_context.retrieval_run_id,
-                    prompt_name=prompt_name,
-                    prompt_version=prompt_version,
-                ),
-            ) as citation_trace:
-                save_chat_citations(
-                    message_id=assistant_message.message_id,
-                    project_id=project_id,
-                    session_id=session_id,
-                    citations=[citation.model_dump() for citation in citations],
-                )
-                citation_trace.set_outputs({"persisted": len(citations)})
+            if submission is None:
+                _persist_answer(project_id=project_id, session_id=session_id,
+                                content=assistant_answer, citations=citations)
             complete_llm_run(
                 llm_run_id,
                 usage=usage, provider_invocation_count=provider_invocations,
@@ -363,7 +426,9 @@ async def stream_chat_answer(
         )
         stage = "provider_admission"
         bind_diagnostics(retrieval_run_id=rag_context.retrieval_run_id, llm_run_id=llm_run_id)
-        admitted_operation = admit_current(project_id,"assistant")
+        admitted_operation = admit_current(
+            project_id, "assistant", **({"assistant_submission_key": submission.key} if submission else {}),
+        )
         stage = "native_generation"
         provider_handle = active_operation.set(admitted_operation)
         bind_diagnostics(provider_operation_id=admitted_operation, provider=settings.llm_provider)
@@ -521,33 +586,13 @@ async def stream_chat_answer(
             yield sse_event("token", {"text": token})
 
         stage = "answer_persistence"
-        assistant_message = add_message(
-            project_id=project_id,
-            session_id=session_id,
-            role="assistant",
-            content=assistant_answer.strip()
-            or "I could not generate a grounded answer from the available context.",
-        )
-        with trace_span(
-            "creatorlens.citations",
-            inputs={"citation_count": len(citations)},
-            metadata=build_trace_metadata(
+        if submission is None:
+            _persist_answer(
                 project_id=project_id,
                 session_id=session_id,
-                intent=rag_context.intent,
-                retrieval_run_id=rag_context.retrieval_run_id,
-                prompt_name=prompt.name,
-                prompt_version=prompt.version,
-                llm_model=settings.llm_model,
-            ),
-        ) as citation_trace:
-            save_chat_citations(
-                message_id=assistant_message.message_id,
-                project_id=project_id,
-                session_id=session_id,
-                citations=[citation.model_dump() for citation in citations],
+                content=assistant_answer.strip() or "I could not generate a grounded answer from the available context.",
+                citations=citations,
             )
-            citation_trace.set_outputs({"persisted": len(citations)})
 
         estimated_cost = None  # Resolved per exact model/tier by the cost-event boundary.
         if provider_failure:
@@ -651,6 +696,16 @@ async def stream_chat_answer(
         fail_llm_run(llm_run_id,error_code="USAGE_ADMISSION_DENIED",usage=usage,provider_invocation_count=provider_invocations,llm_latency_ms=llm_latency_ms)
         failure = classify_failure(exc, Failure("USAGE_ADMISSION_DENIED", "assistant", "provider_admission",
                                                 "This operation cannot run right now."))
+        if stage == "provider_admission" and resolved_request and resolved_request.flexible:
+            partial_answer = fallback_structured_answer(
+                StructuredAnswerType.MULTI_PART, failure.public_message, citations=citations,
+                canonical_context=rag_context.intelligence, question=question, intent=rag_context.intent,
+                resolved_request=resolved_request,
+            ).answer
+            partial_citations = delivered_citations(partial_answer, citations)
+            if partial_answer.facts or partial_answer.sections:
+                yield sse_event("token", {"text": render_structured_answer(partial_answer)})
+                yield sse_event("citations", {"citations": [c.model_dump() for c in partial_citations]})
         yield sse_event("error", stream_error(failure, headers=exc.headers))
     except Exception as exc:
         code = {"answer_persistence": "PERSISTENCE_FAILED", "conversation_persistence": "PERSISTENCE_FAILED",
@@ -721,7 +776,15 @@ async def stream_chat_answer(
                 "PROVIDER_SETTLEMENT_FAILED", "assistant", "provider_settlement",
                 "The answer was interrupted while recording provider usage.")))
         else:
-            yield sse_event("done", {"session_id": session_id, "status": "complete"})
+            partial_result = bool(resolved_request and resolved_request.flexible
+                                  and (parsed.used_fallback or parsed.grounding_outcome == "partial"))
+            yield sse_event("done", {"session_id": session_id, "status": "partial" if partial_result else "complete"})
+
+
+def _persist_answer(*, project_id, session_id, content, citations):
+    message = add_message(project_id=project_id, session_id=session_id, role="assistant", content=content)
+    save_chat_citations(message_id=message.message_id, project_id=project_id, session_id=session_id,
+                        citations=[citation.model_dump() for citation in citations])
 
 
 def sse_event(event: str, data: dict) -> str:

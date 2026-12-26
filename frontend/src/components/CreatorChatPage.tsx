@@ -41,6 +41,7 @@ function ProjectConversation({projectId}:{projectId:string}) {
   const [indexError,setIndexError] = useState("");
   const [retry,setRetry] = useState(0);
   const [allowanceRevision,setAllowanceRevision] = useState(0);
+  const [promptsRemaining,setPromptsRemaining] = useState<number|null>(null);
   useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -90,8 +91,10 @@ function ProjectConversation({projectId}:{projectId:string}) {
         </article>)}</div>
         <Link href={`/analyze?${new URLSearchParams({project:projectId})}#evidence`} className="button-primary chat-evidence-link">View evidence</Link>
       </aside>
-      <CreatorChatPanel projectId={projectId} indexReady={index==="ready"} allowLimited
-        allowance={<AnalysisAllowancePanel projectId={projectId} ready={index==="ready"} inline refreshKey={allowanceRevision}/>}
+      <CreatorChatPanel projectId={projectId} indexReady={index==="ready"} allowLimited promptsRemaining={promptsRemaining}
+        onPromptsRemaining={setPromptsRemaining}
+        allowance={<AnalysisAllowancePanel projectId={projectId} ready={index==="ready"} inline refreshKey={allowanceRevision}
+          remaining={promptsRemaining} onRemaining={setPromptsRemaining}/>}
         onResponseComplete={()=>setAllowanceRevision(value=>value+1)}/>
     </div>
   </>;

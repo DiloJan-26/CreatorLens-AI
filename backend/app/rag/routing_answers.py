@@ -1,15 +1,61 @@
 """Project resolved operations into existing response types using canonical values."""
 
 import re
+from dataclasses import replace
 
 from app.insights.observed_intelligence import compare_reported_counts
-from app.llm.structured_outputs import ComparisonAnswer, ExplanationPoint, MetricAnswer, MetricItem, RecommendationAnswer
+from app.llm.structured_outputs import ComparisonAnswer, ExplanationPoint, MetricAnswer, MetricItem, MultiPartAnswer, RecommendationAnswer
 from app.rag.query_router import DESCRIPTIVE_GAP, QUOTED, ResolvedRequest, parse_target_reference_slots
 
 
 _VALUE_KEYS = {"subscriber_count": "subscribers", "follower_count": "followers"}
 _REPORTED_COUNTS = {"likes", "comments", "reactions", "shares", "subscribers", "followers"}
 _DECISIONS = {"views": "reach", "like_rate": "like_rate", "comment_rate": "comment_rate", "audience_efficiency": "audience_efficiency"}
+
+
+def multi_part_answer(context, plan, citations):
+    from app.rag.intelligence_context import evidence_items
+
+    answer = MultiPartAnswer(objective=context["selected_objective"], limitations=[
+        op.limitation for op in plan.operations if op.limitation
+    ])
+    if context["status"] != "ready":
+        if any(op.action != "general" for op in plan.operations):
+            answer.limitations.extend(context.get("limitations", []))
+        return answer
+    data = context["summary"].get("intelligence") or {"contents": []}
+    used = set()
+    for op in plan.operations:
+        if op.action == "metric_comparison" and op.fields:
+            for field in op.fields:
+                if field not in _DECISIONS and _VALUE_KEYS.get(field, field) not in _REPORTED_COUNTS:
+                    continue
+                fact = _comparison_answer(context, data, replace(op, fields=(field,)), [], [])
+                # Keep the verified decision and its caveats. Display values once in the table.
+                fact.key_reasons = [fact.key_reasons[0], *fact.key_reasons[3:]]
+                answer.facts.append(fact)
+            fields = tuple(dict.fromkeys((*op.fields, *(("likes", "comments") if "like_rate" in op.fields else ()))))
+            metrics = _metric_items(data, replace(op, fields=fields), citations)
+        elif op.action in {"metric", "availability", "overview", "metric_comparison"}:
+            fact = routed_answer(context, ResolvedRequest((op,)), [
+                c for c in citations if c.slot in op.slots and c.score is None
+            ])
+            used.update(item.citation_label for item in fact.evidence)
+            fact.evidence = []
+            answer.facts.append(fact)
+            continue
+        elif op.action == "performance" and op.fields:
+            metrics = _metric_items(data, op, citations)
+        else:
+            continue
+        used.update(metric.citation_label for metric in metrics if metric.citation_label)
+        answer.facts.append(MetricAnswer(summary="Public values from the current snapshot.", metrics=metrics))
+    answer.evidence = evidence_items([c for c in citations if c.citation_label in used])
+    if answer.facts:
+        answer.creators = {item["slot"]: item["creator"] for item in data["contents"] if item.get("creator")}
+    if plan.generates:
+        answer.limitations.extend(context.get("limitations", []))
+    return answer
 
 
 def routed_answer(context, plan: ResolvedRequest, citations):
@@ -106,8 +152,6 @@ def _metric_items(data, operation, citations):
 def _comparison_answer(context, data, operation, evidence, limitations):
     decision = context["summary"]["goal_comparison"]
     field = operation.fields[0] if len(operation.fields) == 1 else None
-    if len(operation.fields) > 1:
-        return MetricAnswer(summary="Please compare one public metric at a time.", evidence_status="not_assessable", limitations=limitations)
     reported = _VALUE_KEYS.get(field, field)
     if field in _DECISIONS:
         decision = data["decisions"][_DECISIONS[field]]
@@ -157,7 +201,7 @@ def _descriptive_gap(operation, decision):
 
 def preserve_mixed_excerpt(answer, plan, citations):
     """Preserve scoped evidence if the single generation yields no usable explanation."""
-    if not plan or len(plan.operations) < 2 or not plan.analytical or answer.explanation:
+    if isinstance(answer, MultiPartAnswer) or not plan or len(plan.operations) < 2 or not plan.analytical or answer.explanation:
         return answer
     operation = plan.analytical
     usable = [

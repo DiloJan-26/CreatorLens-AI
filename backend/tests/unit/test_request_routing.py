@@ -94,10 +94,8 @@ def test_canonical_fields_preserve_scope_and_absence(current, question, fields, 
     ("Which video has the better watch-through rate?", "no measurements"),
     ("What retention improvement resulted from the hook?", "no measurements"),
     ("Which hook caused higher views?", "causal effect"),
-    ("Can you tell me the weather forecast?", "this comparison"),
     ("How can I improve it?", "Which video do you mean"),
     ("How can I improve this?", "Which video do you mean"),
-    ("Compare the first 3 seconds of Content 1 and summarize Content 2", "separate"),
     ("Is Content 1's transcript available?", "Content 1 transcript evidence status"),
 ])
 def test_limited_requests_skip_vector_execution(current, question, phrase):
@@ -111,14 +109,14 @@ def test_limited_requests_skip_vector_execution(current, question, phrase):
     ("Which video has more views, and explain Content 2's opening?", {"content_1", "content_2"}, "content_2", "metric_comparison"),
     ("Which video has more likes, and explain Content 2's opening", {"content_1", "content_2"}, "content_2", "metric_comparison"),
     ("Compare both openings and show their view counts", {"content_1", "content_2"}, None, "metric"),
-    ("Explain Content 2's message and suggest an improvement", {"content_2"}, "content_2", "recommend"),
+    ("Explain Content 2's message and suggest an improvement", {"content_2"}, "content_2", "suggest"),
 ])
 def test_mixed_request_retains_each_operation(current, question, canonical_slot, analytical_slot, kind):
     context = context_builder.build_rag_context("p", question)
     plan = context._request_plan
     canonical = next(op for op in plan.operations if not op.retrieves)
     assert canonical.action == kind and set(canonical.slots) == canonical_slot
-    assert len(current) == 1 and current[0].slot == analytical_slot
+    assert len(current) == (2 if kind == "suggest" else 1) and current[0].slot == analytical_slot
     assert current[0].query == plan.analytical.text
     assert all(c.slot == analytical_slot for c in context.citations if c.source_type != "metadata") if analytical_slot else True
     base = intelligence_context.canonical_answer(context.intelligence, question, context.intent, context.citations, request=plan)
@@ -127,24 +125,25 @@ def test_mixed_request_retains_each_operation(current, question, canonical_slot,
         question=question, intent=context.intent, resolved_request=plan,
     )
     assert fallback.used_fallback
-    assert fallback.answer.model_dump(exclude={"limitations"}) == base.model_dump(exclude={"limitations"})
+    assert fallback.answer.facts == base.facts
+    assert {item.citation_label for item in base.evidence} <= {item.citation_label for item in fallback.answer.evidence}
     assert set(base.limitations) <= set(fallback.answer.limitations)
-    assert any("could not verify the requested analytical conclusion" in note for note in fallback.answer.limitations)
+    assert any("Could not verify an answer to part" in note for note in fallback.answer.limitations)
     if kind == "metric":
-        assert {m.slot for m in base.metrics} == canonical_slot
+        assert {m.slot for fact in base.facts for m in fact.metrics} == canonical_slot
     elif kind == "metric_comparison":
-        assert base.winner == ("content_2" if "views" in question else "insufficient_evidence")
-        assert base.objective == ("reach" if "views" in question else "likes")
+        assert base.facts[0].winner == ("content_2" if "views" in question else "insufficient_evidence")
+        assert base.facts[0].objective == ("reach" if "views" in question else "likes")
     else:
-        assert all(action.target_slot == analytical_slot for action in base.recommendations)
+        assert all(section.kind == "observation" for section in fallback.answer.sections)
 
 
-def test_recommendations_remain_canonical_and_scoped(current):
+def test_recommendations_use_scoped_evidence(current):
     question = "How can I improve Content 1?"
     context = context_builder.build_rag_context("p", question)
-    result = context_builder.build_direct_answer_if_possible("p", question, context)["structured_answer"]
-    assert not current and result.recommendations
-    assert {action.target_slot for action in result.recommendations} == {"content_1"}
+    assert context_builder.build_direct_answer_if_possible("p", question, context) is None
+    assert [query.slot for query in current] == ["content_1"]
+    assert {c.slot for c in context.citations} == {"content_1"}
     assert resolve_request("Could you rewrite the opening of the first video?").primary.action == "rewrite"
 
 
@@ -192,18 +191,18 @@ def test_sse_invocation_and_prompt_scope(monkeypatch, current, question, expecte
         invocations.append(messages)
         assert "Content 2 / youtube / opening" in messages[-1].content
         assert "Content 1 / youtube / opening" not in messages[-1].content
-        assert "separately requested canonical result" in messages[-1].content
+        assert "verified_facts_rendered_by_server" in messages[-1].content
         context = contexts[-1]
         base = intelligence_context.canonical_answer(
             context.intelligence, question, context.intent, context.citations, request=context._request_plan,
         )
-        payload = base.model_dump(mode="json")
-        opening = next(e for e in base.evidence if e.slot == "content_2" and e.source_type == "opening")
+        opening = next(e for e in context.citations if e.slot == "content_2" and e.source_type == "opening")
         wrong_scope = next(e for e in base.evidence if e.slot == "content_1")
-        payload["explanation"] = [
-            {"text": "The inspected passage says " + json.dumps(opening.excerpt) + ".", "citation_labels": [opening.citation_label]},
-            {"text": "Content 1 source wording must be withheld here.", "citation_labels": [wrong_scope.citation_label]},
-        ]
+        payload = {"sections": [
+            {"operation": 2, "kind": "observation", "text": opening.text, "citation_labels": [opening.citation_label]},
+            {"operation": 2, "kind": "interpretation", "text": "Content 1 source wording must be withheld here.",
+             "anchor": opening.text, "citation_labels": [wrong_scope.citation_label]},
+        ]}
         return SimpleNamespace(content=json.dumps(payload), usage_metadata={})
 
     monkeypatch.setattr(chat_service, "get_llm", lambda **_: fake_native_llm(invoke))
@@ -215,8 +214,8 @@ def test_sse_invocation_and_prompt_scope(monkeypatch, current, question, expecte
     answer = next(data["answer"] for event, data in events if event == "structured_answer")
     assert len(invocations) == len(admissions) == expected_calls
     if expected_calls:
-        assert answer["winner"] == "content_2"
-        assert len(answer["explanation"]) == 1 and "inspected passage" in answer["explanation"][0]["text"]
+        assert answer["facts"][0]["winner"] == "content_2"
+        assert len(answer["sections"]) == 1 and "dopamine" in answer["sections"][0]["text"]
         assert [request.slot for request in current] == ["content_2"]
     else:
         assert not current

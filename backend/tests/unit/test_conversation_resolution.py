@@ -130,7 +130,8 @@ def test_mixed_followup_preserves_existing_t05_scopes_and_components(current):
     history = turns(("user", "Focus on Content 2."))
     ambiguous = context_builder.build_rag_context("p", question, recent_messages=history, session_id="s")
     # The same-turn both-video scope makes the pronoun ambiguous.
-    assert ambiguous._request_plan.primary.limitation == REFERENCE_CLARIFICATION
+    assert ambiguous._request_plan.primary.action == "metric_comparison"
+    assert ambiguous._request_plan.operations[1].limitation == REFERENCE_CLARIFICATION
     question = "Explain its opening, and which video has more views?"
     context = context_builder.build_rag_context("p", question, recent_messages=history, session_id="s")
     assert [op.slots for op in context._request_plan.operations] == [("content_2",), ("content_1", "content_2")]

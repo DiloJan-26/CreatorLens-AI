@@ -52,6 +52,13 @@ def build_prompt_frame(
             intelligence, effective, intent, citations, request=request,
         ).answer_type)
     prompt = get_prompt(answer_type)
+    if answer_type == StructuredAnswerType.MULTI_PART:
+        return PromptFrame(
+            prompt, effective, prompt.system_prompt,
+            dict(question=effective, structured_context=structured_context,
+                 history_text=format_chat_history(recent_messages),
+                 style_instructions="Use only catalog labels allowed for that part. Report distinct strengths when supported."),
+        )
     style = _answer_style_instructions(intent, target, reference)
     if analytical and analytical.action == "source":
         style += (

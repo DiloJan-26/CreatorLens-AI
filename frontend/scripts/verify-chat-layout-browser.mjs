@@ -18,30 +18,37 @@ const link=write('link.cjs',`const React=require(${JSON.stringify(require.resolv
 const image=write('image.cjs',`const React=require(${JSON.stringify(require.resolve('react'))});module.exports=({unoptimized,priority,...props})=>React.createElement('img',props);`);
 const account=write('account.cjs',`const refresh=async()=>{};exports.useAccount=()=>({refresh});`);
 const api=write('api.cjs',`
-exports.getProject=async()=>({content_items:[
+exports.getProject=async(project_id)=>({project_id,content_items:[
  {slot:'content_1',platform:'youtube',title:'2-Minute Neuroscience: Dopamine',creator:'Neuroscientifically Challenged'},
  {slot:'content_2',platform:'youtube',title:'Role of Dopamine in the Brain | Neurotransmitters explained',creator:'Dr. Paulien Moyaert'}]});
 exports.getProjectIngestionStatus=async()=>({status:window.fixture.indexStatus});
-exports.getProjectUsage=async()=>{window.fixture.usageReads++;if(window.fixture.usageError)throw Error('Response allowance unavailable.');return {analysis_state:'completed',assistant_remaining:window.fixture.remaining};};
+exports.getProjectEvidenceChunks=async(project_id)=>({project_id,vector_index_status:window.fixture.indexStatus==='READY'?'ready':'pending'});
+exports.getProjectUsage=async()=>{window.fixture.usageReads++;if(window.fixture.usageError)throw Error('Prompt allowance unavailable.');return {analysis_state:'completed',assistant_prompt_limit:5,assistant_remaining:window.fixture.remaining};};
 exports.completeAnalysis=async()=>{throw Error('Already completed analysis must not settle again.');};
 exports.getChatHistory=async()=>({session_id:'saved-chat',messages:[{role:'user',content:'Earlier question'},{role:'assistant',content:'Previously saved answer.'}]});
 exports.streamChatResponse=async(project,request,events)=>{
- window.fixture.requests.push({project,request});events.onSession('saved-chat');
- if(window.fixture.streamError){events.onError('Provider temporarily unavailable.');return;}
- if(!request.message.includes('views'))window.fixture.remaining--;
+ const replay=window.fixture.requests.some(item=>item.request.submission_id===request.submission_id);
+ window.fixture.requests.push({project,request});events.onSession(request.session_id);
+ if(!replay)window.fixture.remaining--;
+ events.onSubmission(window.fixture.remaining);
+ if(window.fixture.disconnect&&!replay)throw Error('Connection interrupted.');
+ if(window.fixture.streamError){events.onError(new window.FixtureApiError(503,'Provider temporarily unavailable.'));events.onDisposition('failed');return;}
  if(window.fixture.structured)events.onStructuredAnswer({answer:{answer_type:'comparison',objective:'creative_quality',winner:'insufficient_evidence',confidence:0,evidence_status:'source_observations',key_reasons:['The inspected opening includes a series introduction.'],explanation:[{text:'The inspected passage introduces the neuroscience series before the subject discussion.',citation_labels:['opening-source']}],evidence:[{evidence_id:'opening',citation_label:'opening-source',slot:'content_1',platform:'youtube',source_type:'opening',start_time:.089,end_time:4.85,claim:'Authoritative stored evidence for this project/content snapshot.',excerpt:'Welcome to neuroscience. <script>window.injected=true</script> '+('Extended source passage. '.repeat(100))}],recommendations:[],limitations:['The inspected passage does not cover the whole opening.']},prompt:{name:'comparison_answer',version:'2.1.0'},fallback_used:false,warnings:[]});
  events.onToken(request.message.includes('views')?'Content 2 has more recorded views.':('A supported explanation from the available evidence. '.repeat(100)));
- events.onDone();
+ if(window.fixture.multi)events.onToken("\n\n## Analysis\n\n| Metric | Value |\n| --- | --- |\n| Views | 90,328 |\n\n<script>window.injected=true</script>");
+ events.onDisposition('complete');events.onDone();
 };`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
 const entry=write('entry.tsx',`
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {CreatorChatPage} from '${components}/CreatorChatPage';
+import {ApiError} from '@/lib/auth-transport';
 import {setActiveProjectId,setChatSessionId,setComparisonObjective} from '${path.join(root,'src/lib/app-session').replaceAll('\\','/')}';
 const params=new URLSearchParams(location.search);
+window.FixtureApiError=ApiError;
 sessionStorage.clear();setActiveProjectId('owned-comparison');setComparisonObjective('owned-comparison','creative_quality');
 if(params.has('history'))setChatSessionId('owned-comparison','saved-chat');
-window.fixture={remaining:params.has('zero')?0:2,usageReads:0,requests:[],indexStatus:params.has('pending')?'INDEXING':'READY',usageError:params.has('usageError'),streamError:params.has('streamError'),structured:params.has('structured')};
+window.fixture={remaining:params.has('zero')?0:5,usageReads:0,requests:[],indexStatus:params.has('pending')?'INDEXING':'READY',usageError:params.has('usageError'),streamError:params.has('streamError'),structured:params.has('structured'),disconnect:params.has('disconnect'),multi:params.has('multi')};
 createRoot(document.getElementById('root')).render(<CreatorChatPage/>);
 `);
 await new Promise((resolve,reject)=>webpack({mode:'development',devtool:false,entry,output:{path:temp,filename:'bundle.js'},resolve:{extensions:['.tsx','.ts','.js','.mjs'],modules:[path.join(root,'node_modules'),'node_modules'],alias:{'next/link':link,'next/image':image,'@/lib/api':api,'@':path.join(root,'src'),'react$':require.resolve('react'),'react-dom/client':require.resolve('react-dom/client'),'react/jsx-runtime':require.resolve('react/jsx-runtime')}},plugins:[new webpack.NormalModuleReplacementPlugin(/^\.\/AccountProvider$/,account),new webpack.DefinePlugin({'process.env.NEXT_PUBLIC_STATUS_POLL_INTERVAL_MS':'undefined','process.env.NEXT_PUBLIC_STATUS_POLL_FAILURE_LIMIT':'undefined','process.env.NEXT_PUBLIC_SEMANTIC_POLL_LIMIT':'undefined'})],module:{rules:[{test:/\.tsx?$/,use:loader}]}},(error,stats)=>error||stats.hasErrors()?reject(error??Error(stats.toString())):resolve()));
@@ -84,19 +91,20 @@ try{
  await page.setViewportSize({width:1440,height:900});
  await page.getByRole('button',{name:'Which video has more views?',exact:true}).click();
  await page.getByRole('button',{name:'Send question',exact:true}).click();await page.getByText('Content 2 has more recorded views.',{exact:true}).waitFor();
- assert.deepEqual(await page.evaluate(()=>window.fixture.requests[0].request),{message:'Which video has more views?',session_id:null});
+ const submitted=await page.evaluate(()=>window.fixture.requests[0].request);
+ assert.equal(submitted.message,'Which video has more views?');assert.match(submitted.submission_id,/^[a-f\d-]{36}$/);assert.match(submitted.session_id,/^[a-f\d-]{36}$/);
  await page.waitForFunction(()=>window.fixture.usageReads>=2);
- assert.equal(await page.getByLabel('Assistant allowance',{exact:true}).textContent(),'2 AI responses available');
+ assert.equal(await page.getByLabel('Assistant allowance',{exact:true}).textContent(),'4 prompts remaining');
  await page.getByLabel('Ask about this comparison',{exact:true}).fill('Explain the hook evidence');
- await page.getByRole('button',{name:'Send question',exact:true}).click();await page.getByText('1 AI response available',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'Send question',exact:true}).click();await page.getByText('3 prompts remaining',{exact:true}).waitFor();
  assert.equal(await page.locator('.chat-message.message-assistant').count(),2,'One final assistant message per request');
  assert(await page.locator('.chat-messages').evaluate(el=>el.scrollHeight>el.clientHeight),'Long replies scroll within the conversation');await fits();
  await page.screenshot({path:path.join(temp,'chat-conversation.png'),fullPage:true});
  await ready('?history');await page.getByText('Previously saved answer.',{exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>window.fixture.requests.length),0);
- await ready('?zero');await page.getByText('0 AI responses available',{exact:true}).waitFor();assert(await page.getByLabel('Ask about this comparison',{exact:true}).isEnabled(),'Metric questions remain possible');
- await ready('?pending');assert(!(await page.getByLabel('Ask about this comparison',{exact:true}).isEnabled()));await fits();
- await ready('?usageError');await page.getByRole('alert').filter({hasText:'Response allowance unavailable.'}).waitFor();
+ await ready('?zero&history');await page.getByText('0 prompts remaining',{exact:true}).waitFor();assert(await page.getByLabel('Ask about this comparison',{exact:true}).isDisabled());await page.getByText('Previously saved answer.',{exact:true}).waitFor();
+ await ready('?pending');assert(await page.getByLabel('Ask about this comparison',{exact:true}).isEnabled());await fits();
+ await ready('?usageError');await page.getByRole('alert').filter({hasText:'Prompt allowance unavailable.'}).waitFor();
  await ready('?streamError');await page.getByLabel('Ask about this comparison',{exact:true}).fill('Explain the hook evidence');await page.getByRole('button',{name:'Send question',exact:true}).click();await page.getByRole('alert').filter({hasText:'Provider temporarily unavailable.'}).waitFor();await page.waitForFunction(()=>window.fixture.usageReads>=2);await fits();
  await ready('?structured');await page.getByLabel('Ask about this comparison',{exact:true}).fill('Compare their opening hooks.');await page.getByRole('button',{name:'Send question',exact:true}).click();
  await page.getByRole('region',{name:'AI explanation'}).waitFor();
@@ -113,6 +121,18 @@ try{
  assert.equal(await page.locator('.chat-source-excerpt').isVisible(),false);
  await page.setViewportSize({width:390,height:844});await fits();
  await page.screenshot({path:path.join(temp,'chat-explanation-mobile.png'),fullPage:true});
+ await ready('?disconnect');await page.getByLabel('Ask about this comparison',{exact:true}).fill('Compare views and likes.');
+ await page.getByRole('button',{name:'Send question',exact:true}).click();
+ await page.getByRole('button',{name:'Reconnect to response',exact:true}).click();
+ await page.getByText('Previously saved answer.',{exact:true}).waitFor();
+ const requests=await page.evaluate(()=>window.fixture.requests.map(item=>item.request));
+ assert.equal(requests.length,2);assert.deepEqual(requests[0],requests[1]);
+ await page.getByText('4 prompts remaining',{exact:true}).waitFor();
+ await ready('?multi');await page.getByLabel('Ask about this comparison',{exact:true}).fill('Explain the evidence.');
+ await page.getByRole('button',{name:'Send question',exact:true}).click();
+ await page.getByRole('heading',{name:'Analysis',exact:true}).waitFor();
+ await page.getByRole('cell',{name:'90,328',exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>window.injected),undefined);
  assert.deepEqual(errors,[]);
  console.log('PASS: question-led requests, inline live allowance, separated content cards, viewport fit at five sizes, no initial scrolling, long-reply scrolling, history, zero allowance, pending evidence, safe errors, answer-first structured response, expandable escaped sources, keyboard disclosure and no external requests.');
  console.log('Screenshots: '+temp);
