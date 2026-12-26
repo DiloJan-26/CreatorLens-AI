@@ -29,14 +29,32 @@ def setup(session,monkeypatch):
     return a,p,reservation,settings
 
 
-def test_three_admitted_assistant_attempts_fourth_denied(db_session,monkeypatch):
+def test_five_admitted_assistant_attempts_sixth_denied(db_session,monkeypatch):
     a,p,r,s=setup(db_session,monkeypatch)
     with pytest.raises(HTTPException):admit(db_session,a,p,"assistant",settings=s)
     settle(db_session,r.id,"completed",completion_mode="metrics_only")
-    for _ in range(3):admit(db_session,a,p,"assistant",settings=s)
+    for _ in range(5):admit(db_session,a,p,"assistant",settings=s)
     with pytest.raises(HTTPException):admit(db_session,a,p,"assistant",settings=s)
-    assert db_session.scalar(select(func.count()).select_from(ProviderOperation))==3
-    assert db_session.get(BudgetAccount,a.user_id).reserved_usd==Decimal(".3")
+    assert db_session.scalar(select(func.count()).select_from(ProviderOperation))==5
+    assert db_session.get(BudgetAccount,a.user_id).reserved_usd==Decimal(".5")
+
+
+def test_durable_prompt_admits_once_and_old_default_allows_five(db_session, monkeypatch):
+    from app.models.chat import ChatStreamRequest
+    from app.services.chat_submissions import accept_submission
+
+    principal, project, reservation, settings = setup(db_session, monkeypatch)
+    settings.assistant_admissions_per_analysis = 3
+    settle(db_session, reservation.id, "completed", completion_mode="metrics_only")
+    for _ in range(5):
+        prompt = ChatStreamRequest(message="What is RAG?", submission_id=uuid4())
+        turn = accept_submission(db_session, principal, project, prompt)
+        assert admit(db_session, principal, project, "assistant", settings=settings, assistant_submission_key=turn.key)
+        with pytest.raises(HTTPException) as duplicate:
+            admit(db_session, principal, project, "assistant", settings=settings, assistant_submission_key=turn.key)
+        assert duplicate.value.status_code == 409
+    assert db_session.scalar(select(func.count()).select_from(ProviderOperation)) == 5
+    assert db_session.get(BudgetAccount, principal.user_id).reserved_usd == Decimal(".5")
 
 
 def test_semantic_safe_retry_and_slot_bound(db_session,monkeypatch):

@@ -11,6 +11,7 @@ from app.llm.structured_outputs import (
     EvidenceItem,
     MetricAnswer,
     MetricItem,
+    MultiPartAnswer,
     RecommendationAnswer,
     StructuredAnswer,
     StructuredAnswerType,
@@ -74,7 +75,12 @@ def fallback_structured_answer(
         from app.rag.intelligence_context import canonical_answer
         presented = list(citations or [])
         answer = canonical_answer(canonical_context, question, intent, presented, request=resolved_request)
-        if canonical_context["status"] == "ready" and resolved_request and resolved_request.analytical:
+        if isinstance(answer, MultiPartAnswer):
+            from app.llm.assistant_grounding import preserve_multi_part_evidence
+
+            preserve_multi_part_evidence(answer, canonical_context, resolved_request, presented)
+            answer.limitations.append(warning)
+        elif canonical_context["status"] == "ready" and resolved_request and resolved_request.analytical:
             from app.llm.assistant_grounding import mark_analytical_insufficiency
 
             mark_analytical_insufficiency(answer, canonical_context, resolved_request.analytical, presented)
@@ -130,6 +136,8 @@ def structured_answer_json_schema(
 
 
 def render_structured_answer(answer: StructuredAnswer) -> str:
+    if isinstance(answer, MultiPartAnswer):
+        return _render_multi_part(answer)
     if isinstance(answer, MetricAnswer):
         lines = [answer.summary]
         if answer.metrics:
@@ -171,6 +179,59 @@ def render_structured_answer(answer: StructuredAnswer) -> str:
     return "\n".join(lines).strip()
 
 
+def _render_multi_part(answer: MultiPartAnswer) -> str:
+    lines = []
+    metrics = {}
+    comparisons = []
+    for fact in answer.facts:
+        if isinstance(fact, MetricAnswer) and fact.metrics:
+            for metric in fact.metrics:
+                metrics.setdefault(metric.name, {})[metric.slot] = metric
+        elif isinstance(fact, ComparisonAnswer) and fact.canonical_decision:
+            comparisons.extend(fact.key_reasons)
+        else:
+            lines.append(render_structured_answer(fact))
+    if metrics:
+        slots = [slot for slot in ("content_1", "content_2") if any(slot in row for row in metrics.values())]
+        labels = [_table_cell(answer.creators.get(slot, _slot_label(slot))) for slot in slots]
+        lines.extend(["## Verified public metrics", "| Metric | " + " | ".join(labels) + " |",
+                      "| " + " | ".join(["---"] * (len(slots) + 1)) + " |"])
+        for name, row in metrics.items():
+            cells = [_format_metric(row[slot]) if slot in row else "—" for slot in slots]
+            lines.append("| " + name.replace("_", " ").capitalize() + " | " + " | ".join(cells) + " |")
+        lines.append("")
+    lines.extend(dict.fromkeys(comparisons))
+    headings = {"observation": "Verified source excerpts", "interpretation": "Analysis",
+                "suggestion": "Suggested actions", "background": "General background"}
+    for kind, heading in headings.items():
+        sections = [section for section in answer.sections if section.kind == kind]
+        if sections:
+            lines.extend(["", f"## {heading}"])
+            for section in sections:
+                text = section.text.strip()
+                if kind == "observation":
+                    text = "> " + text.replace("\n", "\n> ")
+                references = "; ".join(section.citation_labels)
+                lines.extend(["", f"{text} [{references}]" if references else text])
+    limitations = list(dict.fromkeys([*answer.limitations, *[note for fact in answer.facts for note in fact.limitations]]))
+    if limitations:
+        lines.extend(["", "## What the evidence supports", *[f"- {note}" for note in limitations]])
+    return "\n".join(lines).strip() or "The requested information could not be verified."
+
+
+def _format_metric(metric: MetricItem) -> str:
+    value = metric.value
+    if metric.availability != "confirmed":
+        return "Unavailable"
+    if isinstance(value, (int, float)):
+        return f"{value:.2f}%" if "rate" in metric.name and metric.name != "audience_efficiency" else f"{value:,}"
+    return _table_cell(str(value))
+
+
+def _table_cell(text: str) -> str:
+    return text.replace("\\", r"\\").replace("|", r"\|").replace("\r", " ").replace("\n", " ")
+
+
 
 def _recommendation_lines(items) -> list[str]:
     lines=[]
@@ -210,6 +271,7 @@ def structured_answer_schema(answer_type: StructuredAnswerType) -> type[BaseMode
         StructuredAnswerType.METRIC: MetricAnswer,
         StructuredAnswerType.COMPARISON: ComparisonAnswer,
         StructuredAnswerType.RECOMMENDATION: RecommendationAnswer,
+        StructuredAnswerType.MULTI_PART: MultiPartAnswer,
     }[answer_type]
 
 
@@ -217,6 +279,8 @@ def _fallback_answer(
     answer_type: StructuredAnswerType,
     warning: str,
 ) -> StructuredAnswer:
+    if answer_type == StructuredAnswerType.MULTI_PART:
+        return MultiPartAnswer(limitations=[warning])
     if answer_type == StructuredAnswerType.METRIC:
         return MetricAnswer(
             summary="Confirmed metric evidence is unavailable.",

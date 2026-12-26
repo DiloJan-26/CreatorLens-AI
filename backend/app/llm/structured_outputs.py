@@ -11,6 +11,7 @@ class StructuredAnswerType(StrEnum):
     METRIC = "metric"
     COMPARISON = "comparison"
     RECOMMENDATION = "recommendation"
+    MULTI_PART = "multi_part"
 
 
 class EvidenceItem(BaseModel):
@@ -122,13 +123,33 @@ class RecommendationAnswer(BaseModel):
     limitations: list[str] = Field(default_factory=list)
 
 
+class AnswerSection(BaseModel):
+    operation: int = Field(ge=1)
+    kind: Literal["observation", "interpretation", "suggestion", "background"]
+    text: str = Field(min_length=1)
+    anchor: str = ""
+    citation_labels: list[str] = Field(default_factory=list)
+
+
+class MultiPartAnswer(BaseModel):
+    answer_type: Literal["multi_part"] = "multi_part"
+    objective: str | None = None
+    sections: list[AnswerSection] = Field(default_factory=list)
+    facts: list[MetricAnswer | ComparisonAnswer | RecommendationAnswer] = Field(default_factory=list)
+    creators: dict[str, str] = Field(default_factory=dict)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
 StructuredAnswer: TypeAlias = Annotated[
-    MetricAnswer | ComparisonAnswer | RecommendationAnswer,
+    MetricAnswer | ComparisonAnswer | RecommendationAnswer | MultiPartAnswer,
     Field(discriminator="answer_type"),
 ]
 
 
 def answer_has_factual_claims(answer: StructuredAnswer) -> bool:
+    if isinstance(answer, MultiPartAnswer):
+        return any(answer_has_factual_claims(fact) for fact in answer.facts)
     if isinstance(answer, MetricAnswer):
         return any(metric.availability == "confirmed" for metric in answer.metrics)
     if isinstance(answer, ComparisonAnswer):

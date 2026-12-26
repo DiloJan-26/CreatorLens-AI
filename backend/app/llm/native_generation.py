@@ -9,7 +9,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import ValidationError
 
 from app.llm.structured_output_service import structured_answer_schema
-from app.llm.structured_outputs import StructuredAnswer, StructuredAnswerType
+from app.llm.structured_outputs import AnswerSection, MultiPartAnswer, StructuredAnswer, StructuredAnswerType
 from app.services.llm_service import LLMConfigurationError
 
 
@@ -39,6 +39,14 @@ def _provider_projection(value):
 @lru_cache(maxsize=3)
 def provider_schema(answer_type: StructuredAnswerType) -> dict:
     """Project the same application model into Gemini's response-schema subset."""
+    if answer_type == StructuredAnswerType.MULTI_PART:
+        section = AnswerSection.model_json_schema()
+        section["required"].append("citation_labels")
+        return _provider_projection({
+            "type": "object", "properties": {
+                "sections": {"type": "array", "items": section},
+            }, "required": ["sections"],
+        })
     schema = structured_answer_schema(answer_type).model_json_schema()
     # The backend supplies this decision from the canonical snapshot. Leaving an
     # unconstrained object in the provider schema invites a second decision.
@@ -91,6 +99,7 @@ class NativeDecode:
     answer: StructuredAnswer | None = None
     finish_reason: str | None = None
     block_reason: str | None = None
+    invalid_sections: int = 0
 
     def telemetry(self) -> dict:
         return {
@@ -99,6 +108,7 @@ class NativeDecode:
             "structure": self.status,
             "finish_reason": self.finish_reason,
             "block_reason": self.block_reason,
+            "invalid_sections": self.invalid_sections,
         }
 
 
@@ -130,6 +140,17 @@ def decode_native_answer(raw: types.GenerateContentResponse | None, answer_type:
     if raw.parsed is None:
         status = "invalid_json" if (raw.text or "").strip() else "empty"
         return NativeDecode(status, finish_reason=finish, block_reason=block)
+    if answer_type == StructuredAnswerType.MULTI_PART:
+        if not isinstance(raw.parsed, dict) or not isinstance(raw.parsed.get("sections"), list):
+            return NativeDecode("invalid_contract", finish_reason=finish, block_reason=block)
+        sections = []
+        rejected = 0
+        for item in raw.parsed["sections"]:
+            try:
+                sections.append(AnswerSection.model_validate(item, strict=True))
+            except ValidationError:
+                rejected += 1
+        return NativeDecode("accepted", MultiPartAnswer(sections=sections), finish, block, rejected)
     if not isinstance(raw.parsed, dict) or "explanation" not in raw.parsed:
         return NativeDecode("invalid_contract", finish_reason=finish, block_reason=block)
     try:

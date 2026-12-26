@@ -9,7 +9,10 @@ from app.models.chat import (
     CreateChatSessionResponse,
     RagContext,
 )
-from app.rag.chat_service import stream_chat_answer
+from app.core.access import require_principal
+from app.db.session import database_session
+from app.rag.chat_service import stream_submission
+from app.services.chat_submissions import accept_submission
 from app.rag.conversation_resolution import HISTORY_LIMIT
 from app.rag.evidence_manifest import EvidenceBudgetError
 from app.rag.context_builder import (
@@ -173,21 +176,25 @@ def preview_chat_context_endpoint(
         ) from None
 
 
+@router.post("/stream", include_in_schema=False)
 @router.post(
-    "/stream",
+    "/submissions/stream",
     tags=["9. AI Chat"],
     summary="2. Stream a cited AI answer",
     description=(
         "Streams trace, structured answer, token, citation, completion, or error "
-        "events using `text/event-stream`. Requires indexed evidence and a valid "
-        "session."
+        "events using `text/event-stream`. A client-generated submission ID keeps "
+        "replays tied to an accepted prompt."
     ),
 )
 def stream_chat_endpoint(
     project_id: str,
     payload: ChatStreamRequest,
 ) -> StreamingResponse:
+    with database_session(purpose="assistant_prompt_acceptance") as session:
+        submission = accept_submission(session, require_principal(), project_id, payload)
     return StreamingResponse(
-        stream_chat_answer(project_id=project_id, request=payload),
+        stream_submission(submission, payload),
         media_type="text/event-stream",
+        headers={"Cache-Control": "private, no-store"},
     )

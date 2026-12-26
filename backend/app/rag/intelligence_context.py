@@ -102,6 +102,11 @@ def recommendation_items(context, question, citations, *, operation=None):
 
 def canonical_answer(context, question, intent, citations=None, *, request=None):
     objective=context['selected_objective']
+    if request and request.flexible:
+        from app.rag.routing_answers import multi_part_answer
+
+        presented = citations if citations is not None else [Citation.model_validate(c) for c in context["citations"]]
+        return multi_part_answer(context, request, presented)
     if context['status']!='ready':
         return MetricAnswer(summary='Evidence changed while assembling the answer; please retry.',objective=objective,evidence_status='evidence_changed',limitations=context['limitations'])
     if request and len(request.operations) == 1 and request.primary.limitation:
@@ -192,6 +197,25 @@ def canonical_answer(context, question, intent, citations=None, *, request=None)
 
 
 def compact_prompt_context(context, question, *, request=None):
+    if request and request.flexible:
+        ready = context["status"] == "ready"
+        summary = context.get("summary") or {}
+        contents = summary.get("intelligence", {}).get("contents", []) if ready else []
+        canonical = canonical_answer(context, question, request.primary.intent, request=request)
+        return json.dumps({
+            "project_evidence": context["status"],
+            "creators": {item["slot"]: item["creator"] for item in contents},
+            "verified_facts_rendered_by_server": [
+                fact.model_dump(mode="json", exclude={"evidence", "explanation", "canonical_decision", "limitations"})
+                for fact in canonical.facts
+            ],
+            "operations": [
+                {"operation": index, "kind": op.action, "question": op.text, "slots": op.slots,
+                 "fields": op.fields, "limitation": op.limitation,
+                 "citation_labels": context.get("operation_evidence", {}).get(index, [])}
+                for index, op in enumerate(request.operations, start=1)
+            ],
+        }, ensure_ascii=False)
     if context['status']!='ready':return json.dumps(context)
     summary=context['summary'];decision=summary['goal_comparison'];target,_=parse_target_reference_slots(question)
     if summary.get("intelligence") and request is not None:

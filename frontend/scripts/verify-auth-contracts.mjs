@@ -53,6 +53,26 @@ globalThis.fetch=async(url,init)=>{calls.push({url:String(url),init});return new
 await api.getAccount();assert.equal(calls.at(-1).init.headers.get("Authorization"),"Bearer synthetic-access-token");assert(!calls.at(-1).url.includes("synthetic-access-token"));assert.equal(calls.at(-1).init.redirect,"error");
 globalThis.fetch=async(url,init)=>{calls.push({url:String(url),init});return new Response('event: done\ndata: {"status":"complete"}\n\n',{headers:{"Content-Type":"text/event-stream"}});};
 await api.streamChatResponse("owned-project",{session_id:"owned-session",message:"views",objective:"reach"},{});assert.equal(JSON.parse(calls.at(-1).init.body).objective,"reach");assert.equal(calls.at(-1).init.headers.get("Authorization"),"Bearer synthetic-access-token");assert(!calls.at(-1).url.includes("synthetic-access-token"));
+const recoveredSubmission={session_id:"owned-session",message:"Compare views and like rate.",submission_id:"91a7b74e-ddb8-4dfe-a3b2-77061824c98b"};
+const promptDispositions=[],remainingPrompts=[],replayedText=[];
+let conversationReads=0;
+globalThis.fetch=async(url,init)=>{
+  calls.push({url:String(url),init});
+  const status=conversationReads++===0?"running":"partial";
+  const accepted='event: submission\ndata: {"session_id":"owned-session","remaining":4}\n\n';
+  const partial=status==="partial"?'event: token\ndata: {"text":"Verified metrics"}\n\nevent: error\ndata: {"message":"A source was unavailable."}\n\n':'';
+  return new Response(accepted+partial+'event: done\ndata: '+JSON.stringify({status})+'\n\n');
+};
+for(let i=0;i<2;i++)await api.streamChatResponse("owned-project",recoveredSubmission,{
+  onDisposition:status=>promptDispositions.push(status),
+  onSubmission:count=>remainingPrompts.push(count),
+  onToken:text=>replayedText.push(text),
+});
+assert.deepEqual(promptDispositions,["running","partial"]);
+assert.deepEqual(remainingPrompts,[4,4]);
+assert.deepEqual(replayedText,["Verified metrics"]);
+assert.deepEqual(calls.slice(-2).map(call=>JSON.parse(call.init.body)),[recoveredSubmission,recoveredSubmission]);
+assert(calls.slice(-2).every(call=>call.url.endsWith("/chat/submissions/stream")));
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:"Session expired"}),{status:401});await assert.rejects(()=>api.getAccount(),error=>error.status===401);assert(events.includes("creatorlens_session_expired"));
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:{code:"analysis_limit_reached",message:"Free analysis limit reached"}}),{status:403});await assert.rejects(()=>api.getAccount(),error=>error.message==="Free analysis limit reached");assert(events.includes("creatorlens_quota_exhausted"));
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:"Try later"}),{status:429,headers:{"Retry-After":"42"}});await assert.rejects(()=>api.getAccount(),error=>error.status===429&&error.retryAfter==="42");

@@ -16,7 +16,7 @@ const write=(name,text)=>{const file=path.join(temp,name);fs.writeFileSync(file,
 const loader=write('loader.cjs',`const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=s=>ts.transpileModule(s,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText;`);
 const link=write('link.cjs',`const React=require(${JSON.stringify(require.resolve('react'))});module.exports=({children,...props})=>React.createElement('a',props,children);`);
 const account=write('account.cjs',`const refresh=async()=>{window.fixture.refreshes++;};exports.useAccount=()=>({refresh});`);
-const api=write('api.cjs',`exports.getProjectUsage=async()=>({analysis_state:window.fixture.state,assistant_remaining:3});exports.completeAnalysis=async(project,metricsOnly)=>{window.fixture.completions.push({project,metricsOnly});if(window.fixture.fail)throw Error('Analysis evidence is unresolved.');window.fixture.state='completed';};`);
+const api=write('api.cjs',`exports.getProjectUsage=async()=>({analysis_state:window.fixture.state,assistant_prompt_limit:5,assistant_remaining:5});exports.completeAnalysis=async(project,metricsOnly)=>{window.fixture.completions.push({project,metricsOnly});if(window.fixture.fail)throw Error('Analysis evidence is unresolved.');window.fixture.state='completed';};`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
 const entry=write('entry.tsx',`
 import React from 'react';import {createRoot} from 'react-dom/client';
@@ -37,7 +37,7 @@ try {
  browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1440,height:1100}});
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/*',route=>route.request().url().startsWith(origin)?route.continue():route.abort());
- await page.goto(origin+'?state=processing&ready=true');await page.getByText('3 AI responses available',{exact:true}).waitFor();
+ await page.goto(origin+'?state=processing&ready=true');await page.getByText('5 prompts remaining',{exact:true}).waitFor();
  assert.deepEqual(await page.evaluate(()=>window.fixture.completions),[{project:'owned-project',metricsOnly:false}]);
  assert.equal(await page.getByRole('button').count(),0);
  assert.equal(await page.getByText('Save analysis',{exact:true}).count(),0);
@@ -47,7 +47,7 @@ try {
   assert.equal(await page.evaluate(()=>window.fixture.completions.length),0,query);
  }
  await page.goto(origin+'?state=processing&ready=true&hidden');await page.waitForFunction(()=>window.fixture.state==='completed');
- assert.equal(await page.getByText('3 AI responses available',{exact:true}).count(),0);
+ assert.equal(await page.getByText('5 prompts remaining',{exact:true}).count(),0);
  await page.goto(origin+'?state=processing&ready=true&fail');await page.getByRole('alert').waitFor();
  assert.equal(await page.getByRole('alert').textContent(),'Analysis evidence is unresolved.');
  assert.equal(await page.evaluate(()=>window.fixture.completions.length),1);

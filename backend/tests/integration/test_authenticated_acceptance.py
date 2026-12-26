@@ -40,7 +40,7 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     config.update(environment="test",supabase_url="https://auth.example",supabase_jwt_issuer="https://auth.example/auth/v1",supabase_jwks_url="https://auth.example/auth/v1/.well-known/jwks.json",supabase_jwt_audience="authenticated",database_url="postgresql+psycopg://fixture:fixture@localhost/creatorlens_test",redis_url="redis://localhost:6379/15",authenticated_requests_per_minute=60,analysis_requests_per_minute=2,llm_model="gemini-3.5-flash-lite")
     settings=Settings(_env_file=None).model_copy(update=config)
     @contextmanager
-    def database():yield db_session;db_session.flush()
+    def database(**kwargs):yield db_session;db_session.flush()
     # Rebind imported repository helpers to the SAME isolated SQL session, not live URLs.
     for name,module in list(sys.modules.items()):
         if not name.startswith("app.") or module is None:continue
@@ -164,7 +164,10 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
         assert current["decisions"]["reach"]["comparison_scope"]==("same_platform" if platforms[0]==platforms[1] else "cross_platform_descriptive")
     from app.rag import chat_service
     monkeypatch.setattr(chat_service,"get_llm",lambda **kwargs:pytest.fail("Deterministic metric answer must not invoke Gemini."))
-    stream=client.post(path+"/chat/stream",headers=headers[0],json={"message":"Which video has more views?","objective":"reach"})
+    prompt = {"message":"Which video has more views?", "objective":"reach", "submission_id":str(uuid4())}
+    rejected=client.post(path+"/chat/stream",headers=headers[0],json={"message":prompt["message"]})
+    assert rejected.status_code == 422
+    stream=client.post(path+"/chat/submissions/stream",headers=headers[0],json=prompt)
     assert stream.status_code==200
     events=[]
     for block in stream.text.strip().split("\n\n"):
@@ -173,6 +176,9 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     assert not any(name=="error" for name,data in events),stream.text
     structured=[data for name,data in events if name=="structured_answer"]
     assert len(structured)==1 and structured[0]["answer"]["winner"]=="content_2"
+    replay = client.post(path+"/chat/stream", headers=headers[0], json=prompt)
+    assert replay.status_code == 200 and '"status": "complete"' in replay.text
+    assert client.get(path+"/usage", headers=headers[0]).json()["assistant_remaining"] == 4
     assert sum(name=="done" for name,data in events)==1
     assert not db_session.scalar(select(ProviderOperation.id).where(ProviderOperation.project_id==project,ProviderOperation.kind=="assistant"))
     usage=client.get(path+"/usage",headers=headers[0]).json()

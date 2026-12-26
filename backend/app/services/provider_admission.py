@@ -54,7 +54,7 @@ def paid_configuration(settings,kind):
     return ceiling
 
 
-def admit(session,principal,project_id,kind,*,slot="",snapshot_id=None,settings=None,rate=True):
+def admit(session,principal,project_id,kind,*,slot="",snapshot_id=None,settings=None,rate=True,assistant_submission_key=None):
     settings=settings or get_settings()
     ceiling=paid_configuration(settings,kind)
     if kind=="extraction":
@@ -86,13 +86,22 @@ def admit(session,principal,project_id,kind,*,slot="",snapshot_id=None,settings=
                 raise HTTPException(429,"Wait before checking the LLM again.",headers={"Retry-After":str(ceil(remaining))})
     operations=session.scalars(select(ProviderOperation).where(ProviderOperation.reservation_id==reservation.id,ProviderOperation.kind==kind,ProviderOperation.slot==slot).order_by(ProviderOperation.attempt)).all()
     maximum={"assistant":setting_value(settings,'assistant_admissions_per_analysis'),"semantic":setting_value(settings,'semantic_attempts_per_slot'),"diagnostic":setting_value(settings,'diagnostic_attempts_per_analysis')}.get(kind,0)
+    operation_key = None
+    if kind == "assistant" and assistant_submission_key:
+        from app.services.chat_submissions import PROMPT_LIMIT, provider_submission_key
+
+        operation_key = provider_submission_key(session, principal.user_id, project_id, assistant_submission_key)
+        if session.scalar(select(ProviderOperation.id).where(ProviderOperation.operation_key == operation_key)):
+            raise _denial(409, "This prompt already has a provider admission.", "ASSISTANT_PROVIDER_ALREADY_ADMITTED")
+        if maximum == 3:
+            maximum = PROMPT_LIMIT  # Compatibility for deployments pinned to the previous default.
     if len(operations)>=maximum: raise _denial(403, "Provider attempt allowance exhausted.", "PROVIDER_ATTEMPT_LIMIT")
     if kind=="semantic" and operations and operations[-1].state!="completed":
         raise _denial(409, "The prior provider outcome must be reconciled before a safe retry.", "PRIOR_PROVIDER_REVIEW")
     if not global_budget or not user_budget or global_budget.reserved_usd+ceiling>Decimal(settings.global_budget_usd) or user_budget.reserved_usd+ceiling>Decimal(settings.user_budget_usd):
         raise _denial(403, "Configured estimated spending allowance is exhausted.", "PROVIDER_BUDGET_EXHAUSTED")
     global_budget.reserved_usd+=ceiling;user_budget.reserved_usd+=ceiling
-    operation=ProviderOperation(id=str(uuid4()),reservation_id=reservation.id,project_id=project_id,user_id=principal.user_id,kind=kind,slot=slot,attempt=len(operations)+1,state="admitted",ceiling_usd=ceiling,snapshot_id=snapshot_id)
+    operation=ProviderOperation(id=str(uuid4()),reservation_id=reservation.id,project_id=project_id,user_id=principal.user_id,kind=kind,slot=slot,attempt=len(operations)+1,state="admitted",ceiling_usd=ceiling,snapshot_id=snapshot_id,operation_key=operation_key)
     if kind in {"assistant","semantic","diagnostic"}:
         registry = active_registry(settings.llm_active_pricing_json,"llm") if getattr(settings,"llm_active_pricing_json",None) is not None else load_pricing_registry()
         operation.provider_details={"pricing":resolve_price(registry,settings.llm_provider,settings.llm_model,settings.llm_estimate_service_tier,datetime.now(UTC).date()),"model":settings.llm_model}

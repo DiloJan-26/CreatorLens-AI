@@ -1,7 +1,11 @@
+from dataclasses import replace
+import logging
 from time import perf_counter
 from typing import Any
 
 from app.core.config import get_settings
+from app.core.failures import Failure
+from app.core.logging import report_failure
 
 from app.insights.insight_models import (
     ComparisonInsight,
@@ -20,6 +24,8 @@ from app.rag.retrieval_service import retrieve_project_chunks
 from app.services.metric_source_service import get_metric_summary
 from app.services.qdrant_service import QdrantConfigurationError
 from app.services.storage_compat_service import get_project_detail_record
+
+logger = logging.getLogger(__name__)
 
 
 class RagContextProjectNotFoundError(Exception):
@@ -118,7 +124,14 @@ def build_rag_context(
     if intelligence["status"] == "ready":
         observed = intelligence["summary"].get("intelligence")
         if observed:
-            request = bind_descriptive_targets(request, observed.get("contents", []), intelligence["content_evidence"])
+            request = resolve_conversational_request(
+                query, history,
+                bind_targets=lambda plan: bind_descriptive_targets(
+                    plan, observed.get("contents", []), intelligence["content_evidence"],
+                ),
+            )
+    if request.flexible:
+        return _build_multi_part_context(project_id, query, history, request, intelligence)
     analytical = request.analytical
     intent = request.primary.intent
     metric_slots = {slot for op in request.operations if op.action in {"metric", "metric_comparison", "availability", "overview", "recommend", "rewrite", "performance"}
@@ -222,6 +235,116 @@ def build_rag_context(
     )
 
 
+def _build_multi_part_context(project_id, question, history, request, intelligence):
+    from itertools import zip_longest
+
+    from fastapi import HTTPException
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.rag.intelligence_context import snapshot_fingerprint
+    from app.rag.query_router import plan_operation
+    from app.rag.retrieval_service import RetrievalProjectNotFoundError
+    from app.services.evidence_window import requested_verbal_window, requires_verbal_timing
+    from app.services.storage_compat_service import get_rag_chunks
+
+    if intelligence["status"] != "ready":
+        return _finalize_context(project_id, question, history, request, intelligence, [], [], None, True)
+    available = [Citation.model_validate(raw) for raw in intelligence["citations"]]
+    # Canonical metadata is needed only for requested deterministic facts.
+    metric_slots = {slot for op in request.operations if op.fields or op.action in {
+        "metric", "metric_comparison", "availability", "overview",
+    } for slot in op.slots}
+    canonical = [c for c in available if c.slot in metric_slots and c.source_type == "metadata"]
+    groups = {}
+    completed_queries = {}
+    records = None
+    response = None
+    started = perf_counter()
+    for index, operation in enumerate(request.operations, start=1):
+        if not operation.retrieves and operation.action not in {"recommend", "suggest"}:
+            continue
+        plan = plan_operation(operation)
+        if operation.action in {"recommend", "suggest"}:
+            plan = plan_operation(replace(operation, action="source"))
+        window = requested_verbal_window(operation.text)
+        timed = requires_verbal_timing(operation.text)
+        passages = [
+            c for c in available if c.slot in operation.slots and c.source_type != "metadata"
+            and (not plan["source_type"] or c.source_type == plan["source_type"])
+        ]
+        if operation.first_spoken_line:
+            passages = [c for slot in operation.slots if (c := _first_spoken_citation(project_id, slot, intelligence))]
+            groups[index] = passages
+            continue
+        preferred = {}
+        if operation.description_fallback:
+            preferred = {slot: "transcript" if usable_transcript_text(
+                intelligence["content_evidence"].get(slot, {}).get("quality", {}),
+            ) else "description" for slot in operation.slots}
+            passages = [c for c in passages if c.source_type == preferred.get(c.slot)]
+        key = (operation.text.casefold().rstrip(" .?!"), operation.slots, plan["mode"],
+               plan["source_type"], plan["platform"], tuple(preferred.items()))
+        # Bound total work started. Each retrieval also retains its own existing timeout.
+        if key not in completed_queries and perf_counter() - started < 12:
+            retrieval = RetrieveRequest(
+                query=operation.text, top_k=plan["top_k"], platform=plan["platform"], slot=plan["slot"],
+                source_type=plan["source_type"], retrieval_mode=plan["mode"],
+            )
+            retrieval._comparative = plan["multi_source"]
+            retrieval._source_types_by_slot = preferred
+            try:
+                response = retrieve_project_chunks(project_id=project_id, request=retrieval)
+            except (HTTPException, SQLAlchemyError, RetrievalProjectNotFoundError):
+                raise
+            except Exception as exc:
+                report_failure(logger, "assistant.source_lookup_failed",
+                               Failure("ASSISTANT_SOURCE_LOOKUP_FAILED", "assistant", "retrieval",
+                                       "Some source retrieval was unavailable."),
+                               exc, level=logging.WARNING, project_id=project_id)
+                intelligence["limitations"].append("Some source retrieval was unavailable.")
+                completed_queries[key] = []
+            else:
+                intelligence["limitations"].extend(response.evidence_limitations)
+                if records is None:
+                    records = {row["chunk_id"]: row for row in get_rag_chunks(project_id)}
+                retained = []
+                for chunk in response.results:
+                    if chunk.slot not in operation.slots:
+                        continue
+                    problem = validate_retrieved_source(chunk, records.get(chunk.chunk_id), project_id, intelligence)
+                    if problem:
+                        intelligence["limitations"].append(problem)
+                        continue
+                    retained.append(Citation(
+                        project_id=project_id, content_id=chunk.content_id, slot=chunk.slot, platform=chunk.platform,
+                        source_type=chunk.source_type, citation_label=chunk.citation_label, text=chunk.text,
+                        evidence_id=chunk.chunk_id, evidence_revision=chunk.evidence_revision,
+                        start_time=chunk.start_time, end_time=chunk.end_time, score=chunk.score,
+                    ))
+                completed_queries[key] = retained
+        elif key not in completed_queries:
+            intelligence["limitations"].append("Some source lookups could not start within the shared retrieval time budget.")
+        passages = [*completed_queries.get(key, []), *passages]
+        if timed:
+            passages = [c for c in passages if c.source_type in {"opening", "hook", "transcript"}
+                        and c.start_time is not None and c.end_time is not None
+                        and 0 <= c.start_time < c.end_time and (window is None or c.end_time <= window)]
+        groups[index] = passages
+
+    if groups:
+        latest = get_project_detail_record(project_id)
+        if latest is None or snapshot_fingerprint(latest) != intelligence["snapshot_fingerprint"]:
+            intelligence.update(status="evidence_changed", summary=None, citations=[],
+                                limitations=["The project evidence changed during retrieval."])
+            return _finalize_context(project_id, question, history, request, intelligence, [], [], response, True)
+    # Give each evidence need a first pass before using more of any single ranking.
+    ranked = [c for row in zip_longest(*groups.values()) for c in row if c is not None]
+    # Canonical source passages still compete within the shared evidence budget.
+    retrieved = [c if c.score is not None else c.model_copy(update={"score": 0.0}) for c in ranked]
+    return _finalize_context(project_id, question, history, request, intelligence, canonical, retrieved, response,
+                             True, operation_sources=groups)
+
+
 def _first_spoken_citation(project_id, slot, intelligence):
     import re
     from app.insights.hook_message import spoken_text
@@ -259,9 +382,10 @@ def _first_spoken_citation(project_id, slot, intelligence):
     return None
 
 
-def _finalize_context(project_id, question, history, request, intelligence, canonical, retrieved, response, can_rewrite):
+def _finalize_context(project_id, question, history, request, intelligence, canonical, retrieved, response, can_rewrite,
+                      *, operation_sources=None):
     from app.rag.assistant_prompt import PreparedAssistantPrompt, build_prompt_frame
-    from app.rag.evidence_manifest import EvidenceBudgetError, bind_citations, finalize_manifest
+    from app.rag.evidence_manifest import EvidenceBudgetError, bind_citations, citation_identity, finalize_manifest
     from app.rag.intelligence_context import compact_prompt_context
     from app.services.provider_admission import provider_input_size
 
@@ -277,24 +401,43 @@ def _finalize_context(project_id, question, history, request, intelligence, cano
                         and analytical.intent in {"hook_analysis", "rewrite_request"})
         and any(c.slot in analytical.slots and c.source_type in {"opening", "hook", "transcript"} for c in canonical)
     )
-    if ready and analytical:
+    if ready and analytical and not request.flexible:
         intelligence["scoped_evidence_insufficient"] = not retrieved and not opening_available
     intelligence["citations"] = [c.model_dump(mode="json") for c in canonical]
+    if operation_sources is not None:
+        labels = {citation_identity(c): c.citation_label for c in sources}
+        intelligence["operation_evidence"] = {
+            index: list(dict.fromkeys(labels[key] for c in passages if (key := citation_identity(c)) in labels))
+            for index, passages in operation_sources.items()
+        }
     structured = compact_prompt_context(intelligence, question, request=request)
     manifest = prepared = None
     presented = canonical
-    if ready and analytical and can_rewrite and (retrieved or opening_available):
+    general = any(op.action == "general" for op in request.operations)
+    suggestions = ready and any(op.action == "suggest" for op in request.operations)
+    flexible_generation = request.flexible and request.generates and (general or suggestions or ready and bool(retrieved))
+    if flexible_generation or not request.flexible and ready and analytical and can_rewrite and (retrieved or opening_available):
         frame = build_prompt_frame(question, intent, structured, history, request=request,
                                    intelligence=intelligence, citations=canonical)
         limit = get_settings().provider_input_byte_limit
-        manifest = finalize_manifest(
-            project_id=project_id, scope=analytical.slots, snapshot=intelligence["snapshot_fingerprint"],
-            canonical=canonical, retrieved=retrieved, base_bytes=frame.base_bytes, byte_limit=limit,
-            comparative=analytical.comparative, removed_redundant=identity_removed,
-        )
+        try:
+            manifest = finalize_manifest(
+                project_id=project_id, scope=request.scoped_slots if request.flexible else analytical.slots,
+                snapshot=intelligence.get("snapshot_fingerprint"),
+                canonical=canonical, retrieved=retrieved, base_bytes=frame.base_bytes, byte_limit=limit,
+                comparative=any(op.comparative for op in request.operations), removed_redundant=identity_removed,
+            )
+        except EvidenceBudgetError:
+            if not request.flexible:
+                raise
+            intelligence["limitations"].append("The full question and source context did not fit the generation budget. Available verified facts are shown.")
+            result = RagContext(project_id=project_id, intent=intent, intelligence=intelligence,
+                                structured_context=structured, retrieved_context="", citations=canonical)
+            result._request_plan = request
+            return result
         presented = list(manifest.entries)
         balance = manifest.source_balance
-        if any(balance.values()) or opening_available:
+        if any(balance.values()) or opening_available or flexible_generation and (general or suggestions):
             messages = frame.messages(manifest.catalog)
             if provider_input_size(messages) > limit:
                 raise EvidenceBudgetError("Required Assistant input exceeds the configured message budget. Shorten the question.")
@@ -370,6 +513,16 @@ def build_direct_answer_if_possible(
         from app.llm.structured_output_service import render_structured_answer
         request = rag_context._request_plan
         if request is not None:
+            if request.flexible:
+                if rag_context._prepared_prompt is not None:
+                    return None
+                from app.llm.assistant_grounding import delivered_citations, preserve_multi_part_evidence
+
+                structured = canonical_answer(rag_context.intelligence, message, rag_context.intent,
+                                              rag_context.citations, request=request)
+                preserve_multi_part_evidence(structured, rag_context.intelligence, request, rag_context.citations)
+                citations = delivered_citations(structured, rag_context.citations)
+                return dict(answer=render_structured_answer(structured), citations=citations, structured_answer=structured)
             from app.rag.routing_answers import analytical_source_limitations, preserve_mixed_excerpt
             analytical = request.analytical
             if rag_context.intelligence["status"] != "ready" or analytical is None or rag_context.intelligence.get("scoped_evidence_insufficient") or analytical.action == "rewrite":

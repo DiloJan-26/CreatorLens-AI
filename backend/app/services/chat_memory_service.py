@@ -99,6 +99,24 @@ def get_chat_history(project_id: str, session_id: str) -> ChatHistoryResponse:
         session_id=session_id,
         limit=100,
     )
+    from sqlalchemy import select
+
+    from app.core.access import current_principal
+    from app.db.models.account import UsageEvent
+    from app.db.session import database_session
+    from app.services.chat_submissions import RESULT, response_citations
+
+    principal = current_principal.get()
+    assistant_ids = [message.message_id for message in messages if message.role == "assistant"]
+    if principal and assistant_ids:
+        with database_session(purpose="assistant_history") as session:
+            results = session.scalars(select(UsageEvent).where(
+                UsageEvent.user_id == principal.user_id, UsageEvent.kind == RESULT,
+                UsageEvent.details["message_id"].as_string().in_(assistant_ids),
+            )).all()
+            citations = response_citations(session, assistant_ids, results)
+        for message in messages:
+            message.citations = citations.get(message.message_id)
 
     return ChatHistoryResponse(
         project_id=project_id,

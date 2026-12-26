@@ -86,6 +86,8 @@ def complete(project_id:str,payload:CompletionRequest):
 
 @router.get("/api/projects/{project_id}/usage")
 def project_usage(project_id:str):
+    from app.services.chat_submissions import PROMPT_LIMIT, prompt_remaining
+
     principal=require_principal()
     with database_session() as session:
         owned_project(session,project_id,principal)
@@ -94,5 +96,5 @@ def project_usage(project_id:str):
         operations=session.scalars(select(ProviderOperation).where(ProviderOperation.project_id==project_id,ProviderOperation.user_id==principal.user_id)).all()
         from app.extraction.accounting import public_operation
         extraction_operations=[public_operation(op) for op in operations if op.kind in {"extraction","extraction_metadata"} and op.provider_details]
-        return {"extraction_operations":extraction_operations,"analysis_state":reservation.state if reservation else "not_started","completion_mode":reservation.completion_mode if reservation else None,"assistant_remaining":max(0,get_settings().assistant_admissions_per_analysis-sum(op.kind=="assistant" for op in operations if reservation and op.reservation_id==reservation.id)),"semantic_remaining":{slot:max(0,get_settings().semantic_attempts_per_slot-sum(op.kind=="semantic" and op.slot==slot for op in operations if reservation and op.reservation_id==reservation.id)) for slot in ("content_1","content_2")},
+        return {"extraction_operations":extraction_operations,"analysis_state":reservation.state if reservation else "not_started","completion_mode":reservation.completion_mode if reservation else None,"assistant_remaining":prompt_remaining(session, project_id, principal.user_id),"assistant_prompt_limit":PROMPT_LIMIT,"semantic_remaining":{slot:max(0,get_settings().semantic_attempts_per_slot-sum(op.kind=="semantic" and op.slot==slot for op in operations if reservation and op.reservation_id==reservation.id)) for slot in ("content_1","content_2")},
                 **(reservation_disposition(reservation, status) if reservation else {})}
