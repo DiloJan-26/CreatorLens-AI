@@ -127,6 +127,7 @@ def finalize_manifest(
     *, project_id: str, scope: tuple[str, ...], snapshot: str | None, canonical: list[Citation],
     retrieved: list[Citation], base_bytes: int, byte_limit: int, comparative: bool,
     removed_redundant: int = 0,
+    operation_sources: dict[int, list[Citation]] | None = None,
 ) -> EvidenceManifest:
     allowed = [c for c in retrieved if c.project_id == project_id and c.slot in scope]
     ranked_slots = tuple(sorted({c.slot for c in allowed}))
@@ -154,7 +155,25 @@ def finalize_manifest(
         raise EvidenceBudgetError("Required Assistant input exceeds the configured message budget. Shorten the question.")
 
     selected = []
-    if comparative and len(ranked_slots) == 2:
+    if operation_sources:
+        positions = {citation_identity(c): index for index, c in enumerate(unique)}
+        # Spend the first pass on coverage for each operation and slot. Prefer an
+        # already selected passage, then the smallest eligible fitting passage.
+        for group in operation_sources.values():
+            by_slot = {}
+            for citation in group:
+                index = positions.get(citation_identity(citation))
+                if index is not None:
+                    by_slot.setdefault(citation.slot, set()).add(index)
+            for choices in by_slot.values():
+                if choices.intersection(selected):
+                    continue
+                for index in sorted(choices, key=lambda i: (candidate_bytes[i], i)):
+                    proposed = sorted([*selected, index])
+                    if fits(proposed):
+                        selected = proposed
+                        break
+    elif comparative and len(ranked_slots) == 2:
         # Both candidates have already passed T04. Reserve a fitting pair when
         # possible, then present in the original ranking order.
         selected = next((

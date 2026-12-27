@@ -19,6 +19,32 @@ def turns(*entries, project="p", session="s"):
     ]
 
 
+@pytest.mark.parametrize(("followup", "slot", "action"), [
+    ("Explain why", "content_1", "analysis"),
+    ("Tell me more", "content_1", "analysis"),
+    ("Content 2", "content_2", "analysis"),
+    ("What about the other video?", "content_2", "analysis"),
+    ("Is my assumption correct?", "content_1", "analysis"),
+    ("Suggest another approach", "content_1", "suggest"),
+])
+def test_clear_followups_inherit_analytical_task(followup, slot, action):
+    history = turns(("user", "Analyze the storytelling approach in Content 1."),
+                    ("assistant", "The description provides a practical framing."))
+    plan = resolve_conversational_request(followup, history)
+    assert plan.contextual and (plan.primary.slots, plan.primary.action) == ((slot,), action)
+    assert "storytelling" in plan.effective_question
+
+
+def test_unrelated_topic_change_clears_the_previous_video_task():
+    history = turns(("user", "Analyze the storytelling approach in Content 1."),
+                    ("assistant", "The description provides a practical framing."),
+                    ("user", "What is photosynthesis?"),
+                    ("assistant", "Plants convert light energy into chemical energy."))
+    plan = resolve_conversational_request("Tell me more", history)
+    assert plan.primary.action == "general" and "photosynthesis" in plan.effective_question
+    assert "storytelling" not in plan.effective_question
+
+
 @pytest.mark.parametrize("previous,question,slot,operation,subject", [
     ("Explain Content 1's opening.", "What does it say next?", "content_1", "source", "opening"),
     ("Summarize Content 2.", "Can you quote its opening?", "content_2", "source", "opening"),

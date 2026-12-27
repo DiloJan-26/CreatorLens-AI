@@ -244,9 +244,12 @@ def annotate_operation(run_id, **details):
 
 
 def intelligence_policy_metadata(context):
-    """Allowlisted version strings only; no prompts, transcripts or user data."""
+    """Allowlisted versions and bounded routing counts for Assistant telemetry."""
     context=context or {};summary=context.get('summary') or {};decision=summary.get('goal_comparison') or {}
     versions={'context':context.get('policy_version'),'comparison':decision.get('decision_policy_version'),
         'metrics':decision.get('metric_policy_version'),'creative':decision.get('creative_policy_version'),
         'recommendations':(summary.get('creator_recommendations') or {}).get('policy_version')}
-    return {'operation_version':'1.0.0','policy_versions':{k:v for k,v in versions.items() if isinstance(v,str)}}
+    metadata = {'operation_version':'1.0.0','policy_versions':{k:v for k,v in versions.items() if isinstance(v,str)}}
+    if "answer_routing" in context:
+        metadata["answer_routing"] = context["answer_routing"]
+    return metadata

@@ -37,9 +37,14 @@ def multi_part_answer(context, plan, citations):
             fields = tuple(dict.fromkeys((*op.fields, *(("likes", "comments") if "like_rate" in op.fields else ()))))
             metrics = _metric_items(data, replace(op, fields=fields), citations)
         elif op.action in {"metric", "availability", "overview", "metric_comparison"}:
-            fact = routed_answer(context, ResolvedRequest((op,)), [
-                c for c in citations if c.slot in op.slots and c.score is None
-            ])
+            scoped = [c for c in citations if c.slot in op.slots and c.score is None]
+            if context["summary"].get("intelligence"):
+                fact = routed_answer(context, ResolvedRequest((op,)), scoped)
+            else:
+                # A legacy snapshot has no current scoped public-fact representation.
+                # Keep its available citations without inferring missing values.
+                fact = MetricAnswer(summary="Current structured facts are unavailable for this comparison.",
+                                    evidence=evidence_items(scoped))
             used.update(item.citation_label for item in fact.evidence)
             fact.evidence = []
             answer.facts.append(fact)

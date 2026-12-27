@@ -4,7 +4,10 @@ import { Icon } from "./ui";
 
 export function StructuredAnswerCard({ payload }: { payload: StructuredAnswerPayload }) {
   const { answer } = payload;
-  const explanation = answer.explanation ?? [];
+  const explanation = (answer.explanation ?? []).filter(point => point.text.trim());
+  const keyReasons = (answer.answer_type === "comparison" ? answer.key_reasons : []).filter(reason => reason.trim());
+  const limitations = Array.from(new Set(answer.limitations.map(note => note.trim()).filter(Boolean)));
+  const warnings = payload.warnings.filter(warning => warning.trim());
   const evidence = answer.evidence.filter((item, index, all) =>
     index === all.findIndex(other => (item.evidence_id ? other.evidence_id === item.evidence_id :
       other.slot === item.slot && other.source_type === item.source_type && other.excerpt === item.excerpt)));
@@ -13,8 +16,8 @@ export function StructuredAnswerCard({ payload }: { payload: StructuredAnswerPay
     {answer.answer_type === "comparison" ? <>
       <h3 className="chat-answer-title">{observations ? "What the evidence shows" : decisionTitle(answer.winner, answer.decision_status)}</h3>
       {!observations && <p className="muted text-xs">{objectiveLabel(answer.objective)}</p>}
-      {answer.key_reasons.length > 0 && <ul className="chat-answer-reasons">{answer.key_reasons.slice(0, 4).map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
-      {answer.key_reasons.length > 4 && <details className="chat-answer-disclosure"><summary>More findings</summary><ul className="chat-answer-reasons">{answer.key_reasons.slice(4).map((reason, i) => <li key={i}>{reason}</li>)}</ul></details>}
+      {keyReasons.length > 0 && <ul className="chat-answer-reasons">{keyReasons.slice(0, 4).map((reason, i) => <li key={i}>{reason}</li>)}</ul>}
+      {keyReasons.length > 4 && <details className="chat-answer-disclosure"><summary>More findings</summary><ul className="chat-answer-reasons">{keyReasons.slice(4).map((reason, i) => <li key={i}>{reason}</li>)}</ul></details>}
     </> : answer.answer_type === "metric" ? <>
       <p className="chat-answer-summary">{answer.summary}</p>
       {answer.metrics.length > 0 && <dl className="chat-answer-metrics">{answer.metrics.map((metric, i) => <div key={i}>
@@ -37,8 +40,8 @@ export function StructuredAnswerCard({ payload }: { payload: StructuredAnswerPay
     {answer.answer_type === "recommendation" && answer.hypothetical_draft && <section className="chat-draft"><h4>Suggested draft</h4><p>{answer.hypothetical_draft.text}</p><span className="muted text-xs">Hypothetical wording to test.</span></section>}
 
     {evidence.length > 0 ? <EvidenceSummary evidence={evidence} /> : <p className="muted text-xs">No supporting sources were returned.</p>}
-    {answer.limitations.length > 0 && <details className="chat-answer-disclosure"><summary>Evidence limits ({answer.limitations.length})</summary><ul className="chat-answer-reasons">{Array.from(new Set(answer.limitations)).map((limitation, i) => <li key={i}>{limitation}</li>)}</ul></details>}
-    {(payload.fallback_used || payload.warnings.length > 0) && <details className="chat-answer-disclosure chat-answer-checks"><summary>{explanation.length ? "Some generated claims were omitted" : "Using verified findings"}</summary><ul className="chat-answer-reasons">{(payload.warnings.length ? payload.warnings : ["A source-limited answer was returned."]).map((warning, i) => <li key={i}>{warning}</li>)}</ul></details>}
+    {limitations.length > 0 && <details className="chat-answer-disclosure"><summary>Evidence limits ({limitations.length})</summary><ul className="chat-answer-reasons">{limitations.map((limitation, i) => <li key={i}>{limitation}</li>)}</ul></details>}
+    {(payload.fallback_used || warnings.length > 0) && <details className="chat-answer-disclosure chat-answer-checks"><summary>{explanation.length ? "Some generated claims were omitted" : "Using verified findings"}</summary><ul className="chat-answer-reasons">{(warnings.length ? warnings : ["A source-limited answer was returned."]).map((warning, i) => <li key={i}>{warning}</li>)}</ul></details>}
   </div>;
 }
 
@@ -59,7 +62,7 @@ function EvidenceSummary({ evidence }: { evidence: StructuredEvidenceItem[] }) {
     <ol className="chat-source-list">{evidence.map((item, i) => <li key={item.evidence_id ?? `${item.citation_label}-${i}`}>
       <details className="chat-source">
         <summary><span className="chat-source-number">{i + 1}</span>{item.platform && <PlatformIcon platform={item.platform} size={14} />}<span>{item.slot ? slotLabel(item.slot) : "Source"} · {sourceLabel(item.source_type)}{item.start_time != null && item.end_time != null ? ` · ${item.start_time.toFixed(2)}–${item.end_time.toFixed(2)}s` : ""}</span></summary>
-        <p className="muted text-xs chat-source-id">{item.citation_label}</p>
+        {item.citation_label.trim() && <p className="muted text-xs chat-source-id">{item.citation_label}</p>}
         {item.claim !== "Authoritative stored evidence for this project/content snapshot." && <p>{item.claim}</p>}
         {item.excerpt && <blockquote className="chat-source-excerpt">{item.excerpt}</blockquote>}
       </details>

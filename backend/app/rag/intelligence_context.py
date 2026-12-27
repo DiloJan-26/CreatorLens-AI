@@ -200,7 +200,7 @@ def compact_prompt_context(context, question, *, request=None):
     if request and request.flexible:
         ready = context["status"] == "ready"
         summary = context.get("summary") or {}
-        contents = summary.get("intelligence", {}).get("contents", []) if ready else []
+        contents = (summary.get("intelligence") or {}).get("contents", []) if ready else []
         canonical = canonical_answer(context, question, request.primary.intent, request=request)
         return json.dumps({
             "project_evidence": context["status"],

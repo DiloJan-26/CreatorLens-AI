@@ -35,10 +35,11 @@ def assistant(monkeypatch):
     ]}
     for module in (context_builder, intelligence_context):
         monkeypatch.setattr(module, "get_project_detail_record", lambda _: deepcopy(project))
-    monkeypatch.setattr(insight_service, "get_transcript_segments",
-                        lambda **kw: deepcopy(first if kw.get("slot") == "content_1" else second))
+    segments = {"content_1": first, "content_2": second}
+    monkeypatch.setattr(insight_service, "get_transcript_segments", lambda **kw: deepcopy(segments[kw["slot"]]))
     monkeypatch.setattr(storage_compat_service, "get_rag_chunks", lambda _: [])
-    calls = SimpleNamespace(retrieval=[], provider=[], admissions=[], context=[], history=[])
+    calls = SimpleNamespace(retrieval=[], provider=[], admissions=[], context=[], history=[],
+                            project=project, segments=segments, telemetry=[])
 
     def retrieve(project_id, request):
         calls.retrieval.append(request)
@@ -62,8 +63,10 @@ def assistant(monkeypatch):
     monkeypatch.setattr(chat_service, "get_project_runtime_signals", lambda _: SimpleNamespace(
         cache_hit=None, cache_miss=None, transcript_provider=None, transcript_fallback_used=None, embedding_reused=None,
     ))
-    for name in ("annotate_operation", "complete_llm_run", "fail_llm_run", "record_cost_event", "save_chat_citations"):
+    monkeypatch.setattr(chat_service, "annotate_operation", lambda *_, **kw: calls.telemetry.append(kw))
+    for name in ("complete_llm_run", "fail_llm_run", "save_chat_citations"):
         monkeypatch.setattr(chat_service, name, lambda *_, **__: None)
+    monkeypatch.setattr(chat_service, "record_cost_event", lambda *_, **__: True)
     monkeypatch.setattr(provider_admission, "admit_current", lambda *_: calls.admissions.append(True) or "fixture-admission")
     monkeypatch.setattr(provider_admission, "finish", lambda *_, **__: None)
     monkeypatch.setattr(provider_admission, "check_input", lambda *_: None)
@@ -137,6 +140,7 @@ def test_exact_story_question_with_scoped_interpretation_and_experiment(assistan
 
 
 @pytest.mark.parametrize("message,reply", [
+    ("What is storytelling?", "Storytelling uses a sequence of events to communicate a point or experience."),
     ("What is retrieval-augmented generation?", "Retrieval-augmented generation supplements a model with relevant documents."),
     ("Explain DeepSeek R1 and its general significance.", "DeepSeek R1 helped popularize open-weight reasoning models."),
     ("Give me three creative ideas for my next AI video.", "Try a blind demo, a myth-busting episode, and a build-along."),
@@ -209,3 +213,100 @@ def test_retrieval_failure_keeps_verified_metrics_and_limited_sources(assistant,
     assert "90,328" in text and "3.90%" in text
     assert "Some source retrieval was unavailable." in answer["limitations"]
     assert all(section["kind"] == "observation" for section in answer["sections"])
+
+
+def test_dopamine_continuation_and_partial_evidence(assistant):
+    calls, run = assistant
+    description = "An accessible explanation of dopamine with practical examples and topic-based timecodes."
+    opening = "Welcome back to the neuroscience series. Today we explore dopamine pathways."
+    from app.models.video import TranscriptSegment
+    from app.services.evidence_quality import assess_transcript
+
+    second, _ = evidence(opening, end=5)
+    _, quality = assess_transcript([TranscriptSegment.model_validate(s) for s in second], duration=500,
+                                   source="fixture", provenance={"caption_track_language": "en"})
+    assert quality["status"] == "partial"
+    calls.project["content_items"] = [
+        item(url="https://www.youtube.com/watch?v=jFw2EqdkzdQ", description=description,
+             extraction_status="partial", transcript_evidence={"status": "unavailable"}, duration_seconds=150),
+        item("content_2", url="https://www.youtube.com/watch?v=Wa8_nLwQIpg",
+             description="A technical explanation of receptor pathways.",
+             extraction_status="partial", transcript_evidence=quality, duration_seconds=500),
+    ]
+    calls.segments.update(content_1=[], content_2=second)
+
+    def mock_answer(context):
+        plan = context._request_plan
+        sections = []
+        for i, op in enumerate(plan.operations, 1):
+            if op.action == "analysis":
+                for slot, sentence in (
+                    ("content_1", "Content 1's description uses practical examples to make dopamine approachable."),
+                    ("content_2", "Content 2 opens with a returning series introduction to orient the viewer."),
+                ):
+                    relevant = [c for c in context.citations if c.slot == slot and
+                                c.citation_label in context.intelligence["operation_evidence"].get(i, [])]
+                    preferred = "description" if slot == "content_1" else "opening"
+                    selected = next((c for c in relevant if c.source_type == preferred), None)
+                    if selected:
+                        sections.append(dict(operation=i, kind="interpretation", text=sentence, anchor=selected.text,
+                                             citation_labels=[selected.citation_label]))
+            if op.action == "suggest":
+                sections.extend(dict(operation=i, kind="suggestion", text=text, citation_labels=[]) for text in (
+                    "Open with a relatable everyday choice before explaining dopamine.",
+                    "Try a visual example alongside the first definition.",
+                ))
+            if op.comparative and op.intent == "hook_analysis":
+                sections.append(_section(context, operation=i, slot="content_2",
+                                         text="Content 2 has the better hook because its series introduction is stronger."))
+        return sdk_response(json.dumps({"sections": sections}))
+
+    messages = [
+        "Compare the storytelling approaches of both videos and suggest two practical improvements for Content 1.",
+        "Reason it.", "Content 1.", "How can we recreate a better hook?",
+        "Is Content 1's hook actually better than Content 2's? Correct me if I am wrong.",
+    ]
+    for i, message in enumerate(messages):
+        answer, rendered = run(message, mock_answer)
+        plan = calls.context[-1]._request_plan
+        assert plan.contextual == (i in {1, 2, 3})
+        if i < 2:
+            assert "approachable" in rendered and "orient the viewer" in rendered
+            assert {row["slot"] for row in answer["evidence"]} == {"content_1", "content_2"}
+        if i in {2, 3}:
+            assert plan.scoped_slots == ("content_1",)
+        if i < 4:
+            assert rendered.count("**Content 1:**") == 2
+            assert "everyday choice" in rendered and "visual example" in rendered
+        else:
+            assert "better hook because" not in rendered
+            assert any("Content 1" in note for note in answer["limitations"])
+            assert calls.telemetry[-1]["telemetry"]["native_generation"]["rejection_reasons"]["unverified_hook_ranking"] == 1
+        for role, content in (("user", message), ("assistant", rendered)):
+            j = len(calls.history)
+            calls.history.append(ChatMessage(message_id=f"m{j:02}", session_id="s", project_id="p",
+                                            role=role, content=content, created_at=f"2026-12-01T00:00:{j:02}Z"))
+    assert len(calls.admissions) == len(calls.provider) == 5
+
+
+def test_suggestions_cannot_escape_operation_or_target(assistant):
+    calls, run = assistant
+
+    def generated(context):
+        target = len(context._request_plan.operations)
+        return sdk_response(json.dumps({"sections": [
+            _section(context, operation=1, slot="content_1", text="Content 1 makes the market reaction tangible."),
+            _section(context, operation=1, slot="content_2", kind="suggestion", text="Fireship could open with an example."),
+            {"operation": target, "kind": "suggestion", "text": "Try a shorter intro for Content 2.", "citation_labels": []},
+            _section(context, operation=1, slot="content_1", text="The narrative is a beachside travel guide."),
+            {"operation": target, "kind": "suggestion", "text": "Try an opening that guarantees 20% growth.", "citation_labels": []},
+            {"operation": target, "kind": "suggestion", "text": "Try an analogy before the explanation.", "citation_labels": []},
+        ]}))
+
+    _, text = run(STORY, generated)
+    assert "Content 1 makes the market reaction tangible" in text and "**Content 1:** Try an analogy" in text
+    assert not any(value in text for value in ("shorter intro", "beachside", "20% growth", "Fireship could open"))
+    assert calls.telemetry[-1]["telemetry"]["native_generation"]["rejection_reasons"] == {
+        "suggestion_wrong_operation": 1, "wrong_content_target": 1, "unsupported_interpretation": 1,
+        "unverified_number_or_link": 1,
+    }

@@ -89,6 +89,20 @@ def test_final_comparative_support_distinguishes_budget_loss(monkeypatch):
     assert "content_2" in result.diagnostics["budget_omitted_slots"]
 
 
+def test_manifest_reserves_each_operations_eligible_video_before_filling_budget(monkeypatch):
+    first = [citation(1, text="An opening example."), citation(2, slot="content_2", text="A series introduction.")]
+    second = [citation(3, at=3, text="A practical example later."), citation(4, slot="content_2", at=4, text="A technical explanation later.")]
+    long = citation(5, at=8, text="Additional ranked evidence. " * 100)
+    monkeypatch.setattr(evidence_manifest, "CITATION_LIMIT", 4)
+    manifest = evidence_manifest.finalize_manifest(
+        project_id="p", scope=("content_1", "content_2"), snapshot="fixture",
+        canonical=[], retrieved=[long, *first, *second], base_bytes=202, byte_limit=65536,
+        comparative=True, operation_sources={1: [long, *first], 2: second},
+    )
+    assert manifest.entries == (*first, *second)
+    assert manifest.omitted_by_budget == 1
+
+
 def install_chunks(monkeypatch, sources):
     ctx = intelligence_context.build_intelligence_context("p", "Explain the opening")
     decision = ctx["summary"]["goal_comparison"]

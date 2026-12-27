@@ -545,10 +545,17 @@ async def stream_chat_answer(
         stage = "grounding"
         if native.answer is not None and rag_context.intelligence is not None:
             parsed = validate_structured_answer(native.answer, **validation_inputs)
+            if native.invalid_sections:
+                parsed.rejected_components += native.invalid_sections
+                parsed.rejection_reasons["invalid_section_schema"] = native.invalid_sections
+                parsed.warnings.append("Some generated sections were malformed and omitted.")
+                if parsed.accepted_components:
+                    parsed.grounding_outcome = "partial"
             generation_metadata.update(
                 grounding=parsed.grounding_outcome,
                 accepted_components=parsed.accepted_components,
                 rejected_components=parsed.rejected_components,
+                rejection_reasons=parsed.rejection_reasons,
             )
         else:
             warning = {
@@ -564,6 +571,7 @@ async def stream_chat_answer(
         citations = delivered_citations(parsed.answer, citations) if rag_context.intelligence is not None else []
         answer_validation = None if provider_failure else parsed
         operation_outcome = "provider_fallback" if provider_failure else "validation_fallback" if parsed.used_fallback else "validation_warning" if parsed.warnings else "validated_answer"
+        generation_metadata["classification"] = operation_outcome
         structured_answer = parsed.answer
         assistant_answer = render_structured_answer(structured_answer)
 

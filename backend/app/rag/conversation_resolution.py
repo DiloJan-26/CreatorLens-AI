@@ -7,7 +7,7 @@ import re
 
 from app.models.chat import ChatMessage
 from app.rag.query_router import (
-    BOTH_PATTERN, QUOTED, REFERENCE_CLARIFICATION, REFERENCE_PENDING, SLOT_PATTERN, SLOTS,
+    BOTH_PATTERN, EXACT_WORDING, QUOTED, REFERENCE_CLARIFICATION, REFERENCE_PENDING, SLOT_PATTERN, SLOTS,
     ReferenceBinding, RequestedOperation, ResolvedRequest, operation_subject,
     parse_target_reference_slots, resolve_request,
 )
@@ -29,6 +29,15 @@ _NAMED_REFERENCE = re.compile(r"\b(?:using|based on|like|from|with|against|versu
 _CLARIFICATION_REPLIES = {REFERENCE_CLARIFICATION, "Which video are you referring to?"}
 _SUBJECT_LABELS = {"opening": "opening", "description": "description", "transcript": "transcript",
                    "message": "message", "call_to_action": "call to action"}
+_CONTINUATION = re.compile(
+    r"(?:reason(?: (?:it|that)(?: through| out)?)?|explain(?: (?:why|further|your reasoning))?|"
+    r"(?:tell|show) me more|elaborate(?: on (?:it|that))?|"
+    r"is (?:my|that|the) (?:assumption|conclusion|interpretation) (?:right|correct)|"
+    r"(?:suggest|give me|propose|try) (?:another|a different|an alternative) (?:approach|strategy|idea))",
+    re.I,
+)
+_OTHER_SLOT = re.compile(r"(?:(?:what|how) about|and|same for) the other (?:video|clip|one)", re.I)
+_CREATIVE = {"recommend", "suggest", "rewrite"}
 
 
 def scoped_history(
@@ -45,11 +54,6 @@ def scoped_history(
 
 def resolve_conversational_request(message: str, history: Sequence[ChatMessage], *, bind_targets=None) -> ResolvedRequest:
     """Reconstruct referents from user requests. Assistant text can only acknowledge a pending clarification."""
-    clarification_slot = _standalone_slot(message)
-    if not clarification_slot and not REFERENCE_PENDING.search(QUOTED.sub(" ", message)):
-        plan = replace(resolve_request(message), original_question=message)
-        return bind_targets(plan) if bind_targets else plan
-
     anchor: ResolvedRequest | None = None
     pending: str | None = None
     confirmed: str | None = None
@@ -75,6 +79,8 @@ def resolve_conversational_request(message: str, history: Sequence[ChatMessage],
                         resolved.scoped_slots and parse_target_reference_slots(text)[0]
                     ):
                         anchor = resolved
+                    else:
+                        anchor = None
             confirmed = None
         elif entry.role == "assistant":
             confirmed = (
@@ -116,18 +122,68 @@ def _resolve_with_context(
     question: str, anchor: ResolvedRequest | None, confirmed: str | None,
 ) -> ResolvedRequest:
     explicit_slot = _standalone_slot(question)
+    short = question.strip().rstrip("?.! ").strip()
+    if not explicit_slot and anchor and len(anchor.scoped_slots) == 1 and _OTHER_SLOT.fullmatch(short):
+        explicit_slot = next(slot for slot in SLOTS if slot not in anchor.scoped_slots)
     if explicit_slot:
         if confirmed:
             plan = resolve_request(confirmed, bind_reference=lambda part, local: _bind(part, local, None, explicit_slot))
             if not _needs_clarification(plan) and any(op.contextual for op in plan.operations):
                 return replace(plan, resumed=True)
+        if anchor:
+            operations = tuple(_refocus(op, explicit_slot) for op in anchor.operations if op.slots and not op.limitation)
+            if operations:
+                return ResolvedRequest(operations, resumed=True)
         return resolve_request(
             question, bind_reference=lambda part, local: ReferenceBinding(
                 part, (explicit_slot,), limitation="What would you like to know about this video?",
             ),
         )
 
-    return resolve_request(question, bind_reference=lambda part, local: _bind(part, local, anchor))
+    if anchor and _CONTINUATION.fullmatch(short):
+        if re.match(r"(?:suggest|give me|propose|try)\b", short, re.I):
+            return ResolvedRequest((_creative_followup(short, anchor),), resumed=True)
+        operations = tuple(_elaborate(op, short) for op in anchor.operations)
+        if all(op.action in {"metric", "metric_comparison", "limit"} for op in operations):
+            task = anchor.primary
+            if task.slots and not task.limitation:
+                operations += (replace(task, action="analysis", intent="content_summary", fields=(),
+                                       text=f"Explain what the verified evidence supports about: {task.text}", contextual=True),)
+        return ResolvedRequest(operations, resumed=True)
+
+    plan = resolve_request(question, bind_reference=lambda part, local: _bind(part, local, anchor))
+    if (anchor and len(anchor.scoped_slots) == 1 and len(plan.operations) == 1
+            and plan.primary.action in _CREATIVE and plan.primary.subject == "opening"
+            and not plan.primary.explicit and not plan.primary.comparative):
+        return ResolvedRequest((_refocus(plan.primary, anchor.scoped_slots[0]),), resumed=True)
+    return plan
+
+
+def _refocus(op: RequestedOperation, slot: str) -> RequestedOperation:
+    label = f"Content {slot[-1]}"
+    text = f"Focus only on {label} when addressing the earlier request: {op.text}"
+    action = op.action
+    if action == "metric_comparison":
+        action = "metric" if op.fields else "analysis"
+    if action == "source" and not EXACT_WORDING.search(op.text) and not op.first_spoken_line:
+        action = "analysis"
+    if action in _CREATIVE:
+        action = "suggest"
+    return replace(op, action=action, text=text, slots=(slot,), comparative=False, explicit=True,
+                   reference=None, contextual=True)
+
+
+def _elaborate(op: RequestedOperation, instruction: str) -> RequestedOperation:
+    action = ("analysis" if op.action == "source" and not op.first_spoken_line
+              and not EXACT_WORDING.search(op.text) else op.action)
+    return replace(op, action=action, text=f"{instruction} about the preceding task: {op.text}", contextual=True)
+
+
+def _creative_followup(instruction: str, anchor: ResolvedRequest) -> RequestedOperation:
+    prior = next((op for op in reversed(anchor.operations) if op.action in _CREATIVE), anchor.primary)
+    action = "suggest" if prior.slots else "general"
+    return replace(prior, action=action, text=f"{instruction} for the applicable target of: {prior.text}",
+                   comparative=False, fields=(), reference=None, limitation=None, contextual=True)
 
 
 def _bind(
