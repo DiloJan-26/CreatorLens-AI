@@ -178,7 +178,8 @@ def test_signed_two_user_analysis_acceptance(db_session,monkeypatch,captions,pla
     assert len(structured)==1 and structured[0]["answer"]["winner"]=="content_2"
     replay = client.post(path+"/chat/stream", headers=headers[0], json=prompt)
     assert replay.status_code == 200 and '"status": "complete"' in replay.text
-    assert client.get(path+"/usage", headers=headers[0]).json()["assistant_remaining"] == 4
+    usage = client.get(path+"/usage", headers=headers[0]).json()
+    assert (usage["assistant_prompt_limit"], usage["assistant_remaining"]) == (20, 19)
     assert sum(name=="done" for name,data in events)==1
     assert not db_session.scalar(select(ProviderOperation.id).where(ProviderOperation.project_id==project,ProviderOperation.kind=="assistant"))
     usage=client.get(path+"/usage",headers=headers[0]).json()

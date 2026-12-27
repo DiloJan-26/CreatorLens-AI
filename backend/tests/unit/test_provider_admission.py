@@ -29,14 +29,15 @@ def setup(session,monkeypatch):
     return a,p,reservation,settings
 
 
-def test_five_admitted_assistant_attempts_sixth_denied(db_session,monkeypatch):
+def test_twenty_admitted_assistant_attempts_next_denied(db_session,monkeypatch):
     a,p,r,s=setup(db_session,monkeypatch)
+    s.user_budget_usd = "3"
     with pytest.raises(HTTPException):admit(db_session,a,p,"assistant",settings=s)
     settle(db_session,r.id,"completed",completion_mode="metrics_only")
-    for _ in range(5):admit(db_session,a,p,"assistant",settings=s)
+    for _ in range(20):admit(db_session,a,p,"assistant",settings=s)
     with pytest.raises(HTTPException):admit(db_session,a,p,"assistant",settings=s)
-    assert db_session.scalar(select(func.count()).select_from(ProviderOperation))==5
-    assert db_session.get(BudgetAccount,a.user_id).reserved_usd==Decimal(".5")
+    assert db_session.scalar(select(func.count()).select_from(ProviderOperation))==20
+    assert db_session.get(BudgetAccount,a.user_id).reserved_usd==Decimal("2")
 
 
 def test_durable_prompt_admits_once_and_old_default_allows_five(db_session, monkeypatch):

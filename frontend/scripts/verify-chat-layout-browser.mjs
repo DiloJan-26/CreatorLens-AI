@@ -17,13 +17,14 @@ const loader=write('loader.cjs',`const ts=require(${JSON.stringify(require.resol
 const link=write('link.cjs',`const React=require(${JSON.stringify(require.resolve('react'))});module.exports=({children,...props})=>React.createElement('a',props,children);`);
 const image=write('image.cjs',`const React=require(${JSON.stringify(require.resolve('react'))});module.exports=({unoptimized,priority,...props})=>React.createElement('img',props);`);
 const account=write('account.cjs',`const refresh=async()=>{};exports.useAccount=()=>({refresh});`);
+const navigation=write('navigation.cjs',`exports.useSearchParams=()=>new URLSearchParams(location.search);`);
 const api=write('api.cjs',`
 exports.getProject=async(project_id)=>({project_id,content_items:[
  {slot:'content_1',platform:'youtube',title:'2-Minute Neuroscience: Dopamine',creator:'Neuroscientifically Challenged'},
  {slot:'content_2',platform:'youtube',title:'Role of Dopamine in the Brain | Neurotransmitters explained',creator:'Dr. Paulien Moyaert'}]});
 exports.getProjectIngestionStatus=async()=>({status:window.fixture.indexStatus});
 exports.getProjectEvidenceChunks=async(project_id)=>({project_id,vector_index_status:window.fixture.indexStatus==='READY'?'ready':'pending'});
-exports.getProjectUsage=async()=>{window.fixture.usageReads++;if(window.fixture.usageError)throw Error('Prompt allowance unavailable.');return {analysis_state:'completed',assistant_prompt_limit:5,assistant_remaining:window.fixture.remaining};};
+exports.getProjectUsage=async()=>{window.fixture.usageReads++;if(window.fixture.usageError)throw new window.FixtureApiError(503,'Prompt allowance unavailable.');return {analysis_state:'completed',assistant_prompt_limit:20,assistant_remaining:window.fixture.remaining};};
 exports.completeAnalysis=async()=>{throw Error('Already completed analysis must not settle again.');};
 exports.getChatHistory=async()=>({session_id:'saved-chat',messages:[{role:'user',content:'Earlier question'},{role:'assistant',content:'Previously saved answer.'}]});
 exports.streamChatResponse=async(project,request,events)=>{
@@ -35,7 +36,7 @@ exports.streamChatResponse=async(project,request,events)=>{
  if(window.fixture.streamError){events.onError(new window.FixtureApiError(503,'Provider temporarily unavailable.'));events.onDisposition('failed');return;}
  if(window.fixture.structured)events.onStructuredAnswer({answer:{answer_type:'comparison',objective:'creative_quality',winner:'insufficient_evidence',confidence:0,evidence_status:'source_observations',key_reasons:['The inspected opening includes a series introduction.'],explanation:[{text:'The inspected passage introduces the neuroscience series before the subject discussion.',citation_labels:['opening-source']}],evidence:[{evidence_id:'opening',citation_label:'opening-source',slot:'content_1',platform:'youtube',source_type:'opening',start_time:.089,end_time:4.85,claim:'Authoritative stored evidence for this project/content snapshot.',excerpt:'Welcome to neuroscience. <script>window.injected=true</script> '+('Extended source passage. '.repeat(100))}],recommendations:[],limitations:['The inspected passage does not cover the whole opening.']},prompt:{name:'comparison_answer',version:'2.1.0'},fallback_used:false,warnings:[]});
  events.onToken(request.message.includes('views')?'Content 2 has more recorded views.':('A supported explanation from the available evidence. '.repeat(100)));
- if(window.fixture.multi)events.onToken("\n\n## Analysis\n\n| Metric | Value |\n| --- | --- |\n| Views | 90,328 |\n\n<script>window.injected=true</script>");
+ if(window.fixture.multi)events.onToken("\\n\\n## Analysis\\n\\n| Metric | Value |\\n| --- | --- |\\n| Views | 90,328 |\\n\\n<script>window.injected=true</script>");
  events.onDisposition('complete');events.onDone();
 };`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
@@ -48,13 +49,14 @@ const params=new URLSearchParams(location.search);
 window.FixtureApiError=ApiError;
 sessionStorage.clear();setActiveProjectId('owned-comparison');setComparisonObjective('owned-comparison','creative_quality');
 if(params.has('history'))setChatSessionId('owned-comparison','saved-chat');
-window.fixture={remaining:params.has('zero')?0:5,usageReads:0,requests:[],indexStatus:params.has('pending')?'INDEXING':'READY',usageError:params.has('usageError'),streamError:params.has('streamError'),structured:params.has('structured'),disconnect:params.has('disconnect'),multi:params.has('multi')};
+window.fixture={remaining:params.has('zero')?0:params.has('existing')?15:5,usageReads:0,requests:[],indexStatus:params.has('pending')?'INDEXING':'READY',usageError:params.has('usageError'),streamError:params.has('streamError'),structured:params.has('structured'),disconnect:params.has('disconnect'),multi:params.has('multi')};
 createRoot(document.getElementById('root')).render(<CreatorChatPage/>);
 `);
-await new Promise((resolve,reject)=>webpack({mode:'development',devtool:false,entry,output:{path:temp,filename:'bundle.js'},resolve:{extensions:['.tsx','.ts','.js','.mjs'],modules:[path.join(root,'node_modules'),'node_modules'],alias:{'next/link':link,'next/image':image,'@/lib/api':api,'@':path.join(root,'src'),'react$':require.resolve('react'),'react-dom/client':require.resolve('react-dom/client'),'react/jsx-runtime':require.resolve('react/jsx-runtime')}},plugins:[new webpack.NormalModuleReplacementPlugin(/^\.\/AccountProvider$/,account),new webpack.DefinePlugin({'process.env.NEXT_PUBLIC_STATUS_POLL_INTERVAL_MS':'undefined','process.env.NEXT_PUBLIC_STATUS_POLL_FAILURE_LIMIT':'undefined','process.env.NEXT_PUBLIC_SEMANTIC_POLL_LIMIT':'undefined'})],module:{rules:[{test:/\.tsx?$/,use:loader}]}},(error,stats)=>error||stats.hasErrors()?reject(error??Error(stats.toString())):resolve()));
-function cssFiles(dir){if(!fs.existsSync(dir))return [];return fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?cssFiles(path.join(dir,e.name)):e.name.endsWith('.css')?[path.join(dir,e.name)]:[]);}
-const css=cssFiles(path.join(root,'.next/static')).map(file=>fs.readFileSync(file,'utf8')).join('\n');
-assert(css.includes('assistant-allowance'),'Build the frontend before browser acceptance.');
+await new Promise((resolve,reject)=>webpack({mode:'development',devtool:false,entry,output:{path:temp,filename:'bundle.js'},resolve:{extensions:['.tsx','.ts','.js','.mjs'],modules:[path.join(root,'node_modules'),'node_modules'],alias:{'next/link':link,'next/image':image,'next/navigation':navigation,'@/lib/api':api,'@':path.join(root,'src'),'react$':require.resolve('react'),'react-dom/client':require.resolve('react-dom/client'),'react/jsx-runtime':require.resolve('react/jsx-runtime')}},plugins:[new webpack.NormalModuleReplacementPlugin(/^\.\/AccountProvider$/,account),new webpack.DefinePlugin({'process.env.NEXT_PUBLIC_STATUS_POLL_INTERVAL_MS':'undefined','process.env.NEXT_PUBLIC_STATUS_POLL_FAILURE_LIMIT':'undefined','process.env.NEXT_PUBLIC_SEMANTIC_POLL_LIMIT':'undefined'})],module:{rules:[{test:/\.tsx?$/,use:loader}]}},(error,stats)=>error||stats.hasErrors()?reject(error??Error(stats.toString())):resolve()));
+const stylesheet=path.join(root,'src/app/globals.css');
+const postcss=require('postcss');
+const tailwind=require('@tailwindcss/postcss');
+const {css}=await postcss([tailwind({base:root})]).process(fs.readFileSync(stylesheet,'utf8'),{from:stylesheet});
 const server=http.createServer((req,res)=>{if(req.url==='/bundle.js'){res.setHeader('Content-Type','text/javascript');res.end(fs.readFileSync(path.join(temp,'bundle.js')));}else if(req.url.startsWith('/Logo/')){res.setHeader('Content-Type','image/png');res.end(fs.readFileSync(path.join(root,'public/Logo/Logo.png')));}else{res.setHeader('Content-Type','text/html; charset=utf-8');res.end('<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><style>'+css+'</style></head><body><aside class="application-rail"><strong>CreatorLens AI</strong><nav class="mt-8">AI Assistant</nav></aside><header class="workspace-header"><span>Workspace / AI Assistant</span><span>Creator account</span></header><div class="application-content"><div id="root"></div></div><script src="/bundle.js"></script></body></html>');}});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const origin='http://127.0.0.1:'+server.address().port;
@@ -72,6 +74,12 @@ try{
   assert(await page.evaluate(()=>document.documentElement.scrollHeight<=innerHeight+1),'Assistant page fits the viewport');
   const composer=await page.locator('.chat-composer').boundingBox();assert(composer.y+composer.height<=await page.evaluate(()=>innerHeight)+1,'Composer stays visible');
  }
+ await ready('?existing');await page.getByText('15 prompts remaining',{exact:true}).waitFor();
+ console.log('PASS: the Assistant displays 15 prompts remaining for an existing comparison with a limit of 20.');
+ await ready('?zero&history');await page.getByText('0 prompts remaining',{exact:true}).waitFor();
+ assert(await page.getByLabel('Ask about this comparison',{exact:true}).isDisabled());
+ await page.getByText('Previously saved answer.',{exact:true}).waitFor();
+ console.log('PASS: exhaustion disables the composer and preserves conversation history.');
  await ready();
  assert.equal(await page.getByRole('group',{name:'Chat objective'}).count(),0);
  assert.equal(await page.getByText('New conversation',{exact:true}).count(),0);
@@ -102,7 +110,6 @@ try{
  await page.screenshot({path:path.join(temp,'chat-conversation.png'),fullPage:true});
  await ready('?history');await page.getByText('Previously saved answer.',{exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>window.fixture.requests.length),0);
- await ready('?zero&history');await page.getByText('0 prompts remaining',{exact:true}).waitFor();assert(await page.getByLabel('Ask about this comparison',{exact:true}).isDisabled());await page.getByText('Previously saved answer.',{exact:true}).waitFor();
  await ready('?pending');assert(await page.getByLabel('Ask about this comparison',{exact:true}).isEnabled());await fits();
  await ready('?usageError');await page.getByRole('alert').filter({hasText:'Prompt allowance unavailable.'}).waitFor();
  await ready('?streamError');await page.getByLabel('Ask about this comparison',{exact:true}).fill('Explain the hook evidence');await page.getByRole('button',{name:'Send question',exact:true}).click();await page.getByRole('alert').filter({hasText:'Provider temporarily unavailable.'}).waitFor();await page.waitForFunction(()=>window.fixture.usageReads>=2);await fits();

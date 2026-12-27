@@ -2580,6 +2580,9 @@ details > summary::marker {
   font-size: 12px;
 }
 @media (max-width: 1279px) {
+  .assistant-page .chat-messages:has(> .chat-welcome) {
+    padding-block: 10px;
+  }
   .assistant-page .chat-layout {
     grid-template-rows: auto minmax(0, 1fr);
     gap: 12px;
@@ -2685,6 +2688,28 @@ details > summary::marker {
 }
 .assistant-page .page-heading .eyebrow {
   display: none;
+}
+@media (max-width: 767px) and (max-height: 740px) {
+  .assistant-page.page-container {
+    gap: 8px;
+  }
+  .assistant-page .chat-context .chat-context-card {
+    padding-block: 6px;
+  }
+  .assistant-page .chat-messages:has(> .chat-welcome) {
+    padding-block: 6px;
+  }
+  .assistant-page .chat-welcome > p {
+    margin-bottom: 8px;
+  }
+  .assistant-page .chat-starters {
+    gap: 6px;
+  }
+  .assistant-page .chat-starters button {
+    min-height: 44px;
+    padding-block: 5px;
+    line-height: 1.25;
+  }
 }
 .chat-layout {
   grid-template-columns: minmax(0, 1fr) 230px;
