@@ -375,7 +375,7 @@ export function CreatorChatPanel({
                 ? "Response ready"
                 : "Ready for a question"}
         </p>
-        {promptsRemaining === 0 && <p className="muted text-sm">You’ve used all five prompts for this comparison. Your conversation is still available.</p>}
+        {promptsRemaining === 0 && <p className="muted text-sm">You’ve used all available prompts for this comparison. Your conversation is still available.</p>}
         {!canChat && !isRestoringSession && !pending && promptsRemaining !== 0 && (
           <p className="muted text-sm">
             {promptsRemaining === null ? "Waiting for the Assistant prompt allowance." : "Verify the comparison before chatting."}

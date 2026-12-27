@@ -88,13 +88,13 @@ def admit(session,principal,project_id,kind,*,slot="",snapshot_id=None,settings=
     maximum={"assistant":setting_value(settings,'assistant_admissions_per_analysis'),"semantic":setting_value(settings,'semantic_attempts_per_slot'),"diagnostic":setting_value(settings,'diagnostic_attempts_per_analysis')}.get(kind,0)
     operation_key = None
     if kind == "assistant" and assistant_submission_key:
-        from app.services.chat_submissions import PROMPT_LIMIT, provider_submission_key
+        from app.services.chat_submissions import provider_submission_key
 
         operation_key = provider_submission_key(session, principal.user_id, project_id, assistant_submission_key)
         if session.scalar(select(ProviderOperation.id).where(ProviderOperation.operation_key == operation_key)):
             raise _denial(409, "This prompt already has a provider admission.", "ASSISTANT_PROVIDER_ALREADY_ADMITTED")
         if maximum == 3:
-            maximum = PROMPT_LIMIT  # Compatibility for deployments pinned to the previous default.
+            maximum = 5  # Preserve the existing legacy provider-attempt override for keyed prompts.
     if len(operations)>=maximum: raise _denial(403, "Provider attempt allowance exhausted.", "PROVIDER_ATTEMPT_LIMIT")
     if kind=="semantic" and operations and operations[-1].state!="completed":
         raise _denial(409, "The prior provider outcome must be reconciled before a safe retry.", "PRIOR_PROVIDER_REVIEW")

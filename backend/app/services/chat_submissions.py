@@ -19,7 +19,6 @@ from app.models.chat import ChatStreamRequest
 from app.services.account_usage import event, lock_entitlement
 
 
-PROMPT_LIMIT = 5
 SUBMISSION_TIMEOUT_SECONDS = 180
 BASELINE = "assistant_prompt_baseline"
 ACCEPTED = "assistant_prompt_accepted"
@@ -82,19 +81,23 @@ def provider_submission_key(session, owner_id, project_id, key):
     return sha256(f"assistant:{key}".encode()).hexdigest()
 
 
-def prompt_remaining(session: Session, project_id: str, owner_id: str) -> int:
+def _prompt_usage(session: Session, project_id: str, owner_id: str) -> tuple[int, int]:
     # Read the baseline and accepted count in one statement so the first
     # acceptance cannot be observed on only one side of the cutover.
     baseline = select(UsageEvent.details["paid_admissions"].as_integer()).where(
         UsageEvent.event_key == f"{BASELINE}:{project_id}", UsageEvent.user_id == owner_id,
     ).correlate(None).scalar_subquery()
-    legacy, used = session.execute(select(
+    return session.execute(select(
         func.coalesce(baseline, _legacy_count(project_id, owner_id)), func.count(UsageEvent.id),
     ).where(
         UsageEvent.user_id == owner_id, UsageEvent.kind == ACCEPTED,
         UsageEvent.reference_id == project_id,
     )).one()
-    return max(0, PROMPT_LIMIT - legacy - used)
+
+
+def prompt_remaining(session: Session, project_id: str, owner_id: str) -> int:
+    legacy, used = _prompt_usage(session, project_id, owner_id)
+    return max(0, get_settings().assistant_prompt_limit - legacy - used)
 
 
 def accept_submission(session: Session, principal, project_id: str, request: ChatStreamRequest) -> Submission:
@@ -125,14 +128,15 @@ def accept_submission(session: Session, principal, project_id: str, request: Cha
         return Submission(owner_id, project_id, key, details["session_id"], details["message_id"],
                           prompt_remaining(session, project_id, owner_id), False, result)
 
-    remaining = prompt_remaining(session, project_id, owner_id)
-    if remaining == 0:
+    legacy, used = _prompt_usage(session, project_id, owner_id)
+    remaining = get_settings().assistant_prompt_limit - legacy - used
+    if remaining <= 0:
         _reject(429, "ASSISTANT_PROMPT_LIMIT", "This comparison has no Assistant prompts remaining.")
     repo = ChatRepository(session)
     session_id = repo.create_session(project_id, request.session_id)["session_id"]
     message = repo.save_message(project_id, session_id, "user", question)
     if _event(session, BASELINE, project_id, owner_id) is None:
-        event(session, owner_id, BASELINE, project_id, {"paid_admissions": PROMPT_LIMIT - remaining})
+        event(session, owner_id, BASELINE, project_id, {"paid_admissions": legacy})
     session.add(UsageEvent(
         user_id=owner_id, event_key=f"{ACCEPTED}:{key}", kind=ACCEPTED, reference_id=project_id,
         details={"fingerprint": fingerprint, "session_id": session_id, "message_id": message["message_id"]},
