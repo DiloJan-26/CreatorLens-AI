@@ -8,6 +8,7 @@ from app.llm.cost_estimation import estimate_model_cost
 from app.llm.operation_analytics import operation_analytics, distribution
 from app.db.repositories.cost_repository import CostRepository
 from app.db.repositories.llm_run_repository import LlmRunRepository
+from app.db.models.llm_observability import CostEvent
 from tests.unit.test_content_item_repository import _create_project
 
 INCIDENT_AT = datetime.fromisoformat('2026-12-26T13:43:14.428309+00:00')
@@ -339,6 +340,8 @@ def test_operation_observability_partial_component_subtotal_is_not_complete(db_s
     result=repo.summary(project_id=project)
     assert result['estimated_cost_usd'] is None and result['cost_status']=='partial'
     assert result['priced_subtotal_usd']==Decimal('.00003')
+    assert result['partial_model_calls'] == result['inference_events'] == 1
+    assert result['complete_model_calls'] == result['unpriced_model_calls'] == 0
 
 
 
@@ -370,8 +373,50 @@ def test_operation_observability_historical_known_money_is_not_verified_pricing(
     summary=CostRepository(db_session).summary(project_id=project)
     assert summary['estimated_cost_usd']==Decimal('.0044059')
     assert summary['cost_status']=='legacy_unverified' and summary['legacy_estimate_events']==1
-    assert summary['verified_pricing_coverage']==0
+    assert summary['verified_pricing_coverage'] is None
     assert operation_analytics(db_session,project)['daily'][0]['cost_status']=='legacy_unverified'
+
+
+def test_pricing_coverage_counts_known_calls_and_prefers_authoritative_event(db_session):
+    project = _create_project(db_session)
+    complete = record(db_session, project, cost=Decimal('.0044059'))
+    partial = record(db_session, project, cost=Decimal('.0044059'))
+    missing = record(db_session, project)
+    record(db_session, project, det=True)
+    record(db_session, project, cost=Decimal('.0044059'), known_invocation=False)
+    repo = CostRepository(db_session)
+    partial_estimate = price(incident_usage('standard', None), at=INCIDENT_AT)
+    repo.record(llm_run_id=partial.id, project_id=project, llm_provider='gemini', llm_model=partial.llm_model,
+        usage=incident_usage('standard', None), estimated_cost_usd=None,
+        estimate_details=partial_estimate, event_key=f'{partial.id}:inference')
+    # Retained history must not count a second time or override the run token totals.
+    repo.record(llm_run_id=complete.id, project_id=project, llm_provider='gemini', llm_model=complete.llm_model,
+        usage=TokenUsage(100), estimated_cost_usd=Decimal('.0044059'),
+        estimate_details=price(), event_key=f'{complete.id}:inference')
+    db_session.delete(db_session.get(CostEvent, repo.list_for_run(missing.id)[0]['id']))
+    db_session.flush()
+    totals = repo.summary(project_id=project)
+    assert totals['model_invocations'] == 3 and totals['total_operations'] == 5
+    assert (totals['complete_model_calls'], totals['partial_model_calls'], totals['unpriced_model_calls']) == (1, 1, 1)
+    assert totals['verified_pricing_coverage'] == 1 / 3
+    assert totals['known_zero_events'] == totals['legacy_estimate_events'] == 1
+    assert totals['total_tokens'] == 4 * 7749
+    assert totals['estimated_cost_usd'] is None
+    assert totals['priced_subtotal_usd'] == Decimal('.0092118')
+    [day] = operation_analytics(db_session, project)['daily']
+    for field in ('complete_model_calls', 'partial_model_calls', 'unpriced_model_calls', 'verified_pricing_coverage'):
+        assert day[field] == totals[field]
+
+
+def test_deterministic_zero_does_not_mask_unreported_provider_usage(db_session):
+    project = _create_project(db_session)
+    record(db_session, project, det=True)
+    LlmRunRepository(db_session).start(project_id=project, llm_provider='gemini', llm_model=INCIDENT_MODEL,
+        prompt_name='test', prompt_version='1', provider_invocation_count=1,
+        operation_type='rag_assistant_generation', execution_mode='runtime')
+    totals = CostRepository(db_session).summary(project_id=project)
+    assert all(totals[key] is None for key in ('input_tokens', 'output_tokens', 'total_tokens'))
+    assert totals['known_zero_events'] == totals['unpriced_model_calls'] == 1
 
 
 

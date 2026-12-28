@@ -141,7 +141,8 @@ def test_operation_telemetry_postgresql_migration_and_aggregates():
                     assert summary['priced_subtotal_usd'] == Decimal('.000000075')
                     [day] = operation_analytics(session, owner_id=owner.user_id)['daily']
                     assert Decimal(day['priced_subtotal_usd']) == Decimal('.000000075')
-                    assert day['unpriced_inference_events'] == summary['unpriced_inference_events'] == 1
+                    assert day['unpriced_inference_events'] == summary['unpriced_inference_events'] == 0
+                    assert day['complete_model_calls'] == summary['complete_model_calls'] == 1
                     precision_fixture.rollback()
                 with Operations.context(MigrationContext.configure(connection)):
                     revision().downgrade();revision().upgrade()

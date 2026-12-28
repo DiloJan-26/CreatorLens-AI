@@ -17,6 +17,9 @@ class CostTotals(BaseModel):
     inference_events: int = 0
     priced_inference_events: int = 0
     unpriced_inference_events: int = 0
+    complete_model_calls: int = 0
+    partial_model_calls: int = 0
+    unpriced_model_calls: int = 0
     deterministic_operations: int = 0
     known_zero_events: int = 0
     legacy_invocation_unknown: int = 0

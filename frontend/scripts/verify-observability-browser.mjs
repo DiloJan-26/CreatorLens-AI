@@ -9,7 +9,7 @@ const write=(name,value)=>{const file=path.join(temp,name);fs.writeFileSync(file
 const loader=write('loader.cjs',`const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=s=>ts.transpileModule(s,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText;`);
 const account=write('account.cjs',`exports.useAccount=()=>({account:{id:window.fixture.user}});`);
 const next=write('navigation.cjs',`exports.usePathname=()=>location.pathname;`);
-const api=write('api.cjs',`exports.checkEngineeringLlm=async()=>{window.fixture.inference++;throw Error('No automatic inference permitted');};exports.getCostMetrics=async(project,limit,operation)=>{const fixture=window.fixture;fixture.reads++;fixture.projects.push(project);fixture.filters.push(operation??null);if(fixture.fail)throw Error('Telemetry temporarily unavailable.');const response=structuredClone(operation?fixture.responses[operation]:fixture.metrics);if(!project)return {...response,project_id:null,runs:[]};if(fixture.pauseComparison){await new Promise(resolve=>{fixture.resumeComparison=resolve;});}return {...response,project_id:project};};`);
+const api=write('api.cjs',`exports.checkEngineeringLlm=async()=>{window.fixture.inference++;throw Error('No automatic inference permitted');};exports.getCostMetrics=async(project,limit,operation)=>{const fixture=window.fixture;fixture.reads++;fixture.projects.push(project);fixture.filters.push(operation??null);if(fixture.fail)throw Error('Telemetry temporarily unavailable.');const response=structuredClone(operation?fixture.responses[operation]:fixture.metrics);if(fixture.user==='owner-b')return {...response,totals:{...response.totals,total_operations:7},project_id:project,runs:[]};if(!project)return {...response,project_id:null,runs:[]};if(fixture.pauseComparison){await new Promise(resolve=>{fixture.resumeComparison=resolve;});}return {...response,project_id:project};};`);
 const session=write('session.cjs',`exports.getActiveProjectId=()=> 'owned-project';exports.subscribeToActiveProject=()=>()=>{};`);
 const auth=write('auth.cjs',`exports.ApiError=class ApiError extends Error {};`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
@@ -17,8 +17,10 @@ const entry=write('entry.tsx',`
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {CostDashboard} from '${components}/CostDashboard';
 import {observabilityFixture} from '${path.join(root,'scripts/observability-fixture.mjs').replaceAll('\\','/')}';
-window.fixture={metrics:observabilityFixture(),responses:{rag_assistant_generation:observabilityFixture('rag_assistant_generation'),deterministic_metric_answer:observabilityFixture('deterministic_metric_answer')},projects:[],filters:[],reads:0,inference:0,fail:false};
-createRoot(document.getElementById('root')).render(<CostDashboard/>);
+window.fixture={user:'owner-a',metrics:observabilityFixture(),responses:Object.fromEntries(['rag_assistant_generation','deterministic_metric_answer','diagnostic_generation','semantic_feature_extraction'].map(type=>[type,observabilityFixture(type)])),projects:[],filters:[],reads:0,inference:0,fail:false};
+const root=createRoot(document.getElementById('root'));
+window.fixture.switchAccount=id=>{window.fixture.user=id;root.render(<CostDashboard/>);};
+root.render(<CostDashboard/>);
 `);
 await new Promise((resolve,reject)=>webpack({mode:'development',devtool:false,entry,output:{path:temp,filename:'bundle.js'},resolve:{extensions:['.tsx','.ts','.js','.mjs'],modules:[path.join(root,'node_modules'),'node_modules'],alias:{'@/lib/api':api,'@/lib/app-session':session,'@/lib/auth-transport':auth,'next/navigation':next,'react$':require.resolve('react'),'react-dom/client':require.resolve('react-dom/client'),'react/jsx-runtime':require.resolve('react/jsx-runtime')}},plugins:[new webpack.NormalModuleReplacementPlugin(/^\.\/AccountProvider$/,account)],module:{rules:[{test:/\.tsx?$/,use:loader}]}},(err,stats)=>err||stats.hasErrors()?reject(err??Error(stats.toString())):resolve()));
 function cssFiles(dir){if(!fs.existsSync(dir))return [];return fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?cssFiles(path.join(dir,e.name)):e.name.endsWith('.css')?[path.join(dir,e.name)]:[]);}
@@ -64,6 +66,7 @@ try {
  await page.getByRole('group',{name:'Operation filter'}).getByRole('button',{name:'Metric answers',exact:true}).click();
  await page.waitForFunction(()=>window.fixture.filters.at(-1)==='deterministic_metric_answer');
  await page.locator('.engineering-stat').filter({hasText:'Inference estimate'}).getByText('$0.00',{exact:true}).waitFor();
+ await page.locator('.engineering-stat').filter({hasText:'Mean model latency'}).getByText('Not applicable',{exact:true}).waitFor();
  assert.equal(await page.locator('.obs-latency-table tr').filter({hasText:'Model inference'}).locator('td').last().textContent(),'0');
  assert.equal(await page.locator('.obs-run-inspector').getByText('Deterministic answer',{exact:true}).count(),1);
  await page.getByRole('group',{name:'Operation filter'}).getByRole('button',{name:'All operations',exact:true}).click();
@@ -77,6 +80,11 @@ try {
  await page.getByRole('button').filter({hasText:'RAG assistant'}).last().click();
  assert((await inspector.textContent()).includes('$0.00440590'));
  assert((await inspector.textContent()).includes('Token inference estimate only; actual billed cost unavailable.'));
+ await inspector.getByText('Assistant diagnostics',{exact:true}).click();
+ await inspector.getByText('citation_scope',{exact:true}).waitFor();
+ await inspector.getByText('Part 2 · 2 delivered / 2 requested',{exact:true}).waitFor();
+ await inspector.getByText(/Content 1 · 1 presented \/ 2 eligible/).waitFor();
+ assert.doesNotMatch(await inspector.textContent(),/raw_prompt_marker|private_(prompt|response|transcript)_marker/);
  await page.getByText('Usage & provenance',{exact:true}).click();await inspector.locator('pre').waitFor({state:'visible'});
  await page.getByText('Usage & provenance',{exact:true}).click();
  const reads=await page.evaluate(()=>window.fixture.reads);
@@ -84,6 +92,29 @@ try {
  assert.equal(await page.evaluate(()=>window.fixture.inference),0);
  await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.screenshot({path:path.join(temp,'observability-mobile.png'),fullPage:true});
+ const filter=page.getByRole('group',{name:'Operation filter'});
+ for(const scope of [comparison,accountScope]){
+  await scope.click();
+  await filter.getByRole('button',{name:'LLM checks',exact:true}).click();
+  await page.locator('.obs-operation-list').getByText('LLM availability checks',{exact:true}).waitFor();
+  await filter.getByRole('button',{name:'Semantic analysis',exact:true}).click();
+  await page.getByText(/Semantic generation is retired/).waitFor();
+  await page.locator('.engineering-stat').filter({hasText:'Application operations'}).locator('.stat-value').getByText('0',{exact:true}).waitFor();
+ }
+ await comparison.click();
+ await filter.getByRole('button',{name:'All operations',exact:true}).click();
+ await page.locator('.engineering-stat').filter({hasText:'Application operations'}).locator('.stat-value').getByText('2',{exact:true}).waitFor();
+ await page.evaluate(()=>{
+  const totals=window.fixture.metrics.totals;
+  Object.assign(totals,{estimated_cost_usd:null,priced_subtotal_usd:'0.0179475',cost_status:'partial',
+   verified_pricing_coverage:0,complete_model_calls:0,partial_model_calls:15,unpriced_model_calls:1,model_invocations:16});
+ });
+ await page.getByRole('button',{name:'Refresh telemetry',exact:true}).click();
+ await page.locator('.engineering-stat').filter({hasText:'Partial inference estimate'}).getByText('$0.0179475',{exact:true}).waitFor();
+ const pricing=page.getByRole('region',{name:'Pricing coverage'});
+ await pricing.getByText('0%',{exact:true}).waitFor();
+ await pricing.getByText('Partial estimates',{exact:true}).locator('..').getByText('15',{exact:true}).waitFor();
+ await pricing.getByText('Unpriced model calls',{exact:true}).locator('..').getByText('1',{exact:true}).waitFor();
  await page.evaluate(()=>{window.fixture.metrics.totals.estimated_cost_usd=null;window.fixture.metrics.totals.priced_subtotal_usd='0';window.fixture.metrics.totals.cost_status='unavailable';window.fixture.metrics.totals.pricing_coverage=null;window.fixture.metrics.totals.verified_pricing_coverage=null;});
  await page.getByRole('button',{name:'Refresh telemetry',exact:true}).click();
  await page.locator('.engineering-stat').filter({hasText:'Inference estimate'}).getByText('Unavailable',{exact:true}).waitFor();
@@ -95,6 +126,15 @@ try {
  await page.getByRole('button',{name:'Refresh telemetry',exact:true}).click();await page.getByText('No timing samples recorded.',{exact:true}).waitFor();
  await page.getByText('Select an operation to inspect.',{exact:true}).waitFor();
  assert.equal(await page.locator('.obs-cost-card').count(),0);
+ await page.evaluate(()=>{window.fixture.pauseComparison=true;window.fixture.resumeComparison=null;});
+ await page.getByRole('button',{name:'Refresh telemetry',exact:true}).click();
+ await page.waitForFunction(()=>typeof window.fixture.resumeComparison==='function');
+ await page.evaluate(()=>window.fixture.switchAccount('owner-b'));
+ const operations=page.locator('.engineering-stat').filter({hasText:'Application operations'}).locator('.stat-value');
+ await operations.getByText('7',{exact:true}).waitFor();
+ await page.evaluate(async()=>{window.fixture.resumeComparison();await new Promise(resolve=>requestAnimationFrame(resolve));});
+ assert.equal(await operations.textContent(),'7');
+ assert.equal(await inspector.count(),0);
  assert.equal(await page.evaluate(()=>window.fixture.inference),0);
  assert.deepEqual(errors,[]);
  console.log('PASS: measured latency/sample counts, coverage and activity charts, run selection, precise stored cost, deterministic zero, closed provenance, refresh without inference, mobile width, unknown cost, refresh errors and empty state.');

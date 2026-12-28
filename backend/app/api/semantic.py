@@ -1,5 +1,5 @@
 ﻿from fastapi import APIRouter, HTTPException
-from app.services.semantic_service import get_semantic_analysis, queue_semantic_analysis
+from app.services.semantic_service import get_semantic_analysis
 
 router = APIRouter(prefix='/api/projects/{project_id}/semantic', tags=['Creator Semantic Features'])
 
@@ -19,7 +19,7 @@ def _call(operation, project_id, slot, **kwargs):
 def read_semantic(project_id: str, slot: str):
     return _call(get_semantic_analysis, project_id, slot)
 
-@router.post('/{slot}', status_code=202, description='Explicitly queue optional Gemini analysis; may incur provider charges. No inference occurs in GET.')
+@router.post('/{slot}', status_code=410, description='Retired generation endpoint. GET can read compatible historical snapshots.')
 def queue_semantic(project_id: str, slot: str, allow_inference: bool = False, retry_failed: bool = False, recover_stale: bool = False):
     if not allow_inference:
         raise HTTPException(422, 'Explicit inference authorization is required; creative generation is retired.')
