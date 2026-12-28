@@ -438,9 +438,11 @@ async def stream_chat_answer(
         bind_diagnostics(provider_operation_id=admitted_operation, provider=settings.llm_provider)
         annotate_operation(llm_run_id,telemetry={"provider_operation_id":admitted_operation})
         llm = get_llm(streaming=False, max_retries=0, timeout=setting_value(settings,'llm_timeout_seconds'), max_output_tokens=setting_value(settings,'assistant_max_output_tokens'))
+        thinking_level = setting_value(settings, "assistant_thinking_level")
         generation_metadata = {
             "mode": "gemini_native_json_schema", "schema_version": SCHEMA_VERSION,
             "schema_bytes": provider_schema_bytes(answer_type), "structure": "not_invoked",
+            "thinking_level": thinking_level, "max_output_tokens": llm.max_output_tokens,
         }
         provider_failure = False
         response = None
@@ -466,7 +468,7 @@ async def stream_chat_answer(
 
         from app.services.provider_admission import check_input
         check_input(messages)
-        invoke = prepare_native_assistant(llm, messages, answer_type)
+        invoke = prepare_native_assistant(llm, messages, answer_type, thinking_level=thinking_level)
         llm_started_at = None
         with trace_span(
             "creatorlens.llm",
@@ -520,6 +522,7 @@ async def stream_chat_answer(
                     round((perf_counter() - llm_started_at) * 1000),
                 )
             usage = parse_token_usage(response)
+            generation_metadata["thinking_tokens"] = usage.thinking_tokens
             if langsmith_trace_id is None and llm_trace.trace_id:
                 langsmith_trace_id = llm_trace.trace_id
             llm_trace.set_outputs(
@@ -528,6 +531,7 @@ async def stream_chat_answer(
                     "input_tokens": usage.input_tokens,
                     "output_tokens": usage.output_tokens,
                     "total_tokens": usage.total_tokens,
+                    "thinking_tokens": usage.thinking_tokens,
                 }
             )
         if rag_context.intelligence is not None:

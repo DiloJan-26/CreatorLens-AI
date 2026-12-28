@@ -115,6 +115,7 @@ TARGET_DIRECTIVE = re.compile(
 )
 DISCOURSE_START = re.compile(r"^(?:okay|ok|sure|great|thanks|alright)\s*[,;]\s*", re.I)
 LINKED_REASON = re.compile(r"^why\s+(?:is|are|was|were|does|do|did|would)\s+(?:that|it|this|they)\b", re.I)
+RATIONALE_REQUEST = re.compile(r"^(?:explain|give|show)\s+(?:me\s+)?(?:your|the)\s+(?:reasoning|rationale)[.!?]*$", re.I)
 PARTIAL_INSTRUCTION = re.compile(
     r"^(?:tell|show)\s+(?:(?:me|us)\s+)?if\s+(?:you\s+)?(?:only\s+have|have\s+only)\s+one[.!?]?$", re.I,
 )
@@ -157,7 +158,9 @@ ANALYTICAL_LANGUAGE = re.compile(
 CREATIVE_REQUEST = re.compile(
     r"\b(?:give|show|offer|share)\b.{0,65}\b(?:improvements?|experiments?|(?:better|alternative|different) (?:hook|opening|approach))\b|"
     r"\b(?:recreate|design|build|craft|try|suggest)\b.{0,36}\b(?:better|new|different|another|alternative)\b.{0,26}"
-    r"\b(?:hook|opening|approach|strategy|experiment)\b", re.I,
+    r"\b(?:hook|opening|approach|strategy|experiment)\b|"
+    r"\b(?:give|show|write|draft|craft|propose|include)\b.{0,44}\b(?:example|sample|alternative|original)\b"
+    r".{0,26}\b(?:hook|opening|script|rewrite|caption)\b", re.I,
 )
 GENERAL_DEFINITION = re.compile(r"^(?:what (?:is|are)|define|explain the concept of)\s+", re.I)
 PROJECT_DEFINITION = re.compile(r"\b(?:this|that|the|both|each|our|their|its)\s+(?:\w+\s+){0,2}"
@@ -393,6 +396,7 @@ def _request_parts(message: str) -> tuple[list[str], str | None, str | None]:
             parts.pop(0)
     if len(parts) == 2 and (
         (LINKED_REASON.match(parts[1]) and not (UNSUPPORTED.search(parts[1]) or OUTCOME.search(parts[1])))
+        or RATIONALE_REQUEST.fullmatch(parts[1])
         or (PARTIAL_INSTRUCTION.fullmatch(parts[1]) and (BOTH_PATTERN.search(parts[0]) or COMPARE_PATTERN.search(parts[0])))
     ) and _classify(parts[0].casefold())[0] in {"source", "analysis"}:
         parts = [", and ".join(parts)]

@@ -14,6 +14,8 @@ def model_configuration_error(settings: Any) -> str | None:
         return 'Only the Gemini Developer API provider is supported.'
     if settings.llm_model not in SUPPORTED_GEMINI_MODELS:
         return 'LLM_MODEL must be an exact approved Gemini model ID.'
+    if settings.llm_model == 'gemini-3.8-flash' and getattr(settings, 'assistant_thinking_level', None) == 'minimal':
+        return 'gemini-3.8-flash requires ASSISTANT_THINKING_LEVEL to be low, medium, or high.'
     return None
 
 

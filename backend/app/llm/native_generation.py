@@ -13,7 +13,7 @@ from app.llm.structured_outputs import AnswerSection, MultiPartAnswer, Structure
 from app.services.llm_service import LLMConfigurationError
 
 
-SCHEMA_VERSION = "assistant-native-2.0.0"
+SCHEMA_VERSION = "assistant-native-2.1.0"
 _SCHEMA_ANNOTATIONS = {"title", "default", "minLength", "maxLength"}
 _SAFETY_STOPS = {
     "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MODEL_ARMOR",
@@ -64,7 +64,7 @@ def provider_schema_bytes(answer_type: StructuredAnswerType) -> int:
     return len(json.dumps(provider_schema(answer_type), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def prepare_native_assistant(llm, messages, answer_type: StructuredAnswerType):
+def prepare_native_assistant(llm, messages, answer_type: StructuredAnswerType, *, thinking_level: str = "medium"):
     """Reuse the admitted LangChain client's public SDK transport.
 
     LangChain 4.2.4 converts a zero-candidate reply into an empty AIMessage
@@ -79,6 +79,7 @@ def prepare_native_assistant(llm, messages, answer_type: StructuredAnswerType):
             system_instruction=messages[0].content,
             temperature=llm.temperature,
             max_output_tokens=llm.max_output_tokens,
+            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel(thinking_level.upper())),
             candidate_count=1,
             response_mime_type="application/json",
             response_json_schema=provider_schema(answer_type),

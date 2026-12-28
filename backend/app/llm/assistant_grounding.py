@@ -204,6 +204,12 @@ _FACTUAL_ASSERTION = re.compile(
     r"cures?|treats?|prevents?|reduces?|increases?)\b", re.I,
 )
 _HOOK_RANK = re.compile(r"\b(?:wins?|winner|better|stronger|outperforms?|more effective|superior|more compelling)\b", re.I)
+_RANK_UNCERTAINTY = re.compile(
+    r"\b(?:cannot|can't|can’t|could not|not enough evidence to|insufficient evidence to|"
+    r"no basis to)\s+(?:reliably\s+)?(?:determine|establish|verify|say|conclude|decide|tell|rank)\b",
+    re.I,
+)
+_SPOKEN_OPENING = re.compile(r"\b(?:opens?|begins?|starts?) (?:off )?with\b|\b(?:spoken|first) (?:words|line|sentence)\b", re.I)
 _PROPOSAL = re.compile(
     r"\b(?:could|might|try|consider|experiment|test|suggest|propose|option|instead|"
     r"open with|start with|lead with|use|add|move|replace|show|ask|pair|cut|film|introduce)\b", re.I,
@@ -211,7 +217,8 @@ _PROPOSAL = re.compile(
 _QUOTATION = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
 _RHETORICAL_FUNCTION = re.compile(
     r"\b(?:frames?|emphasiz\w*|intro(?:duces?|duction)|opens?|orient\w*|explain\w*|"
-    r"approachable|accessible|stakes|tangible|teach\w*|walkthrough|foreground\w*|style|structure)\b", re.I,
+    r"approachable|accessible|stakes|tangible|teach\w*|walkthrough|foreground\w*|style|structure|"
+    r"contrast\w*|signal\w*|illustrat\w*|connect\w*|organize\w*|position\w*)\b", re.I,
 )
 _RHETORICAL_CUES = (
     (re.compile(r"\b(?:beginner[- ]friendly|approachable|accessible)\b", re.I),
@@ -295,13 +302,34 @@ def _section_rejection(section, context, operation, catalog):
     if not anchor or not any(anchor in source.text for source in cited):
         return "missing_evidence_anchor"
     if section.kind == "interpretation":
-        if (operation.intent == "hook_analysis" and operation.comparative and _HOOK_RANK.search(section.text)):
+        clauses = re.split(r"[.!?;\n]+|\b(?:but|however|whereas)\b", section.text, flags=re.I)
+        if operation.intent == "hook_analysis" and operation.comparative and any(
+            _HOOK_RANK.search(clause) and not _RANK_UNCERTAINTY.search(clause) for clause in clauses
+        ):
             return "unverified_hook_ranking"
+        if _SPOKEN_OPENING.search(section.text) and any(
+            not any(c.slot == slot and c.source_type in {"opening", "hook", "transcript"}
+                    and c.start_time is not None and c.end_time is not None for c in cited)
+            for slot in named_slots or cited_slots
+        ):
+            return "opening_claim_without_speech"
         if not _supported_interpretation(section, cited, operation, named_slots):
             return "unsupported_interpretation"
     elif _FACTUAL_ASSERTION.search(section.text):
         return "unverified_project_fact_in_suggestion"
     return None
+
+
+def _accept_example(section, operation, context):
+    if not section.example.strip():
+        return True
+    return (
+        section.kind == "suggestion"
+        and _named_slots(section.example, context) <= set(operation.slots)
+        and not _PROJECT_NUMBER.search(_SLOT_LABEL.sub("", section.example))
+        and not _PROJECT_OUTCOME.search(section.example)
+        and not _FACTUAL_ASSERTION.search(section.example)
+    )
 
 
 def _validate_sections(answer, base, context, request, catalog):
@@ -320,6 +348,9 @@ def _validate_sections(answer, base, context, request, catalog):
         if reason:
             reasons[reason] += 1
         else:
+            if not _accept_example(section, op, context):
+                reasons["unsupported_creative_example"] += 1
+                section = section.model_copy(update={"example": ""})
             if section.kind == "suggestion" and len(op.slots) == 1 and not _named_slots(section.text, context):
                 section = section.model_copy(update={"text": f"**Content {op.slots[0][-1]}:** {section.text}"})
             base.sections.append(section)
@@ -367,9 +398,13 @@ def preserve_multi_part_evidence(answer, context, request, citations, *, covered
                 key = " ".join(text.split()).casefold()
                 if not text or key in excerpts:
                     continue
-                answer.sections.append(AnswerSection(
+                section = AnswerSection(
                     operation=index, kind="observation", text=text, citation_labels=[label],
-                ))
+                )
+                section._support_only = operation.action != "source" or (
+                    not operation.first_spoken_line and not EXACT_WORDING.search(operation.text)
+                )
+                answer.sections.append(section)
                 already_used.add(label)
                 excerpts.add(key)
                 missing.remove(c.slot)
@@ -395,6 +430,6 @@ def delivered_citations(answer, citations):
         used.update(c.citation_label for c in citations if c.evidence_id in draft.source_evidence_ids)
     bound = {citation_identity(item) for item in answer.evidence}
     presented = [c for c in citations if citation_identity(c) in bound and (c.score is None or c.citation_label in used)]
-    keys = {citation_identity(source) for source in presented}
-    answer.evidence = [item for item in answer.evidence if citation_identity(item) in keys]
+    by_identity = {citation_identity(item): item for item in answer.evidence}
+    answer.evidence = [by_identity[citation_identity(source)] for source in presented]
     return presented

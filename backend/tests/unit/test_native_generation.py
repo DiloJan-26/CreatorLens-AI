@@ -64,7 +64,8 @@ def wire_reply(text=None, *, finish="STOP", block=None):
     return result
 
 
-async def exchange(*, model, answer_type, reply, status=200, capture=None, messages=MESSAGES, legacy=False):
+async def exchange(*, model, answer_type, reply, status=200, capture=None, messages=MESSAGES, legacy=False,
+                   thinking_level="medium"):
     recorded = [] if capture is None else capture
 
     def handle(request: httpx.Request):
@@ -89,7 +90,7 @@ async def exchange(*, model, answer_type, reply, status=200, capture=None, messa
             if legacy:
                 raw = await llm.ainvoke(messages)
             else:
-                raw = await prepare_native_assistant(llm, messages, answer_type)()
+                raw = await prepare_native_assistant(llm, messages, answer_type, thinking_level=thinking_level)()
     return raw, recorded
 
 
@@ -103,6 +104,7 @@ def test_native_schema_reaches_serialized_transport_for_every_allowed_model(mode
     assert record["path"].endswith(f"/models/{model}:generateContent")
     payload = record["body"]
     generation = payload["generationConfig"]
+    assert generation["thinkingConfig"] == {"thinking_level": "MEDIUM"}
     assert generation["responseMimeType"] == "application/json"
     schema = generation["responseJsonSchema"]
     assert schema == provider_schema(answer_type)
@@ -124,7 +126,21 @@ def test_native_schema_reaches_serialized_transport_for_every_allowed_model(mode
     assert outcome.status == "accepted"
     assert outcome.answer == structured_answer_schema(answer_type).model_validate(PAYLOADS[answer_type])
     assert parse_token_usage(raw).output_tokens == 25
+    assert parse_token_usage(raw).thinking_tokens == 5
     assert parse_token_usage(raw).cached_input_tokens == 10
+
+
+@pytest.mark.parametrize("level", ["minimal", "low", "medium", "high"])
+def test_flash_lite_sends_selected_thinking_level(level):
+    kind = StructuredAnswerType.MULTI_PART
+    reply = wire_reply(json.dumps(PAYLOADS[kind]))
+    del reply["usageMetadata"]["thoughtsTokenCount"]
+    raw, requests = asyncio.run(exchange(
+        model="gemini-3.5-flash-lite", answer_type=kind, reply=reply, thinking_level=level,
+    ))
+    assert len(requests) == 1
+    assert requests[0]["body"]["generationConfig"]["thinkingConfig"] == {"thinking_level": level.upper()}
+    assert parse_token_usage(raw).thinking_tokens is None
 
 
 def test_schema_projection_preserves_nested_model_contract_and_backend_constraints():

@@ -36,7 +36,10 @@ exports.streamChatResponse=async(project,request,events)=>{
  if(window.fixture.streamError){events.onError(new window.FixtureApiError(503,'Provider temporarily unavailable.'));events.onDisposition('failed');return;}
  if(window.fixture.structured)events.onStructuredAnswer({answer:{answer_type:'comparison',objective:'creative_quality',winner:'insufficient_evidence',confidence:0,evidence_status:'source_observations',key_reasons:['The inspected opening includes a series introduction.'],explanation:[{text:'The inspected passage introduces the neuroscience series before the subject discussion.',citation_labels:['opening-source']}],evidence:[{evidence_id:'opening',citation_label:'opening-source',slot:'content_1',platform:'youtube',source_type:'opening',start_time:.089,end_time:4.85,claim:'Authoritative stored evidence for this project/content snapshot.',excerpt:'Welcome to neuroscience. <script>window.injected=true</script> '+('Extended source passage. '.repeat(100))}],recommendations:[],limitations:['The inspected passage does not cover the whole opening.']},prompt:{name:'comparison_answer',version:'2.1.0'},fallback_used:false,warnings:[]});
  events.onToken(request.message.includes('views')?'Content 2 has more recorded views.':('A supported explanation from the available evidence. '.repeat(100)));
- if(window.fixture.multi)events.onToken("\\n\\n## Analysis\\n\\n| Metric | Value |\\n| --- | --- |\\n| Views | 90,328 |\\n\\n-\\n- Keep this useful idea.\\n\\n<script>window.injected=true</script>");
+ if(window.fixture.multi){
+  events.onToken("\\n\\n## Analysis\\n\\nThe opening establishes the series [1].\\n\\n| Metric | Value |\\n| --- | --- |\\n| Views | 90,328 |\\n\\n-\\n- Keep this useful idea.\\n\\n**Example wording**\\n\\nWhy does the same notification feel different on another day?\\n\\n<script>window.injected=true</script>");
+  events.onCitations([{citation_label:'Content 1 · YouTube · transcript · 1.00s-4.85s',slot:'content_1',platform:'youtube',source_type:'transcript',start_time:1,end_time:4.85,text:'Welcome back to the neuroscience series.'}]);
+ }
  events.onDisposition('complete');events.onDone();
 };`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
@@ -143,6 +146,13 @@ try{
  await page.getByRole('listitem').filter({hasText:'Keep this useful idea.'}).waitFor();
  assert.equal(await page.locator('.answer-prose li:empty').count(),0);
  await page.getByRole('cell',{name:'90,328',exact:true}).waitFor();
+ await page.getByText('The opening establishes the series [1].',{exact:true}).waitFor();
+ await page.getByText('Why does the same notification feel different on another day?',{exact:true}).waitFor();
+ const sources=page.locator('.retrieved-citations');
+ assert.equal(await sources.getByText('Welcome back to the neuroscience series.',{exact:true}).isVisible(),false);
+ await sources.getByText('Sources (1)',{exact:true}).click();
+ await sources.getByText('Welcome back to the neuroscience series.',{exact:true}).waitFor();
+ assert.doesNotMatch(await page.locator('.answer-prose').last().innerText(),/YouTube · transcript|1\.00s-4\.85s/);
  assert.equal(await page.evaluate(()=>window.injected),undefined);
  assert.deepEqual(errors,[]);
  console.log('PASS: question-led requests, inline live allowance, separated content cards, viewport fit at five sizes, no initial scrolling, long-reply scrolling, history, zero allowance, pending evidence, safe errors, answer-first structured response, expandable escaped sources, keyboard disclosure and no external requests.');

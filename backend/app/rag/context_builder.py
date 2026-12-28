@@ -329,12 +329,23 @@ def _build_multi_part_context(project_id, question, history, request, intelligen
         passages = [*completed_queries.get(key, []), *passages]
         if opening_comparison:
             from app.services.evidence_window import VERBAL_HOOK_SECONDS
+
+            # Descriptions remain useful as explicitly labeled framing evidence
+            # when verified opening speech is missing for one side.
+            descriptions = [c for c in passages if c.source_type == "description"] if not timed else []
             timed = True
             window = window or VERBAL_HOOK_SECONDS
         if timed:
             passages = [c for c in passages if c.source_type in {"opening", "hook", "transcript"}
                         and c.start_time is not None and c.end_time is not None
                         and 0 <= c.start_time < c.end_time and (window is None or c.end_time <= window)]
+        if opening_comparison:
+            verified_slots = {c.slot for c in passages}
+            missing_slots = set(operation.slots) - verified_slots
+            passages.extend(c for c in descriptions if c.slot in missing_slots)
+            if missing_slots:
+                names = ", ".join(f"Content {slot[-1]}" for slot in sorted(missing_slots))
+                intelligence["limitations"].append(f"Opening speech is unverified for {names}. A description supports framing analysis only.")
         groups[index] = passages
 
     if groups:

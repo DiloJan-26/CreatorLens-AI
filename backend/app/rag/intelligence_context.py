@@ -202,9 +202,16 @@ def compact_prompt_context(context, question, *, request=None):
         summary = context.get("summary") or {}
         contents = (summary.get("intelligence") or {}).get("contents", []) if ready else []
         canonical = canonical_answer(context, question, request.primary.intent, request=request)
+        scoped = set(request.scoped_slots)
         return json.dumps({
             "project_evidence": context["status"],
-            "creators": {item["slot"]: item["creator"] for item in contents},
+            "creators": {item["slot"]: item["creator"] for item in contents if item["slot"] in scoped},
+            "public_video_context": [
+                {"slot": item["slot"], "title": (item.get("title") or "")[:180],
+                 "creator": (item.get("creator") or "")[:120],
+                 "views": item.get("values", {}).get("views"), "likes": item.get("values", {}).get("likes")}
+                for item in contents if item["slot"] in scoped
+            ],
             "verified_facts_rendered_by_server": [
                 fact.model_dump(mode="json", exclude={"evidence", "explanation", "canonical_decision", "limitations"})
                 for fact in canonical.facts
