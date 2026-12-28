@@ -21,6 +21,9 @@ export type CostTotals = {
   inference_events?: number;
   priced_inference_events?: number;
   unpriced_inference_events?: number;
+  complete_model_calls?: number;
+  partial_model_calls?: number;
+  unpriced_model_calls?: number;
   deterministic_operations?: number;
   legacy_invocation_unknown?: number;
   pricing_coverage?: number | null;
@@ -63,7 +66,8 @@ export type LlmRunSummary = {
   deterministic_latency_ms?: number | null;
   telemetry?: {usage?: Record<string, unknown>; content_id?: string; snapshot_id?: string;
     outcome?: string; failure_category?: string; deployment_revision?: string;
-    validation?: {used_fallback: boolean; warning_count: number}} | null;
+    validation?: {used_fallback: boolean; warning_count: number};
+    native_generation?: unknown; answer_routing?: unknown} | null;
   cost_events?: {estimated_cost_usd: NumericValue | null; estimate_details?: {
     status: string; reason?: string; model?: string; policy_version?: string; service_tier?: string;
     components?: Record<string, string>; priced_subtotal_usd?: NumericValue | null;
@@ -78,7 +82,7 @@ export type CostMetricsResponse = {
     reliability?: OperationReliability;
     latencies?: Record<string, {samples: number; mean_ms: number | null; p50_ms: number | null; p95_ms: number | null}>;
     operations?: Record<string, number>;
-    daily?: {date: string; operations: number; model_invocations: number; unpriced_inference_events?: number}[];
+    daily?: {date: string; operations: number; model_invocations: number; partial_model_calls?: number; unpriced_model_calls?: number}[];
     legacy_latency_excluded?: number;
     latency_policy?: string;
   };

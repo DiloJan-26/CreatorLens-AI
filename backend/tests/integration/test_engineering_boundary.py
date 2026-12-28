@@ -168,7 +168,14 @@ def test_cost_reporting_scopes_all_aggregates_to_owned_runtime_rows(boundary, ro
     record(session, b_project, op='diagnostic_generation', latency=30000)
     record(session, project_for(b), op='semantic_feature_extraction')
     record(session, None, op='diagnostic_generation')
-    paid.telemetry = {'outcome': 'validated_answer'}
+    diagnostics = {
+        'native_generation': {'thinking_level': 'medium', 'finish_reason': 'STOP', 'accepted_components': 3,
+                              'rejected_components': 1, 'rejection_reasons': {'citation_scope': 1},
+                              'suggestions': [{'operation': 2, 'requested': 2, 'delivered': 2}]},
+        'answer_routing': {'operations': [{'kind': 'analysis', 'slots': ['content_1'],
+                                           'presented': {'content_1': 1}}]},
+    }
+    paid.telemetry = {'outcome': 'validated_answer', **diagnostics}
     session.get(AppUser, a.user_id).role = role
     session.flush()
 
@@ -186,12 +193,26 @@ def test_cost_reporting_scopes_all_aggregates_to_owned_runtime_rows(boundary, ro
     assert analytics['latencies']['gemini_inference']['mean_ms'] == 9000
     assert analytics['reliability']['outcomes'] == {'validated_answer': 1, 'unknown': 2}
     [day] = analytics['daily']
-    for field in ('total_tokens', 'event_count', 'unpriced_inference_events', 'cost_status', 'pricing_coverage'):
+    for field in ('total_tokens', 'event_count', 'unpriced_inference_events', 'cost_status', 'pricing_coverage',
+                  'complete_model_calls', 'partial_model_calls', 'unpriced_model_calls', 'verified_pricing_coverage'):
         assert day[field] == totals[field]
     assert day['operations'] == 3 and day['model_invocations'] == 2
 
     scoped = client.get('/api/metrics/cost', headers=headers(), params={'project_id': a_paid}).json()
     assert scoped['totals']['total_operations'] == 1 and scoped['runs'][0]['id'] == paid.id
+    assert {name: scoped['runs'][0]['telemetry'][name] for name in diagnostics} == diagnostics
+    for operation, account_count, comparison_count in (
+        ('rag_assistant_generation', 2, 1), ('deterministic_metric_answer', 1, 0),
+        ('diagnostic_generation', 0, 0), ('semantic_feature_extraction', 0, 0),
+    ):
+        for project, expected in ((None, account_count), (a_paid, comparison_count)):
+            params = {'operation_type': operation, **({'project_id': project} if project is not None else {})}
+            filtered = client.get('/api/metrics/cost', headers=headers(), params=params).json()
+            assert filtered['operation_type'] == operation and filtered['project_id'] == project
+            assert filtered['totals']['total_operations'] == expected
+            assert sum(filtered['analytics']['operations'].values()) == expected
+            assert filtered['analytics']['reliability']['recorded_operations'] == expected
+            assert len(filtered['runs']) == (expected if project is not None else 0)
     assert client.get('/api/metrics/cost', headers=headers(), params={'project_id': b_project}).status_code == 404
     other = client.get('/api/metrics/cost', headers=headers('b')).json()
     assert other['totals']['total_operations'] == 2

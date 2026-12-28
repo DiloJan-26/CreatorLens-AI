@@ -126,10 +126,11 @@ class RecommendationAnswer(BaseModel):
 
 class AnswerSection(BaseModel):
     _support_only: bool = PrivateAttr(default=False)
-    operation: int = Field(ge=1)
+    _evidence_fallback: bool = PrivateAttr(default=False)
+    operation: int | None = Field(default=None, ge=1)
     kind: Literal["observation", "interpretation", "suggestion", "background"]
     text: str = Field(min_length=1)
-    anchor: str = ""
+    anchor: str = ""  # Accept historical envelopes. The current provider contract uses citation labels.
     example: str = Field(default="", max_length=1200, description="Original proposed wording for a suggestion.")
     citation_labels: list[str] = Field(default_factory=list)
 

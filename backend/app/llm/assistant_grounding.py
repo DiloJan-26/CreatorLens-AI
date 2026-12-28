@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 import re
 
-from app.llm.grounded_claims import sentiment_uncertainty, supported_bound_metric
+from app.llm.grounded_claims import SENTIMENT, sentiment_uncertainty, supported_bound_metric
 from app.llm.source_claims import (
     DEFAULT_EVIDENCE_CLAIM, TEXT_SOURCES, addresses_requested_component, proposed_draft, source_supports,
 )
@@ -190,41 +190,44 @@ def validate_generated_answer(answer, context, question, intent, citations, *, r
 
 _PROJECT_OUTCOME = re.compile(
     r"\b(?:guarantee[sd]?|proved|proves|causes?|caused|drives?|drove|leads? to|led to|results? in|resulted in|"
+    r"boost(?:ed|s)? (?:retention|engagement|views)|"
     r"audience retention|private analytics|watch time|revenue|conversion rate)\b", re.I,
 )
 _PROJECT_NUMBER = re.compile(r"(?<!\w)\d+(?:[.,:]\d+)*(?!\w)|https?://|\[[^]]+\]\(", re.I)
 _SLOT_LABEL = re.compile(r"\b(?:content|video|clip) ([12])\b", re.I)
+_ORDERED_LIST = re.compile(r"(?m)^\s{0,3}\d{1,9}[.)][ \t]+")
+_LIST_ITEM = re.compile(r"(?m)^[ \t]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+")
 _CREATIVE_ACTIONS = {"suggest", "recommend", "rewrite"}
 _INTERPRETATION_STOPWORDS = {
-    "about", "content", "could", "emphasizes", "frames", "makes", "passage",
-    "source", "suggests", "their", "there", "these", "they", "this", "video", "with", "would",
+    "about", "after", "before", "both", "content", "could", "description", "emphasizes", "first",
+    "frames", "introduction", "makes", "opening", "passage", "second", "source", "suggests",
+    "their", "there", "these", "they", "this", "transcript", "video", "with", "would",
 }
 _FACTUAL_ASSERTION = re.compile(
     r"\b(?:says?|said|stated?|claimed?|quoted?|published|reported|recorded|shows? that|"
-    r"cures?|treats?|prevents?|reduces?|increases?)\b", re.I,
+    r"cures?|prevents?|reduces?|increases?)\b", re.I,
 )
 _HOOK_RANK = re.compile(r"\b(?:wins?|winner|better|stronger|outperforms?|more effective|superior|more compelling)\b", re.I)
 _RANK_UNCERTAINTY = re.compile(
     r"\b(?:cannot|can't|can’t|could not|not enough evidence to|insufficient evidence to|"
-    r"no basis to)\s+(?:reliably\s+)?(?:determine|establish|verify|say|conclude|decide|tell|rank)\b",
+    r"no basis to)\s+(?:(?:reliably|definitively)\s+)?(?:determine|establish|verify|say|conclude|decide|tell|rank)\b"
+    r"(?!\s+(?:why|how)\b)",
     re.I,
 )
-_SPOKEN_OPENING = re.compile(r"\b(?:opens?|begins?|starts?) (?:off )?with\b|\b(?:spoken|first) (?:words|line|sentence)\b", re.I)
-_PROPOSAL = re.compile(
-    r"\b(?:could|might|try|consider|experiment|test|suggest|propose|option|instead|"
-    r"open with|start with|lead with|use|add|move|replace|show|ask|pair|cut|film|introduce)\b", re.I,
+_RANK_SCOPE_END = re.compile(r"[,;.!?\n]|\b(?:and|but|however|whereas|while|yet|because|since|so)\b", re.I)
+_SPOKEN_OPENING = re.compile(
+    r"\b(?:opens?|begins?|starts?) (?:off )?with\b|\b(?:spoken|first) (?:words|line|sentence)\b|"
+    r"\b(?:opening|intro(?:duction)?|hook) (?:has|uses|includes|features|asks|says)\b", re.I,
 )
 _QUOTATION = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
-_RHETORICAL_FUNCTION = re.compile(
-    r"\b(?:frames?|emphasiz\w*|intro(?:duces?|duction)|opens?|orient\w*|explain\w*|"
-    r"approachable|accessible|stakes|tangible|teach\w*|walkthrough|foreground\w*|style|structure|"
-    r"contrast\w*|signal\w*|illustrat\w*|connect\w*|organize\w*|position\w*)\b", re.I,
+_SENTENCE_BREAK = re.compile(
+    r'(?:(?<=[^\d\s][.!?])|(?<=[.!?]["”])|(?<=(?i:content [12])[.!?]))\s+(?=["“*A-Z])'
+    r'|\n[ \t]*\n+|\n(?=[ \t]*(?:[-+*]|\d+[.)])[ \t]+)',
 )
-_RHETORICAL_CUES = (
-    (re.compile(r"\b(?:beginner[- ]friendly|approachable|accessible)\b", re.I),
-     re.compile(r"\b(?:basics|beginners?|introduc(?:e|tion)|walk(?:s|ing)? through|step by step|no prior knowledge)\b", re.I)),
-    (re.compile(r"\b(?:recurring|returning) series\b", re.I),
-     re.compile(r"\b(?:welcome back|another episode|this series|our series)\b", re.I)),
+_CONTRAST_BREAK = re.compile(r"\s+(?:whereas|while|but)\s+|\s*;\s*", re.I)
+_METRIC_COMPARISON = re.compile(
+    r"\b(?:more|fewer|less|higher|lower|better|stronger|outperform\w*)\b.{0,55}"
+    r"\b(?:views|likes|comments|watch time|retention|engagement|revenue)\b", re.I,
 )
 
 
@@ -243,20 +246,96 @@ def _topic_words(text):
             if word not in _INTERPRETATION_STOPWORDS}
 
 
-def _supported_interpretation(section, sources, operation, named_slots):
-    quotes = [match[1] or match[2] for match in _QUOTATION.finditer(section.text)]
+def _formatting_free(text):
+    return _SLOT_LABEL.sub("", _ORDERED_LIST.sub("", text))
+
+
+def _claim_rejection(text, sources, operation):
+    if _PROJECT_NUMBER.search(_formatting_free(text)):
+        return "unverified_number_or_link"
+    if (_PROJECT_OUTCOME.search(text) or _METRIC_COMPARISON.search(text) or SENTIMENT.search(text)):
+        if not sentiment_uncertainty(text):
+            return "unsupported_outcome"
+    assertion_text = text
+    if operation.intent == "hook_analysis" and operation.comparative and _HOOK_RANK.search(text):
+        uncertainty = _RANK_UNCERTAINTY.search(text)
+        if uncertainty is None:
+            return "unverified_hook_ranking"
+        scope_end = _RANK_SCOPE_END.search(text, uncertainty.end())
+        if _HOOK_RANK.search(text, 0, uncertainty.start()) or (
+            scope_end and _HOOK_RANK.search(text, scope_end.end())
+        ):
+            return "unverified_hook_ranking"
+        # "Cannot definitively say" qualifies our conclusion. Any separate source
+        # attribution still needs verification against the original text.
+        assertion_text = text[:uncertainty.start()] + " " + text[uncertainty.end():]
+    if _SPOKEN_OPENING.search(text) and not any(
+        source.source_type in {"opening", "hook", "transcript"}
+        and source.start_time is not None and source.end_time is not None for source in sources
+    ):
+        return "opening_claim_without_speech"
+    quotes = [match[1] or match[2] for match in _QUOTATION.finditer(text)]
     if any(not any(quote in source.text for source in sources) for quote in quotes):
-        return False
-    if _FACTUAL_ASSERTION.search(section.text):
-        return source_supports(section.text, sources, operation.text, operation.slots)
-    anchors = [source for source in sources if section.anchor.strip() in source.text]
-    if len(named_slots) == 1:
-        anchors = [source for source in anchors if source.slot in named_slots]
-    words = _topic_words(section.text)
-    return any((bool(_RHETORICAL_FUNCTION.search(section.text)) and words & _topic_words(source.text))
-               or any(
-        claim.search(section.text) and cue.search(source.text) for claim, cue in _RHETORICAL_CUES
-    ) for source in anchors)
+        return "inexact_quotation"
+    if _FACTUAL_ASSERTION.search(assertion_text):
+        if not source_supports(text, sources, operation.text, operation.slots):
+            return "unsupported_source_claim"
+    return None
+
+
+def _review_interpretation(section, sources, operation, context):
+    """Validate attributions against the source of each clause, then keep supported prose."""
+    kept = []
+    used = set()
+    reasons = Counter()
+    recent_slots = set()
+    for sentence in _SENTENCE_BREAK.split(section.text):
+        clauses = _CONTRAST_BREAK.split(sentence)
+        if len(clauses) < 2 or not all(_named_slots(clause, context) for clause in clauses):
+            clauses = [sentence]
+        reviewed = []
+        for clause in clauses:
+            named = _named_slots(clause, context)
+            if named:
+                recent_slots = named
+            scoped = [source for source in sources if not recent_slots or source.slot in recent_slots]
+            if re.search(r"\bdescription\b", clause, re.I) and not _SPOKEN_OPENING.search(clause):
+                scoped = [source for source in scoped if source.source_type == "description"]
+            scoped_labels = {source.citation_label for source in scoped}
+            reason = _claim_rejection(clause, scoped, operation)
+            if not reason and named:
+                if not named <= set(operation.slots):
+                    reason = "wrong_content_target"
+                elif any(not any(source.slot == slot for source in scoped) for slot in named):
+                    reason = "citation_scope"
+                elif _SPOKEN_OPENING.search(clause) and len(named) > 1 and any(
+                    not any(source.slot == slot and source.start_time is not None and source.source_type != "description"
+                            for source in scoped) for slot in named
+                ):
+                    reason = "opening_claim_without_speech"
+            if reason:
+                reasons[reason] += 1
+                continue
+            # Topic overlap is a relevance floor, not a phrase or exact-anchor contract.
+            # An immediate elaboration can extend a supported claim for the same sources.
+            related = any(_topic_words(clause) & _topic_words(source.text) for source in scoped)
+            elaboration = bool(used & scoped_labels) and not named
+            if not (related or elaboration or scoped and _RANK_UNCERTAINTY.search(clause)):
+                reasons["unsupported_interpretation"] += 1
+                continue
+            reviewed.append(clause)
+            used.update(scoped_labels)
+        if len(reviewed) == len(clauses):
+            kept.append(sentence)
+        elif reviewed:
+            kept.extend(clause.rstrip(" ,;") + ("" if clause.endswith((".", "?", "!")) else ".")
+                        for clause in reviewed)
+    if not kept:
+        return None, reasons
+    text = section.text if not reasons else " ".join(kept)
+    return section.model_copy(update={"text": text, "citation_labels": [
+        label for label in section.citation_labels if label in used
+    ]}), reasons
 
 
 def _section_rejection(section, context, operation, catalog):
@@ -278,15 +357,16 @@ def _section_rejection(section, context, operation, catalog):
         return "exact_quote_required"
     if section.kind == "background" or not (operation.retrieves or operation.action in _CREATIVE_ACTIONS):
         return "section_wrong_operation"
-    if not named_slots <= set(operation.slots):
+    if section.kind != "interpretation" and not named_slots <= set(operation.slots):
         return "wrong_content_target"
     if section.kind != "observation":
-        if _PROJECT_NUMBER.search(_SLOT_LABEL.sub("", section.text)):
+        if section.kind != "interpretation" and _PROJECT_NUMBER.search(_formatting_free(section.text)):
             return "unverified_number_or_link"
-        if _PROJECT_OUTCOME.search(section.text):
+        if section.kind != "interpretation" and (
+            _PROJECT_OUTCOME.search(section.text) or _METRIC_COMPARISON.search(section.text)
+            or SENTIMENT.search(section.text)
+        ):
             return "unsupported_outcome"
-    if section.kind == "suggestion" and not _PROPOSAL.search(section.text):
-        return "unlabeled_proposal"
     if section.kind == "suggestion" and not labels and not anchor:
         if _FACTUAL_ASSERTION.search(section.text):
             return "uncited_project_fact"
@@ -294,28 +374,12 @@ def _section_rejection(section, context, operation, catalog):
     allowed = set(context.get("operation_evidence", {}).get(section.operation, []))
     cited_slots = {source.slot for source in cited}
     if (context["status"] != "ready" or not labels or not labels <= allowed or not labels <= catalog.keys()
-            or not named_slots <= cited_slots or any(source.slot not in operation.slots
+            or section.kind != "interpretation" and not named_slots <= cited_slots or any(source.slot not in operation.slots
                     or source.source_type not in TEXT_SOURCES for source in cited)):
         return "citation_scope"
     if section.kind == "observation":
         return None if all(section.text.strip() in source.text for source in cited) else "inexact_quotation"
-    if not anchor or not any(anchor in source.text for source in cited):
-        return "missing_evidence_anchor"
-    if section.kind == "interpretation":
-        clauses = re.split(r"[.!?;\n]+|\b(?:but|however|whereas)\b", section.text, flags=re.I)
-        if operation.intent == "hook_analysis" and operation.comparative and any(
-            _HOOK_RANK.search(clause) and not _RANK_UNCERTAINTY.search(clause) for clause in clauses
-        ):
-            return "unverified_hook_ranking"
-        if _SPOKEN_OPENING.search(section.text) and any(
-            not any(c.slot == slot and c.source_type in {"opening", "hook", "transcript"}
-                    and c.start_time is not None and c.end_time is not None for c in cited)
-            for slot in named_slots or cited_slots
-        ):
-            return "opening_claim_without_speech"
-        if not _supported_interpretation(section, cited, operation, named_slots):
-            return "unsupported_interpretation"
-    elif _FACTUAL_ASSERTION.search(section.text):
+    if section.kind == "suggestion" and _FACTUAL_ASSERTION.search(section.text):
         return "unverified_project_fact_in_suggestion"
     return None
 
@@ -326,10 +390,64 @@ def _accept_example(section, operation, context):
     return (
         section.kind == "suggestion"
         and _named_slots(section.example, context) <= set(operation.slots)
-        and not _PROJECT_NUMBER.search(_SLOT_LABEL.sub("", section.example))
+        and not _PROJECT_NUMBER.search(_formatting_free(section.example))
         and not _PROJECT_OUTCOME.search(section.example)
+        and not _METRIC_COMPARISON.search(section.example)
         and not _FACTUAL_ASSERTION.search(section.example)
     )
+
+
+def _resolve_section_operation(section, request, context, catalog):
+    if section.operation is not None:
+        return section.operation if section.operation <= len(request.operations) else None
+    sources = [catalog[label] for label in section.citation_labels if label in catalog]
+    slots = _named_slots(section.text, context) | {source.slot for source in sources}
+    allowed = context.get("operation_evidence", {})
+    candidates = []
+    for index, operation in enumerate(request.operations, 1):
+        if section.kind == "background":
+            matches = operation.action == "general"
+        elif section.kind == "suggestion":
+            matches = operation.action in _CREATIVE_ACTIONS or operation.action == "general" and not slots
+        else:
+            matches = operation.retrieves
+        if matches and slots <= set(operation.slots) and all(
+            label in allowed.get(index, ()) for label in section.citation_labels
+        ):
+            candidates.append(index)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def suggestion_coverage(answer, request):
+    delivered = Counter()
+    for section in answer.sections:
+        if section.kind == "suggestion":
+            delivered[section.operation] += max(1, len(_LIST_ITEM.findall(section.text)))
+    return [
+        {"operation": index, "requested": operation.requested_suggestions, "delivered": delivered[index]}
+        for index, operation in enumerate(request.operations, 1) if operation.requested_suggestions
+    ]
+
+
+def _review_suggestion(section, context, operation, catalog):
+    starts = [match.start() for match in _LIST_ITEM.finditer(section.text)]
+    if len(starts) < 2:
+        reason = _section_rejection(section, context, operation, catalog)
+        return (None, Counter({reason: 1})) if reason else (section, Counter())
+    pieces = [section.text[start:end].strip() for start, end in zip(
+        [0, *starts[1:]], [*starts[1:], len(section.text)],
+    )]
+    kept = []
+    reasons = Counter()
+    for piece in pieces:
+        reason = _section_rejection(section.model_copy(update={"text": piece}), context, operation, catalog)
+        if reason:
+            reasons[reason] += 1
+        else:
+            kept.append(piece)
+    if not kept:
+        return None, reasons
+    return section.model_copy(update={"text": "\n".join(kept)}) if reasons else section, reasons
 
 
 def _validate_sections(answer, base, context, request, catalog):
@@ -337,32 +455,58 @@ def _validate_sections(answer, base, context, request, catalog):
     seen = set()
     covered = {}
     for section in answer.sections if isinstance(answer, MultiPartAnswer) else ():
-        if not 1 <= section.operation <= len(request.operations):
+        index = _resolve_section_operation(section, request, context, catalog)
+        if index is None:
             reasons["unknown_operation"] += 1
             continue
-        op = request.operations[section.operation - 1]
+        section = section.model_copy(update={"operation": index})
+        op = request.operations[index - 1]
         key = (section.operation, section.kind, section.text.strip())
         if key in seen:
             continue
-        reason = _section_rejection(section, context, op, catalog)
-        if reason:
-            reasons[reason] += 1
+        if section.kind == "suggestion":
+            section, failures = _review_suggestion(section, context, op, catalog)
+            reasons.update(failures)
+            if section is None:
+                continue
         else:
-            if not _accept_example(section, op, context):
-                reasons["unsupported_creative_example"] += 1
-                section = section.model_copy(update={"example": ""})
-            if section.kind == "suggestion" and len(op.slots) == 1 and not _named_slots(section.text, context):
-                section = section.model_copy(update={"text": f"**Content {op.slots[0][-1]}:** {section.text}"})
-            base.sections.append(section)
-            seen.add(key)
-            if section.kind == "suggestion" and not section.citation_labels:
-                covered.setdefault(section.operation, set()).update(op.slots)
-            else:
-                covered.setdefault(section.operation, set()).update(catalog[label].slot for label in section.citation_labels)
+            reason = _section_rejection(section, context, op, catalog)
+            if reason:
+                reasons[reason] += 1
+                continue
+        if section.kind == "interpretation":
+            section, failures = _review_interpretation(
+                section, [catalog[label] for label in section.citation_labels], op, context,
+            )
+            reasons.update(failures)
+            if section is None:
+                continue
+        if not _accept_example(section, op, context):
+            reasons["unsupported_creative_example"] += 1
+            section = section.model_copy(update={"example": ""})
+        if section.kind == "suggestion" and len(op.slots) == 1 and not _named_slots(section.text, context):
+            separator = "\n\n" if _LIST_ITEM.match(section.text) else " "
+            section = section.model_copy(update={"text": f"**Content {op.slots[0][-1]}:**{separator}{section.text}"})
+        base.sections.append(section)
+        seen.add(key)
+        if section.kind == "suggestion" and not section.citation_labels:
+            covered.setdefault(index, set()).update(op.slots)
+        else:
+            covered.setdefault(index, set()).update(catalog[label].slot for label in section.citation_labels)
     accepted = len(base.sections)
     preserve_multi_part_evidence(base, context, request, list(catalog.values()), covered=covered)
+    incomplete = [row for row in suggestion_coverage(base, request)
+                  if 0 < row["delivered"] < row["requested"]]
+    for row in incomplete:
+        base.limitations.append(
+            f"I could give {row['delivered']} of the {row['requested']} requested suggestions for part {row['operation']}."
+        )
     rejected = sum(reasons.values())
     warnings = ["Some generated components did not match the allowed evidence or request scope."] if rejected else []
+    if incomplete:
+        warnings.append("A requested set of suggestions was incomplete.")
+    if accepted and any(section._evidence_fallback for section in base.sections):
+        warnings.append("Verified source observations were used for a missing analytical component.")
     outcome = "partial" if accepted and (rejected or base.limitations) else "accepted" if accepted else "fallback"
     return GroundingResult(base, warnings, outcome, accepted, rejected, dict(reasons))
 
@@ -387,6 +531,19 @@ def preserve_multi_part_evidence(answer, context, request, citations, *, covered
         kind = "suggestion" if operation.action in _CREATIVE_ACTIONS else "analysis"
         slots = ", ".join(f"Content {slot[-1]}" for slot in sorted(missing))
         has_sources = any(label in by_label for label in context.get("operation_evidence", {}).get(index, []))
+        if operation.comparative and context["status"] == "ready" and operation.action in {"analysis", "source"}:
+            exact = operation.action == "source" and (operation.first_spoken_line or EXACT_WORDING.search(operation.text))
+            sources = [by_label[label] for label in context.get("operation_evidence", {}).get(index, [])
+                       if label in by_label]
+            summary = None if exact else _comparison_fallback(
+                index, sources, missing, opening=operation.intent == "hook_analysis", lead=not covered.get(index),
+            )
+            if summary is not None:
+                position = next((position for position, section in enumerate(answer.sections)
+                                 if section.operation > index), len(answer.sections))
+                answer.sections.insert(position, summary)
+                already_used.update(summary.citation_labels)
+                continue
         gaps.setdefault((kind, slots, has_sources), []).append(index)
         if operation.action in _CREATIVE_ACTIONS:
             continue
@@ -418,6 +575,36 @@ def preserve_multi_part_evidence(answer, context, request, citations, *, covered
     existing = {item.citation_label for item in answer.evidence}
     answer.evidence.extend(evidence_items([c for c in citations if c.citation_label in used - existing]))
     answer.limitations = list(dict.fromkeys(answer.limitations))
+
+
+def _comparison_fallback(index, sources, missing, *, opening, lead):
+    """Explain which source facts can still support a comparison."""
+    lines = []
+    labels = []
+    for slot in sorted(missing):
+        candidates = [source for source in sources if source.slot == slot]
+        spoken = next((source for source in candidates if source.source_type in {"opening", "hook", "transcript"}
+                       and source.start_time is not None and source.end_time is not None), None)
+        source = spoken or next((source for source in candidates if source.source_type == "description"), None)
+        if source is None:
+            continue
+        wording = " ".join(source.text.split())
+        excerpt = re.sub(r"([\\`*_{}\[\]<>~|])", r"\\\1", wording[:144])
+        if len(wording) > 144:
+            excerpt += "…"
+        scope = ("verified opening speech" if opening else "verified spoken passage") if spoken else "description framing"
+        lines.append(f"**Content {slot[-1]} — {scope}:** “{excerpt}”")
+        labels.append(source.citation_label)
+    if not lines:
+        return None
+    if lead:
+        if opening:
+            lines.insert(0, "The available evidence does not establish which hook is better. Here is what can be compared.")
+        else:
+            lines.insert(0, "The evidence supports these source observations about how the videos present their topics.")
+    section = AnswerSection(operation=index, kind="interpretation", text="\n\n".join(lines), citation_labels=labels)
+    section._evidence_fallback = True
+    return section
 
 
 def delivered_citations(answer, citations):

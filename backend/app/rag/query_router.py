@@ -166,6 +166,14 @@ GENERAL_DEFINITION = re.compile(r"^(?:what (?:is|are)|define|explain the concept
 PROJECT_DEFINITION = re.compile(r"\b(?:this|that|the|both|each|our|their|its)\s+(?:\w+\s+){0,2}"
                                 r"(?:videos?|clips?|comparisons?|hooks?|openings?|transcripts?|metrics?)\b",
                                 re.I)
+_COUNT_WORDS = dict(zip(
+    ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"), range(1, 11),
+))
+_REQUESTED_SUGGESTIONS = re.compile(
+    r"\b(?P<count>[1-9][0-9]{0,2}|" + "|".join(_COUNT_WORDS)
+    + r")\s+(?:[a-z-]+\s+){0,2}(?:improvements?|suggestions?|recommendations?|ideas?|hooks?|experiments?)\b",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -191,6 +199,16 @@ class RequestedOperation:
     @property
     def retrieves(self) -> bool:
         return self.action in {"source", "analysis", "performance", "rewrite"}
+
+    @property
+    def requested_suggestions(self) -> int:
+        if self.action not in {"suggest", "recommend", "rewrite"}:
+            return 0
+        match = _REQUESTED_SUGGESTIONS.search(self.text)
+        if not match:
+            return 1
+        count = match["count"].lower()
+        return int(count) if count.isdecimal() else _COUNT_WORDS[count]
 
     @property
     def source_type(self) -> str | None:

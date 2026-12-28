@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.insights import insight_service
-from app.llm.structured_output_service import parse_structured_output
+from app.llm.structured_output_service import parse_structured_output, render_structured_answer
 from app.models.chat import ChatMessage, ChatSession, ChatStreamRequest
 from app.models.rag import RetrieveResponse
 from app.rag import chat_service, context_builder, intelligence_context
@@ -128,7 +128,12 @@ def test_mixed_request_retains_each_operation(current, question, canonical_slot,
     assert fallback.answer.facts == base.facts
     assert {item.citation_label for item in base.evidence} <= {item.citation_label for item in fallback.answer.evidence}
     assert set(base.limitations) <= set(fallback.answer.limitations)
-    assert any("Could not verify an answer to part" in note for note in fallback.answer.limitations)
+    if plan.analytical.comparative and plan.analytical.intent == "hook_analysis":
+        rendered = render_structured_answer(fallback.answer)
+        assert "does not establish which hook is better" in rendered
+        assert "Content 1 — verified opening speech" in rendered and "Content 2 — verified opening speech" in rendered
+    else:
+        assert any("Could not verify an answer to part" in note for note in fallback.answer.limitations)
     if kind == "metric":
         assert {m.slot for fact in base.facts for m in fact.metrics} == canonical_slot
     elif kind == "metric_comparison":

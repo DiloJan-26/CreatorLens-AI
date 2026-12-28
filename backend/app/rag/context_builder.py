@@ -341,6 +341,11 @@ def _build_multi_part_context(project_id, question, history, request, intelligen
                         and 0 <= c.start_time < c.end_time and (window is None or c.end_time <= window)]
         if opening_comparison:
             verified_slots = {c.slot for c in passages}
+            for slot in set(operation.slots) - verified_slots:
+                cue = _first_spoken_citation(project_id, slot, intelligence)
+                if cue and cue.start_time is not None and cue.end_time is not None and cue.end_time <= window:
+                    passages.append(cue)
+                    verified_slots.add(slot)
             missing_slots = set(operation.slots) - verified_slots
             passages.extend(c for c in descriptions if c.slot in missing_slots)
             if missing_slots:
@@ -522,7 +527,11 @@ def _record_coverage(intelligence, request, groups, sources, presented):
                 else:
                     coverage[slot] = "presented"
         operations.append(dict(kind=operation.action, slots=list(operation.slots),
-                               eligible=eligible, presented=shown, coverage=coverage))
+                               eligible=eligible, presented=shown, coverage=coverage,
+                               presented_types={slot: sorted({
+                                   citation.source_type for key, citation in candidates.items()
+                                   if key in available and citation.slot == slot
+                               }) for slot in operation.slots}))
     intelligence["answer_routing"] = dict(
         continuation="resolved" if request.contextual else "clarification" if request.primary.limitation
         and request.history_messages_inspected else "independent",

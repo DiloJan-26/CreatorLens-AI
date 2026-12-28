@@ -1,6 +1,7 @@
 "use client";
 
 import { LlmAvailabilityCheck } from "./AiReasoningStatus";
+import { useAccount } from "./AccountProvider";
 import { EngineeringLockButton } from "./EngineeringAccess";
 import { PageHeading, Icon } from "./ui";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
@@ -18,10 +19,15 @@ import type {
 } from "@/types/cost";
 
 type Scope = "account" | "comparison";
+type DashboardScope = { initialScope?: Scope; initialProjectId?: string };
 
-export function CostDashboard({initialScope = "account", initialProjectId}: {
-  initialScope?: Scope; initialProjectId?: string;
-}) {
+export function CostDashboard(props: DashboardScope) {
+  const { account } = useAccount();
+  if (!account) return null;
+  return <AccountCostDashboard key={account.id} {...props} />;
+}
+
+function AccountCostDashboard({initialScope = "account", initialProjectId}: DashboardScope) {
   const [scope, setScope] = useState<Scope>(initialScope);
   const [comparisonId, setComparisonId] = useState<string | null>(initialProjectId ?? null);
   const projectId = scope === "comparison" ? comparisonId : null;
@@ -43,6 +49,7 @@ export function CostDashboard({initialScope = "account", initialProjectId}: {
       const response = await getCostMetrics(projectId, 50, operationType);
       if (version !== requestVersion.current) return;
       if (response.project_id !== projectId) throw new Error("The telemetry response used a different scope.");
+      if ((response.operation_type ?? null) !== operationType) throw new Error("The telemetry response used a different operation filter.");
       setMetrics(response);
       setSelectedRunId((current) =>
         response.runs.some((run) => run.id === current)
@@ -166,6 +173,9 @@ export function CostDashboard({initialScope = "account", initialProjectId}: {
             clearScope(); setOperationType(value);
           }}>{label}</button>)}
         </div>
+        {operationType === "semantic_feature_extraction" && (
+          <p className="muted text-sm">Historical operations only. Semantic generation is retired. Current Insights use deterministic evidence.</p>
+        )}
         {error ? <ErrorBanner message={error} onRetry={loadMetrics} /> : null}
 
         {isLoading && !metrics ? (
@@ -204,7 +214,9 @@ export function SummaryCards({
   averages: { retrieval: number | null; llm: number | null };
 }) {
   const {cost_status: costStatus, estimated_cost_usd: estimate} = metrics.totals;
-  const knownZero = metrics.totals.model_invocations === 0 && estimate != null && Number(estimate) === 0;
+  const knownZero = metrics.totals.model_invocations === 0 && !!metrics.totals.deterministic_operations
+    && !metrics.totals.legacy_invocation_unknown && estimate != null && Number(estimate) === 0;
+  const noOperations = (metrics.totals.total_operations ?? metrics.totals.event_count) === 0;
   const cards = [
     {
       label: "Application operations",
@@ -219,14 +231,15 @@ export function SummaryCards({
     {
       label: costStatus === "partial" ? "Partial inference estimate" : "Inference estimate",
       value: formatCost(costStatus === "partial" ? metrics.totals.priced_subtotal_usd ?? null : estimate),
-      note: costStatus === "partial" ? "Pricing incomplete" : estimate == null ? "Pricing unavailable"
+      note: noOperations ? "No operations recorded" : costStatus === "partial" ? "Pricing incomplete" : estimate == null ? "Pricing unavailable"
         : knownZero ? "No model calls" : costStatus === "legacy_unverified" ? "Unverified estimate" : "Paid-tier equivalent",
     },
     {
       label: "Mean model latency",
       value:
-        averages.llm === null ? "Unavailable" : formatDuration(averages.llm),
-      note: `${formatInteger(metrics.analytics?.latencies?.gemini_inference?.samples)} inference ${metrics.analytics?.latencies?.gemini_inference?.samples === 1 ? "sample" : "samples"}`,
+        knownZero ? "Not applicable" : averages.llm === null ? "Unavailable" : formatDuration(averages.llm),
+      note: knownZero ? "No model calls" :
+        `${formatInteger(metrics.analytics?.latencies?.gemini_inference?.samples)} inference ${metrics.analytics?.latencies?.gemini_inference?.samples === 1 ? "sample" : "samples"}`,
     },
   ];
 
@@ -268,8 +281,8 @@ export function UsagePanel({ metrics }: { metrics: CostMetricsResponse; averages
       <div className="obs-activity-chart" role="img" aria-label="Daily application operations and model calls">
         {days.map(day => {
           const counts = `${day.operations} operations, ${day.model_invocations} model calls`;
-          const pricing = day.unpriced_inference_events == null ? "" :
-            `, ${day.unpriced_inference_events} events without a complete estimate`;
+          const pricing = day.partial_model_calls == null || day.unpriced_model_calls == null ? "" :
+            `, ${day.partial_model_calls} partial estimates, ${day.unpriced_model_calls} unpriced calls`;
           return <div className="obs-activity-day" key={day.date} title={`${day.date}: ${counts}${pricing}`}>
             <div className="obs-activity-bars">
               <span className="obs-activity-operations" style={{height:`${day.operations / dailyMax * 100}%`}}/>
@@ -348,14 +361,23 @@ export function RunInspection({ run }: { run: LlmRunSummary | null }) {
   if (!run) return <section className="observability-panel"><PanelTitle icon="target" title="Run inspector"/><EmptyState text="Select an operation to inspect."/></section>;
   const sourceEntries = Object.entries(run.source_balance ?? {}).filter(([, value]) => typeof value === "number") as [string, number][];
   const usage = run.telemetry?.usage ?? {};
-  const timings = [["Context",run.context_latency_ms],["Retrieval",run.retrieval_latency_ms],["Model",run.llm_latency_ms],["End-to-end",run.end_to_end_latency_ms]] as const;
+  const noModelCall = run.provider_invocation_count === 0;
+  const timings = [
+    {label: "Context", value: formatDuration(run.context_latency_ms ?? null)},
+    {label: "Retrieval", value: formatDuration(run.retrieval_latency_ms ?? null)},
+    {label: "Model", value: noModelCall ? "Not applicable" : formatDuration(run.llm_latency_ms)},
+    {label: "End-to-end", value: formatDuration(run.end_to_end_latency_ms ?? null)},
+  ];
+  if (run.deterministic_latency_ms != null) {
+    timings.push({label: "Deterministic", value: formatDuration(run.deterministic_latency_ms)});
+  }
   return <section className="observability-panel obs-run-inspector" aria-label="Selected run telemetry">
     <PanelTitle icon="target" title="Run inspector" detail={shortId(run.id)}/>
     <div className="obs-run-heading"><h3>{run.operation_type ? operationLabel(run.operation_type) : friendlyPrompt(run.prompt_name)}</h3><RunState run={run}/></div>
     <div className="obs-run-tags"><span>{run.provider_invocation_count == null ? "Calls not recorded" : `${run.provider_invocation_count} ${run.execution_mode === 'runtime' ? (run.provider_invocation_count === 1 ? 'model call' : 'model calls') : 'invocation markers'}`}</span><span>{run.execution_mode ?? "Mode not recorded"}</span></div>
     <div className="obs-outcome-row"><span className={`obs-badge ${["validated_answer","deterministic_answer","diagnostic_passed"].includes(run.telemetry?.outcome??"")?"obs-positive":"obs-caution"}`}>{outcomeLabel(run.telemetry?.outcome??"unknown")}</span>{run.telemetry?.failure_category&&<span>{friendlyLabel(run.telemetry.failure_category)}</span>}{run.telemetry?.validation&&<span>{run.telemetry.validation.warning_count} validation warnings</span>}</div>
     <dl className="obs-run-identity"><div><dt>Provider</dt><dd>{run.llm_provider}</dd></div><div><dt>Model</dt><dd>{run.llm_model}</dd></div><div><dt>Prompt</dt><dd>{run.prompt_name ?? "Not recorded"}{run.prompt_version ? ` / v${run.prompt_version}` : ""}</dd></div></dl>
-    <div className="obs-run-timings">{timings.map(([name, value]) => <div key={name}><span>{name}</span><strong>{formatDuration(value ?? null)}</strong></div>)}</div>
+    <div className="obs-run-timings">{timings.map(({label, value}) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
     <div className="obs-run-tokens"><span>Input <strong>{formatInteger(run.input_tokens)}</strong></span><span>Output <strong>{formatInteger(run.output_tokens)}</strong></span><span>Retrieved <strong>{formatInteger(run.retrieved_chunk_count)}</strong></span></div>
     <div className="obs-section-heading"><h3>Cost breakdown</h3><span>USD estimate</span></div>
     {run.cost_events?.length ? run.cost_events.map((event, index) => {
@@ -367,21 +389,118 @@ export function RunInspection({ run }: { run: LlmRunSummary | null }) {
         <dl className="obs-cost-components">{Object.entries(estimate?.components ?? {}).map(([name, cost]) => <div key={name}><dt>{({input_cost_usd:"Input",cached_input_cost_usd:"Cached input",output_cost_usd:"Output + thinking"} as Record<string,string>)[name] ?? friendlyLabel(name)}</dt><dd>{formatCost(cost)}</dd></div>)}</dl>
         <div className="obs-cost-meta"><span>{estimate?.service_tier ?? "Tier not recorded"}</span><span title={estimate?.policy_version}>{estimate?.policy_version ?? "Policy not recorded"}</span></div>
         {estimate?.reason && <p className="muted text-sm">{estimate.reason}</p>}
+        {partial && run.input_tokens != null && usage.cached_input_tokens == null && usage.noncached_input_tokens == null
+          && <p className="muted text-sm">Cached and uncached input counts were not reported.</p>}
       </div>;
-    }) : <p className="obs-empty-inline">{run.provider_invocation_count
-      ? "Inference estimate unavailable. No cost event was recorded." : "No stored cost estimate."}</p>}
+    }) : <p className="obs-empty-inline">{run.operation_type === "deterministic_metric_answer" && noModelCall
+      ? "$0.00 inference cost. No model call." : run.provider_invocation_count
+        ? "Inference estimate unavailable. No cost event was recorded." : "No stored cost estimate."}</p>}
     {run.error_code && <p className="obs-run-error" role="status"><Icon name="evidence" size={14}/>{run.error_code}</p>}
     <details className="obs-audit-details"><summary>Usage & provenance</summary>
       <dl className="obs-usage-categories"><div><dt>Deployment</dt><dd>{run.telemetry?.deployment_revision??"Not recorded"}</dd></div></dl>
-      <dl className="obs-usage-categories">{[["Cached input",usage.cached_input_tokens],["Thinking",usage.thinking_tokens],["Provider total",usage.provider_total_tokens]].map(([label,value]) => <div key={String(label)}><dt>{String(label)}</dt><dd>{formatInteger(typeof value === 'number' ? value : null)}</dd></div>)}</dl>
+      <dl className="obs-usage-categories">{[["Cached input",usage.cached_input_tokens],["Noncached input",usage.noncached_input_tokens],["Thinking",usage.thinking_tokens],["Provider total",usage.provider_total_tokens]].map(([label,value]) => <div key={String(label)}><dt>{String(label)}</dt><dd>{formatInteger(typeof value === 'number' ? value : null)}</dd></div>)}</dl>
+      {usage.completeness === "partial" && <p className="obs-empty-inline">Provider usage is incomplete.</p>}
+      {usage.completeness === "unavailable" && <p className="obs-empty-inline">Provider usage is unavailable.</p>}
       <pre>{JSON.stringify({usage: run.telemetry?.usage ?? null, estimates:run.cost_events ?? []},null,2)}</pre>
     </details>
+    <AssistantDiagnostics telemetry={run.telemetry} />
     <details className="obs-audit-details"><summary>Retrieval & trace</summary>
       <div className="obs-source-counts">{sourceEntries.map(([source,count]) => <span key={source}>{friendlyLabel(source)} <strong>{count}</strong></span>)}</div>
       <div className="grid gap-2 sm:grid-cols-2 mt-3"><SignalPill label="Extraction cache" value={run.cache_hit}/><SignalPill label="Embedding reused" value={run.embedding_reused}/></div>
       <div className="grid gap-3 mt-3"><TelemetryValue label="LangSmith trace" value={run.langsmith_trace_id ?? "Not recorded"} plain mono/><TelemetryValue label="Session" value={run.session_id ?? "Not recorded"} plain mono/><TelemetryValue label="Retrieval run" value={run.retrieval_run_id ?? "Not recorded"} plain mono/></div>
     </details>
   </section>;
+}
+
+const GROUNDING_REASONS = [
+  "citation_scope", "exact_quote_required", "general_section_scope", "inexact_quotation",
+  "invalid_section_schema", "opening_claim_without_speech", "section_wrong_operation", "suggestion_wrong_operation",
+  "uncited_project_fact", "unknown_operation", "unsupported_creative_example", "unsupported_interpretation",
+  "unsupported_legacy_component", "unsupported_outcome", "unsupported_source_claim", "unverified_hook_ranking",
+  "unverified_number_or_link", "unverified_project_fact_in_suggestion", "wrong_content_target",
+];
+const ROUTED_OPERATIONS = [
+  "analysis", "availability", "general", "limit", "metric", "metric_comparison", "overview",
+  "performance", "recommend", "rewrite", "source", "suggest",
+];
+const EVIDENCE_STATES = ["presented", "excluded_from_context", "no_eligible_evidence", "source_unavailable", "source_availability_unknown"];
+const EVIDENCE_TYPES = ["description", "hook", "metadata", "opening", "transcript"];
+const FINISH_REASONS = [
+  "STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT",
+  "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "UNEXPECTED_TOOL_CALL",
+  "TOO_MANY_TOOL_CALLS", "MODEL_ARMOR", "FINISH_REASON_UNSPECIFIED", "UNKNOWN",
+];
+
+function diagnosticRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function diagnosticEnum(value: unknown, allowed: readonly string[]): string | null {
+  return typeof value === "string" && allowed.includes(value) ? value : null;
+}
+
+function diagnosticCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function AssistantDiagnostics({ telemetry }: { telemetry: LlmRunSummary["telemetry"] }) {
+  const generation = diagnosticRecord(telemetry?.native_generation);
+  const routing = diagnosticRecord(telemetry?.answer_routing);
+  const reasons = diagnosticRecord(generation.rejection_reasons);
+  const fields = [
+    ["Thinking level", diagnosticEnum(generation.thinking_level, ["minimal", "low", "medium", "high"])],
+    ["Finish reason", diagnosticEnum(generation.finish_reason, FINISH_REASONS)],
+    ["Decoding", diagnosticEnum(generation.structure, ["accepted", "blocked", "empty", "incomplete", "invalid_contract", "invalid_json", "no_response", "not_invoked", "unexpected_response"])],
+    ["Grounding", diagnosticEnum(generation.grounding, ["accepted", "partial", "fallback", "not_run"])],
+    ["Continuation", diagnosticEnum(routing.continuation, ["resolved", "clarification", "independent"])],
+    ["Provider output", typeof generation.provider_output_produced === "boolean" ? (generation.provider_output_produced ? "Yes" : "No") : null],
+    ...([
+      ["Thinking tokens", "thinking_tokens"], ["Output token cap", "max_output_tokens"],
+      ["Decoded components", "decoded_components"], ["Accepted components", "accepted_components"],
+      ["Rejected components", "rejected_components"], ["Rendered components", "rendered_components"],
+      ["Rendered fallback components", "rendered_fallback_components"],
+    ] as const).map(([label, key]) => [label, diagnosticCount(generation[key])]),
+  ].filter(([, value]) => value != null);
+  const rejections = GROUNDING_REASONS.filter(reason => (diagnosticCount(reasons[reason]) ?? 0) > 0);
+  const suggestions = (Array.isArray(generation.suggestions) ? generation.suggestions.slice(0, 24) : [])
+    .map(diagnosticRecord).filter(item => diagnosticCount(item.operation) && diagnosticCount(item.requested) && diagnosticCount(item.delivered) != null);
+  const evidence = (Array.isArray(routing.operations) ? routing.operations.slice(0, 24) : []).flatMap((value, index) => {
+    const operation = diagnosticRecord(value);
+    const kind = diagnosticEnum(operation.kind, ROUTED_OPERATIONS);
+    const coverage = diagnosticRecord(operation.coverage);
+    if (!kind || !Array.isArray(operation.slots)) return [];
+    const slots = ["content_1", "content_2"] as const;
+    const recordedSlots = new Set(operation.slots);
+    return slots.filter(slot => recordedSlots.has(slot) && diagnosticEnum(coverage[slot], EVIDENCE_STATES)).map(slot => {
+      const types = diagnosticRecord(operation.presented_types)[slot];
+      const labels = Array.isArray(types) ? EVIDENCE_TYPES.filter(type => types.includes(type)) : [];
+      return {index: index + 1, kind, slot, status: diagnosticEnum(coverage[slot], EVIDENCE_STATES)!,
+        eligible: diagnosticCount(diagnosticRecord(operation.eligible)[slot]),
+        presented: diagnosticCount(diagnosticRecord(operation.presented)[slot]), labels};
+    });
+  });
+  if (!fields.length && !rejections.length && !suggestions.length && !evidence.length) return null;
+  return <details className="obs-audit-details">
+    <summary>Assistant diagnostics</summary>
+    <dl className="obs-usage-categories">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{typeof value === "number" ? formatInteger(value) : friendlyLabel(String(value))}</dd></div>)}</dl>
+    {rejections.length > 0 && <section className="mt-3">
+      <h4 className="text-sm font-semibold">Grounding rejection codes</h4>
+      <ul className="text-xs">{rejections.map(reason => <li key={reason} className="break-all"><code>{reason}</code> · {formatInteger(diagnosticCount(reasons[reason]))}</li>)}</ul>
+    </section>}
+    {evidence.length > 0 && <section className="mt-3">
+      <h4 className="text-sm font-semibold">Evidence coverage</h4>
+      <ul className="text-xs">{evidence.map(({index, kind, slot, status, eligible, presented, labels}) => <li key={`${index}-${slot}`}>
+        Part {index} · {friendlyLabel(kind)} · {slot === "content_1" ? "Content 1" : "Content 2"} · {formatInteger(presented)} presented / {formatInteger(eligible)} eligible · {friendlyLabel(status)}
+        {labels.length > 0 && ` (${labels.map(friendlyLabel).join(", ")})`}
+      </li>)}</ul>
+    </section>}
+    {suggestions.length > 0 && <section className="mt-3">
+      <h4 className="text-sm font-semibold">Recommendations</h4>
+      <ul className="text-xs">{suggestions.map((item, index) => <li key={index}>
+        Part {diagnosticCount(item.operation)} · {diagnosticCount(item.delivered)} delivered / {diagnosticCount(item.requested)} requested
+      </li>)}</ul>
+    </section>}
+  </details>;
 }
 
 function TelemetryValue({
@@ -626,15 +745,20 @@ function errorMessage(error: unknown): string {
 
 export function OperationCoverage({metrics}: {metrics: CostMetricsResponse}) {
   const totals=metrics.totals;
-  const coverage=totals.pricing_coverage;
+  const coverage=totals.verified_pricing_coverage;
+  const noModelCalls = totals.model_invocations === 0 && !!totals.deterministic_operations && !totals.legacy_invocation_unknown;
   const percent=coverage != null && Number.isFinite(coverage) ? Math.round(coverage*100) : null;
   const latencies=Object.entries(metrics.analytics?.latencies ?? {});
   const maxMean=Math.max(1,...latencies.map(([,value]) => value.mean_ms ?? 0));
   return <div className="obs-health-grid">
     <section className="observability-panel obs-pricing-coverage" aria-label="Pricing coverage">
       <PanelTitle icon="shield" title="Pricing coverage" detail={friendlyLabel(totals.cost_status ?? "Not recorded")}/>
-      <div className="obs-coverage-overview"><div className="obs-coverage-ring" role="img" aria-label={percent == null ? "Pricing coverage not measured" : `${percent}% of inference events have complete estimates`} style={{background:percent == null ? 'var(--surface-muted)' : `conic-gradient(var(--accent) ${Math.max(0,Math.min(100,percent))}%, var(--surface-muted) 0)`}}><div><strong>{percent == null ? "\u2014" : `${percent}%`}</strong><span>{percent == null ? "\u2014" : "Estimated"}</span></div></div>
-      <div className="obs-coverage-counts"><div><span className="obs-key obs-input">Complete estimates</span><strong>{formatInteger(totals.priced_inference_events)}</strong></div><div><span className="obs-key obs-warning">No complete estimate</span><strong>{formatInteger(totals.unpriced_inference_events)}</strong></div><div><span>Verified complete</span><strong>{totals.verified_pricing_coverage == null ? "Not measured" : `${Math.round(totals.verified_pricing_coverage*100)}%`}</strong></div></div></div>
+      <div className="obs-coverage-overview"><div className="obs-coverage-ring" role="img" aria-label={percent == null ? "Pricing coverage not measured" : `${percent}% of recorded model calls have complete estimates`} style={{background:percent == null ? 'var(--surface-muted)' : `conic-gradient(var(--accent) ${Math.max(0,Math.min(100,percent))}%, var(--surface-muted) 0)`}}><div><strong>{percent == null ? "\u2014" : `${percent}%`}</strong><span>{noModelCalls ? "No model calls" : percent == null ? "Not measured" : "Verified complete"}</span></div></div>
+      <div className="obs-coverage-counts">
+        <div><span className="obs-key obs-input">Complete estimates</span><strong>{formatInteger(totals.complete_model_calls)}</strong></div>
+        <div><span className="obs-key obs-warning">Partial estimates</span><strong>{formatInteger(totals.partial_model_calls)}</strong></div>
+        <div><span>Unpriced model calls</span><strong>{formatInteger(totals.unpriced_model_calls)}</strong></div>
+      </div></div>
       <div className="obs-coverage-footer"><div><strong>{formatInteger(totals.deterministic_operations)}</strong><span>Deterministic</span></div><div><strong>{formatInteger(totals.legacy_invocation_unknown)}</strong><span>Unknown calls</span></div><div><strong>{formatInteger(totals.legacy_estimate_events)}</strong><span>Unverified estimates</span></div></div>
     </section>
     <section className="observability-panel obs-latency-panel" aria-label="Latency distributions">

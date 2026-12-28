@@ -80,7 +80,8 @@ class CostRepository:
             _count(LlmRun.provider_invocation_count.is_(None)),
         ).where(scope)
         operations, invocations, deterministic, legacy = self.session.execute(runs).one()
-        costs = self.session.execute(_cost_aggregate(scope)).one()
+        aggregate, _ = _cost_aggregate(scope)
+        costs = self.session.execute(aggregate).one()
         return {
             **_cost_summary(costs), 'total_operations': operations, 'model_invocations': invocations or 0,
             'deterministic_operations': deterministic or 0, 'legacy_invocation_unknown': legacy or 0,
@@ -88,11 +89,11 @@ class CostRepository:
 
     def daily(self, scope):
         # Roll up on the run day even when the cost row arrived later or is missing.
-        created = LlmRun.created_at
+        aggregate, created = _cost_aggregate(scope & runtime_operation())
         if self.session.get_bind().dialect.name == 'postgresql':
             created = func.timezone('UTC', created)
         day = func.date(created).label('day')
-        rows = self.session.execute(_cost_aggregate(scope & runtime_operation()).add_columns(day).group_by(day))
+        rows = self.session.execute(aggregate.add_columns(day).group_by(day))
         for row in rows:
             costs = _cost_summary(row)
             subtotal = costs['priced_subtotal_usd']
@@ -156,33 +157,61 @@ def _count(predicate):
 
 
 def _cost_aggregate(scope):
-    inference = or_(LlmRun.provider_invocation_count > 0,
-                    LlmRun.provider_invocation_count.is_(None) & (LlmRun.llm_provider != 'internal'))
-    priced = inference & CostEvent.estimated_cost_usd.is_not(None)
-    deterministic = (LlmRun.llm_provider == 'internal') & (
-        LlmRun.llm_model == 'deterministic_metric_answer'
-    ) & (LlmRun.provider_invocation_count == 0)
-
-    def tokens(event_count, run_count):
-        # Use run usage when the cost write is missing. A present cost row supplies
-        # its own counts, so historical multi-event runs never add run usage twice.
-        return func.sum(case((CostEvent.id.is_(None), run_count), else_=event_count))
-
-    return select(
-        func.count(CostEvent.id).label('event_count'),
-        tokens(CostEvent.input_tokens, LlmRun.input_tokens).label('input_tokens'),
-        tokens(CostEvent.output_tokens, LlmRun.output_tokens).label('output_tokens'),
-        tokens(CostEvent.total_tokens, LlmRun.total_tokens).label('total_tokens'),
-        func.sum(case((deterministic & CostEvent.id.is_(None), cast(0, Numeric(24, 12))),
-                      else_=exact_cost_expression())).label('estimate'),
-        func.sum(case((inference, exact_cost_expression(subtotal=True)))).label('inference_subtotal'),
-        _count(inference).label('inference_events'),
-        _count(priced).label('priced'),
-        _count(priced & CostEvent.cost_status.is_(None)).label('legacy_prices'),
-        _count(deterministic | ((LlmRun.llm_provider == 'internal') & (CostEvent.estimated_cost_usd == 0))).label('known_zero'),
+    estimate = exact_cost_expression()
+    subtotal = exact_cost_expression(subtotal=True)
+    # Runtime writes one idempotent cost event per inference. Prefer it over
+    # unkeyed records; preserve older event-only history when call count is unknown.
+    rows = select(
+        LlmRun.created_at, LlmRun.provider_invocation_count.label("calls"),
+        LlmRun.llm_provider.label("provider"), LlmRun.llm_model.label("model"),
+        LlmRun.input_tokens.label("run_input"), LlmRun.output_tokens.label("run_output"),
+        LlmRun.total_tokens.label("run_total"),
+        CostEvent.id.label("event_id"), CostEvent.cost_status,
+        CostEvent.input_tokens, CostEvent.output_tokens, CostEvent.total_tokens,
+        estimate.label("estimate"), subtotal.label("subtotal"),
+        func.row_number().over(partition_by=LlmRun.id, order_by=(
+            case((CostEvent.event_key == LlmRun.id + ":inference", 0),
+                 (estimate.is_not(None), 1), (subtotal.is_not(None), 2), else_=3),
+            CostEvent.created_at.desc(), CostEvent.id,
+        )).label("position"),
     ).select_from(LlmRun).outerjoin(CostEvent, (
         CostEvent.llm_run_id == LlmRun.id
-    ) & CostEvent.project_id.is_not_distinct_from(LlmRun.project_id)).where(scope)
+    ) & CostEvent.project_id.is_not_distinct_from(LlmRun.project_id)).where(scope).subquery()
+
+    row = rows.c
+    first = row.position == 1
+    legacy_inference = row.calls.is_(None) & (row.provider != 'internal')
+    known_inference = (row.calls > 0) & (row.position <= row.calls)
+    inference = legacy_inference | known_inference
+    priced = inference & row.estimate.is_not(None)
+    deterministic = (row.provider == 'internal') & (row.model == 'deterministic_metric_answer') & (row.calls == 0)
+    selected = inference | (deterministic & first) | (row.calls.is_(None) & (row.provider == 'internal'))
+
+    def tokens(event_count, run_count):
+        return func.sum(case(
+            (row.calls.is_(None) & row.event_id.is_(None), run_count),
+            (row.calls.is_(None), event_count),
+            ((row.calls > 0) & run_count.is_not(None), case((first, run_count))),
+            (known_inference, event_count),
+        ))
+
+    return select(
+        func.count(row.event_id).label('event_count'),
+        tokens(row.input_tokens, row.run_input).label('input_tokens'),
+        tokens(row.output_tokens, row.run_output).label('output_tokens'),
+        tokens(row.total_tokens, row.run_total).label('total_tokens'),
+        func.sum(case((deterministic & first, cast(0, Numeric(24, 12))),
+                      (selected, row.estimate))).label('estimate'),
+        func.sum(case((inference, row.subtotal))).label('inference_subtotal'),
+        func.sum(case((first & (row.calls > 0), row.calls), (legacy_inference, 1), else_=0)).label('inference_events'),
+        func.sum(case((first & (row.calls > 0), row.calls), else_=0)).label('confirmed_calls'),
+        _count(priced).label('priced'),
+        _count(priced & row.cost_status.is_(None)).label('legacy_prices'),
+        _count(known_inference & priced & (row.cost_status == 'estimated')).label('complete_calls'),
+        _count(known_inference & priced & row.cost_status.is_(None)).label('legacy_priced_calls'),
+        _count(known_inference & (row.cost_status == 'partial') & row.subtotal.is_not(None)).label('partial_calls'),
+        _count((deterministic & first) | (row.calls.is_(None) & (row.provider == 'internal') & (row.estimate == 0))).label('known_zero'),
+    ).select_from(rows), row.created_at
 
 
 def _cost_summary(row):
@@ -190,6 +219,11 @@ def _cost_summary(row):
     known = row.priced or 0
     unknown = inference - known
     legacy = row.legacy_prices or 0
+    calls = row.confirmed_calls or 0
+    complete = row.complete_calls or 0
+    partial = row.partial_calls or 0
+    legacy_calls = row.legacy_priced_calls or 0
+    known_zero = row.known_zero or 0
     subtotal = row.inference_subtotal if inference else row.estimate
     if unknown:
         status = 'partial' if subtotal is not None else 'unavailable'
@@ -199,12 +233,14 @@ def _cost_summary(row):
         status = 'legacy_unverified' if legacy else 'complete'
     return dict(
         event_count=row.event_count,
-        **{name: getattr(row, name) if row.event_count or inference else (getattr(row, name) or 0)
+        **{name: getattr(row, name) if inference or row.event_count and not known_zero else (getattr(row, name) or 0)
            for name in ('input_tokens', 'output_tokens', 'total_tokens')},
         estimated_cost_usd=row.estimate if not unknown else None, priced_subtotal_usd=subtotal,
         inference_events=inference, priced_inference_events=known, unpriced_inference_events=unknown,
-        known_zero_events=row.known_zero or 0, legacy_estimate_events=legacy, cost_status=status,
+        known_zero_events=known_zero, legacy_estimate_events=legacy, cost_status=status,
+        complete_model_calls=complete, partial_model_calls=partial,
+        unpriced_model_calls=calls - complete - partial - legacy_calls,
         pricing_coverage=known / inference if inference else None,
-        verified_pricing_coverage=(known - legacy) / inference if inference else None,
+        verified_pricing_coverage=complete / calls if calls else None,
         actual_billed_cost_usd=None,
     )

@@ -55,7 +55,7 @@ def get_semantic_analysis(project_id, slot):
         unavailable = not any(source['source_type']=='transcript' for source in context['sources'])
         return dict(status='unavailable', snapshot_id=None, input_revision=context['input_revision'],
             cache_hit=False, error_code='EVIDENCE_UNAVAILABLE' if unavailable else None,
-            reason='Validated transcript evidence is unavailable; semantic assessment is not assessable.' if unavailable else 'No compatible semantic snapshot. Explicit queue request required.')
+            reason='Validated transcript evidence is unavailable; semantic assessment is not assessable.' if unavailable else 'No compatible historical snapshot. Semantic generation is retired.')
     result = row['result'] if row['status'] == 'ready' else None
     # Validate persisted evidence again; storage is not a substitute for ownership checks.
     if result:
