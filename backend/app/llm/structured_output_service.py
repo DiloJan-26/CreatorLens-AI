@@ -206,14 +206,15 @@ def _render_multi_part(answer: MultiPartAnswer) -> str:
         lines.append("")
     lines.extend(dict.fromkeys(comparisons))
     reference_numbers = {item.citation_label: index for index, item in enumerate(answer.evidence, 1)}
-    headings = {"interpretation": "Analysis", "suggestion": "Suggested actions",
+    headings = {"interpretation": "Interpretation", "suggestion": "Suggested actions",
                 "background": "General background", "observation": "Verified source excerpts"}
     sections = [section for section in answer.sections if not section._support_only]
     mixed = len({section.kind for section in sections}) > 1
     previous_kind = None
     for section in sections:
         kind = section.kind
-        if kind != previous_kind and (kind == "observation" or mixed and previous_kind):
+        if kind != previous_kind and (kind in {"observation", "interpretation", "suggestion"} and not section._evidence_fallback
+                                      or mixed and previous_kind):
             lines.extend(["", f"## {headings[kind]}"])
         previous_kind = kind
         text = section.text.strip()

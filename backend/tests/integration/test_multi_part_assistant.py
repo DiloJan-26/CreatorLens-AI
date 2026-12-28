@@ -21,6 +21,8 @@ STORY = ("Compare how Reuters and Fireship explain why DeepSeek matters. Identif
          "approach and suggest one improvement for Reuters.")
 REUTERS = "DeepSeek surprised the market with an inexpensive AI model."
 FIRESHIP = "Let's walk through how DeepSeek uses reinforcement learning."
+DOPAMINE_STORY = "Compare the storytelling approaches of both videos and suggest two practical improvements for Content 1."
+DOPAMINE_HOOK = "Is Content 1's hook actually better than Content 2's? Correct me if I am wrong and explain your reasoning."
 
 
 @pytest.fixture
@@ -71,9 +73,11 @@ def assistant(monkeypatch):
     monkeypatch.setattr(provider_admission, "finish", lambda *_, **__: None)
     monkeypatch.setattr(provider_admission, "check_input", lambda *_: None)
 
-    def run(message, model_answer=None):
+    def run(message, model_answer=None, *, provider=None):
         async def fake(messages):
             calls.provider.append(messages)
+            if provider is not None:
+                return await provider(messages, calls.context[-1])
             if model_answer is None:
                 pytest.fail("This request should use authoritative facts without Gemini.")
             return model_answer(calls.context[-1])
@@ -231,17 +235,20 @@ def test_retrieval_failure_keeps_verified_metrics_and_limited_sources(assistant,
                        lambda _: sdk_response("{malformed"))
     assert "90,328" in text and "3.90%" in text
     assert "Some source retrieval was unavailable." in answer["limitations"]
-    assert all(section["kind"] == "observation" for section in answer["sections"])
+    assert "The evidence supports these source observations" in text
+    assert REUTERS in text and FIRESHIP in text
+    assert {citation["slot"] for citation in answer["evidence"] if citation["source_type"] != "metadata"} == {
+        "content_1", "content_2",
+    }
 
 
-def test_dopamine_continuation_and_partial_evidence(assistant):
-    calls, run = assistant
+def dopamine_sources(calls, *, end=5):
     description = "An accessible explanation of dopamine with practical examples and topic-based timecodes."
     opening = "Welcome back to the neuroscience series. Today we explore dopamine pathways."
     from app.models.video import TranscriptSegment
     from app.services.evidence_quality import assess_transcript
 
-    second, _ = evidence(opening, end=5)
+    second, _ = evidence(opening, end=end)
     _, quality = assess_transcript([TranscriptSegment.model_validate(s) for s in second], duration=500,
                                    source="fixture", provenance={"caption_track_language": "en"})
     assert quality["status"] == "partial"
@@ -255,6 +262,11 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
              extraction_status="partial", transcript_evidence=quality, duration_seconds=500),
     ]
     calls.segments.update(content_1=[], content_2=second)
+
+
+def test_dopamine_continuation_and_partial_evidence(assistant):
+    calls, run = assistant
+    dopamine_sources(calls)
 
     def mock_answer(context):
         plan = context._request_plan
@@ -294,9 +306,9 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
         return sdk_response(json.dumps({"sections": sections}))
 
     messages = [
-        "Compare the storytelling approaches of both videos and suggest two practical improvements for Content 1.",
+        DOPAMINE_STORY,
         "Reason it.", "Content 1.", "How can we recreate a better hook?",
-        "Is Content 1's hook actually better than Content 2's? Correct me if I am wrong and explain your reasoning.",
+        DOPAMINE_HOOK,
     ]
     for i, message in enumerate(messages):
         answer, rendered = run(message, mock_answer)
@@ -332,6 +344,145 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
             calls.history.append(ChatMessage(message_id=f"m{j:02}", session_id="s", project_id="p",
                                             role=role, content=content, created_at=f"2026-12-01T00:00:{j:02}Z"))
     assert len(calls.admissions) == len(calls.provider) == 5
+
+
+def _dopamine_labels(context):
+    return [next(c.citation_label for c in context.citations if c.slot == slot and c.source_type == source_type)
+            for slot, source_type in (("content_1", "description"), ("content_2", "opening"))]
+
+
+def test_natural_paraphrase_and_numbered_advice_survive_without_anchors(assistant):
+    calls, run = assistant
+    dopamine_sources(calls)
+
+    def generated(context):
+        return sdk_response(json.dumps({"sections": [
+            {"kind": "interpretation", "text": "Content 1 treats practical examples as an entry point; "
+             "Content 2 gives the series audience a compact lesson on dopamine pathways.",
+             "citation_labels": _dopamine_labels(context)},
+            {"kind": "suggestion", "text": "1. Begin with a concrete everyday choice.\n"
+             "2. Revisit the same choice after the explanation so the lesson closes the loop."},
+        ]}))
+
+    _, text = run(DOPAMINE_STORY, generated)
+    assert "practical examples as an entry point" in text and "compact lesson" in text
+    assert "1. Begin" in text and "2. Revisit" in text
+    metadata = calls.telemetry[-1]["telemetry"]["native_generation"]
+    assert metadata["provider_output_produced"] is True
+    assert metadata["decoded_components"] == metadata["rendered_components"] == 2
+    assert metadata["rejected_components"] == 0
+    assert metadata["suggestions"] == [{"operation": 2, "requested": 2, "delivered": 2}]
+    assert len(calls.provider) == len(calls.admissions) == 1
+
+
+def test_mixed_hook_attributions_keep_supported_parts(assistant):
+    calls, run = assistant
+    dopamine_sources(calls)
+
+    def generated(context):
+        return sdk_response(json.dumps({"sections": [
+            {"kind": "interpretation",
+             "text": "Content 1's description frames dopamine through practical examples. "
+                     "Content 2 opens with a returning series introduction. "
+                     "Content 1's opening says \"Welcome back to the neuroscience series.\" "
+                     "Content 2 says \"This is the first science video ever made.\" "
+                     "This increased retention by 20%. We cannot determine which hook is better.",
+             "citation_labels": _dopamine_labels(context)},
+        ]}))
+
+    answer, text = run(DOPAMINE_HOOK, generated)
+    assert "description frames dopamine" in text and "opens with a returning series" in text
+    assert "cannot determine which hook is better" in text
+    assert "opening says" not in text and "first science video ever made" not in text and "20%" not in text
+    assert {source["slot"] for source in answer["evidence"]} == {"content_1", "content_2"}
+    metadata = calls.telemetry[-1]["telemetry"]["native_generation"]
+    assert metadata["grounding"] == "partial"
+    assert metadata["rejection_reasons"] == {
+        "opening_claim_without_speech": 1, "inexact_quotation": 1, "unverified_number_or_link": 1,
+    }
+    assert metadata["rendered_components"] == 1
+
+
+@pytest.mark.parametrize("separator", [" ", "\n\n"])
+def test_live_hook_conclusion_survives_with_description_observation(assistant, separator):
+    calls, run = assistant
+    dopamine_sources(calls)
+    conclusion = (
+        "You cannot definitively say Content 1's hook is better than Content 2's "
+        "because verified spoken opening evidence is missing for Content 1."
+    )
+    observation = "Content 1's description frames dopamine through practical examples."
+    candidate = separator.join((conclusion, observation))
+
+    def generated(context):
+        return sdk_response(json.dumps({"sections": [{
+            "kind": "interpretation", "text": candidate,
+            "citation_labels": _dopamine_labels(context),
+        }]}))
+
+    answer, rendered = run(DOPAMINE_HOOK, generated)
+    assert candidate in rendered
+    assert {source["slot"] for source in answer["evidence"]} == {"content_1", "content_2"}
+    metadata = calls.telemetry[-1]["telemetry"]["native_generation"]
+    assert metadata["accepted_components"] == metadata["rendered_components"] == 1
+    assert metadata["rejected_components"] == metadata["rendered_fallback_components"] == 0
+
+
+@pytest.mark.parametrize("ranking", [
+    "Content 1's hook is better than Content 2's.",
+    "Content 1's hook is better, even if we cannot definitively say why.",
+    "We cannot reliably determine which hook is better, so Content 2 wins.",
+    "We cannot definitively say why Content 1's hook is better.",
+])
+def test_uncertainty_does_not_exempt_asserted_hook_rankings(assistant, ranking):
+    calls, run = assistant
+    dopamine_sources(calls)
+    observation = "Content 1's description frames dopamine through practical examples."
+
+    def generated(context):
+        return sdk_response(json.dumps({"sections": [{
+            "kind": "interpretation", "text": f"{ranking} {observation}",
+            "citation_labels": _dopamine_labels(context),
+        }]}))
+
+    _, rendered = run(DOPAMINE_HOOK, generated)
+    assert ranking not in rendered
+    assert observation in rendered
+    metadata = calls.telemetry[-1]["telemetry"]["native_generation"]
+    assert metadata["rejection_reasons"] == {"unverified_hook_ranking": 1}
+
+
+@pytest.mark.parametrize("payload,finish", [
+    ('{"sections":[]}', "STOP"), ('{"sections":[', "STOP"), ('{"sections":[]}', "MAX_TOKENS"),
+])
+def test_hook_fallback_compares_verified_speech_and_description(assistant, payload, finish):
+    calls, run = assistant
+    dopamine_sources(calls)
+    _, text = run(DOPAMINE_HOOK, lambda _: sdk_response(payload, finish=finish))
+    assert text.startswith("The available evidence does not establish which hook is better")
+    assert "Content 1 — description framing" in text and "Content 2 — verified opening speech" in text
+    assert "Welcome back to the neuroscience series" in text
+    metadata = calls.telemetry[-1]["telemetry"]["native_generation"]
+    assert metadata["rendered_fallback_components"] == 1
+    assert len(calls.provider) == 1
+
+
+@pytest.mark.parametrize("second,expected_reason", [
+    ("2. A tighter introduction guarantees 20% higher retention.", "unverified_number_or_link"),
+    ("2. Add a visual to Content 2.", "wrong_content_target"),
+    ("2. A tighter introduction drives engagement.", "unsupported_outcome"),
+])
+def test_missing_requested_advice_reported_after_preserving_valid_sibling(assistant, second, expected_reason):
+    calls, run = assistant
+    dopamine_sources(calls)
+    _, text = run(DOPAMINE_STORY, lambda _: sdk_response(json.dumps({"sections": [
+        {"operation": 2, "kind": "suggestion", "text": "1. Start with a concrete example.\n" + second},
+    ]})))
+    assert "Start with a concrete example" in text and second not in text
+    assert "1 of the 2 requested suggestions" in text
+    metadata = calls.telemetry[-1]["telemetry"]["native_generation"]
+    assert metadata["rejection_reasons"] == {expected_reason: 1}
+    assert metadata["suggestions"] == [{"operation": 2, "requested": 2, "delivered": 1}]
 
 
 def test_suggestions_cannot_escape_operation_or_target(assistant):

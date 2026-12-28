@@ -23,7 +23,7 @@ from app.db.session import database_session
 from app.services.llm_observability_service import annotate_operation, intelligence_policy_metadata
 from app.llm.token_usage import TokenUsage, parse_token_usage
 from app.llm.operation_telemetry import outcome_metadata
-from app.llm.assistant_grounding import delivered_citations
+from app.llm.assistant_grounding import delivered_citations, suggestion_coverage
 from app.llm.native_generation import SCHEMA_VERSION, decode_native_answer, prepare_native_assistant, provider_schema_bytes
 from app.llm.tracing import build_trace_metadata, trace_span
 from app.llm.structured_output_service import (
@@ -35,6 +35,7 @@ from app.llm.structured_outputs import (
     ComparisonAnswer,
     EvidenceItem,
     MetricAnswer,
+    MultiPartAnswer,
     RecommendationAnswer,
     StructuredAnswer,
     StructuredAnswerType,
@@ -578,6 +579,13 @@ async def stream_chat_answer(
         generation_metadata["classification"] = operation_outcome
         structured_answer = parsed.answer
         assistant_answer = render_structured_answer(structured_answer)
+        if isinstance(structured_answer, MultiPartAnswer):
+            visible = [section for section in structured_answer.sections if not section._support_only]
+            generation_metadata.update(
+                rendered_components=len(visible) + len(structured_answer.facts),
+                rendered_fallback_components=sum(section._evidence_fallback for section in visible),
+                suggestions=suggestion_coverage(structured_answer, resolved_request)[:24] if resolved_request else [],
+            )
 
         if parsed.used_fallback or parsed.warnings:
             logger.warning(

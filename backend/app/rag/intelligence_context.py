@@ -219,6 +219,7 @@ def compact_prompt_context(context, question, *, request=None):
             "operations": [
                 {"operation": index, "kind": op.action, "question": op.text, "slots": op.slots,
                  "fields": op.fields, "limitation": op.limitation,
+                 **({"requested_suggestions": op.requested_suggestions} if op.requested_suggestions else {}),
                  "citation_labels": context.get("operation_evidence", {}).get(index, [])}
                 for index, op in enumerate(request.operations, start=1)
             ],

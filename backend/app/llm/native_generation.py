@@ -13,7 +13,7 @@ from app.llm.structured_outputs import AnswerSection, MultiPartAnswer, Structure
 from app.services.llm_service import LLMConfigurationError
 
 
-SCHEMA_VERSION = "assistant-native-2.1.0"
+SCHEMA_VERSION = "assistant-native-2.2.0"
 _SCHEMA_ANNOTATIONS = {"title", "default", "minLength", "maxLength"}
 _SAFETY_STOPS = {
     "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MODEL_ARMOR",
@@ -41,6 +41,7 @@ def provider_schema(answer_type: StructuredAnswerType) -> dict:
     """Project the same application model into Gemini's response-schema subset."""
     if answer_type == StructuredAnswerType.MULTI_PART:
         section = AnswerSection.model_json_schema()
+        section["properties"].pop("anchor")
         section["required"].append("citation_labels")
         return _provider_projection({
             "type": "object", "properties": {
@@ -101,6 +102,8 @@ class NativeDecode:
     finish_reason: str | None = None
     block_reason: str | None = None
     invalid_sections: int = 0
+    provider_output_produced: bool = False
+    decoded_components: int | None = None
 
     def telemetry(self) -> dict:
         return {
@@ -110,6 +113,8 @@ class NativeDecode:
             "finish_reason": self.finish_reason,
             "block_reason": self.block_reason,
             "invalid_sections": self.invalid_sections,
+            "provider_output_produced": self.provider_output_produced,
+            "decoded_components": self.decoded_components,
         }
 
 
@@ -128,22 +133,27 @@ def decode_native_answer(raw: types.GenerateContentResponse | None, answer_type:
     block = _enum_value(types.BlockedReason, raw.prompt_feedback.block_reason if raw.prompt_feedback else None)
     candidates = raw.candidates or []
     finish = _enum_value(types.FinishReason, candidates[0].finish_reason if candidates else None)
+    output_produced = any(
+        part.text and not part.thought for candidate in candidates if candidate.content
+        for part in candidate.content.parts or ()
+    )
+    metadata = dict(finish_reason=finish, block_reason=block, provider_output_produced=output_produced)
     if (block and block != "BLOCKED_REASON_UNSPECIFIED") or finish in _SAFETY_STOPS:
-        return NativeDecode("blocked", finish_reason=finish, block_reason=block)
+        return NativeDecode("blocked", **metadata)
     if not candidates:
         return NativeDecode("empty", block_reason=block)
     if finish != "STOP":
-        return NativeDecode("incomplete", finish_reason=finish, block_reason=block)
+        return NativeDecode("incomplete", **metadata)
     if len(candidates) != 1 or raw.function_calls:
-        return NativeDecode("unexpected_response", finish_reason=finish, block_reason=block)
+        return NativeDecode("unexpected_response", **metadata)
     # The SDK decodes response_json_schema responses with json.loads on the
     # entire text. A missing parsed value is never repaired from a substring.
     if raw.parsed is None:
         status = "invalid_json" if (raw.text or "").strip() else "empty"
-        return NativeDecode(status, finish_reason=finish, block_reason=block)
+        return NativeDecode(status, **metadata)
     if answer_type == StructuredAnswerType.MULTI_PART:
         if not isinstance(raw.parsed, dict) or not isinstance(raw.parsed.get("sections"), list):
-            return NativeDecode("invalid_contract", finish_reason=finish, block_reason=block)
+            return NativeDecode("invalid_contract", **metadata)
         sections = []
         rejected = 0
         for item in raw.parsed["sections"]:
@@ -151,11 +161,12 @@ def decode_native_answer(raw: types.GenerateContentResponse | None, answer_type:
                 sections.append(AnswerSection.model_validate(item, strict=True))
             except ValidationError:
                 rejected += 1
-        return NativeDecode("accepted", MultiPartAnswer(sections=sections), finish, block, rejected)
+        return NativeDecode("accepted", MultiPartAnswer(sections=sections), invalid_sections=rejected,
+                            decoded_components=len(sections), **metadata)
     if not isinstance(raw.parsed, dict) or "explanation" not in raw.parsed:
-        return NativeDecode("invalid_contract", finish_reason=finish, block_reason=block)
+        return NativeDecode("invalid_contract", **metadata)
     try:
         answer = structured_answer_schema(answer_type).model_validate(raw.parsed)
     except ValidationError:
-        return NativeDecode("invalid_contract", finish_reason=finish, block_reason=block)
-    return NativeDecode("accepted", answer=answer, finish_reason=finish, block_reason=block)
+        return NativeDecode("invalid_contract", **metadata)
+    return NativeDecode("accepted", answer=answer, decoded_components=len(answer.explanation), **metadata)
