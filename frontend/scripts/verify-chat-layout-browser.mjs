@@ -26,7 +26,7 @@ exports.getProjectIngestionStatus=async()=>({status:window.fixture.indexStatus})
 exports.getProjectEvidenceChunks=async(project_id)=>({project_id,vector_index_status:window.fixture.indexStatus==='READY'?'ready':'pending'});
 exports.getProjectUsage=async()=>{window.fixture.usageReads++;if(window.fixture.usageError)throw new window.FixtureApiError(503,'Prompt allowance unavailable.');return {analysis_state:'completed',assistant_prompt_limit:20,assistant_remaining:window.fixture.remaining};};
 exports.completeAnalysis=async()=>{throw Error('Already completed analysis must not settle again.');};
-exports.getChatHistory=async()=>({session_id:'saved-chat',messages:[{role:'user',content:'Earlier question'},{role:'assistant',content:'Previously saved answer.'}]});
+exports.getChatHistory=async()=>({session_id:'saved-chat',messages:[{role:'user',content:'Earlier question'},{role:'assistant',content:'Previously saved answer.\\n\\n-\\n- Saved useful idea.'}]});
 exports.streamChatResponse=async(project,request,events)=>{
  const replay=window.fixture.requests.some(item=>item.request.submission_id===request.submission_id);
  window.fixture.requests.push({project,request});events.onSession(request.session_id);
@@ -36,7 +36,7 @@ exports.streamChatResponse=async(project,request,events)=>{
  if(window.fixture.streamError){events.onError(new window.FixtureApiError(503,'Provider temporarily unavailable.'));events.onDisposition('failed');return;}
  if(window.fixture.structured)events.onStructuredAnswer({answer:{answer_type:'comparison',objective:'creative_quality',winner:'insufficient_evidence',confidence:0,evidence_status:'source_observations',key_reasons:['The inspected opening includes a series introduction.'],explanation:[{text:'The inspected passage introduces the neuroscience series before the subject discussion.',citation_labels:['opening-source']}],evidence:[{evidence_id:'opening',citation_label:'opening-source',slot:'content_1',platform:'youtube',source_type:'opening',start_time:.089,end_time:4.85,claim:'Authoritative stored evidence for this project/content snapshot.',excerpt:'Welcome to neuroscience. <script>window.injected=true</script> '+('Extended source passage. '.repeat(100))}],recommendations:[],limitations:['The inspected passage does not cover the whole opening.']},prompt:{name:'comparison_answer',version:'2.1.0'},fallback_used:false,warnings:[]});
  events.onToken(request.message.includes('views')?'Content 2 has more recorded views.':('A supported explanation from the available evidence. '.repeat(100)));
- if(window.fixture.multi)events.onToken("\\n\\n## Analysis\\n\\n| Metric | Value |\\n| --- | --- |\\n| Views | 90,328 |\\n\\n<script>window.injected=true</script>");
+ if(window.fixture.multi)events.onToken("\\n\\n## Analysis\\n\\n| Metric | Value |\\n| --- | --- |\\n| Views | 90,328 |\\n\\n-\\n- Keep this useful idea.\\n\\n<script>window.injected=true</script>");
  events.onDisposition('complete');events.onDone();
 };`);
 const components=path.join(root,'src/components').replaceAll('\\','/');
@@ -109,6 +109,8 @@ try{
  assert(await page.locator('.chat-messages').evaluate(el=>el.scrollHeight>el.clientHeight),'Long replies scroll within the conversation');await fits();
  await page.screenshot({path:path.join(temp,'chat-conversation.png'),fullPage:true});
  await ready('?history');await page.getByText('Previously saved answer.',{exact:true}).waitFor();
+ await page.getByRole('listitem').filter({hasText:'Saved useful idea.'}).waitFor();
+ assert.equal(await page.locator('.answer-prose li:empty').count(),0);
  assert.equal(await page.evaluate(()=>window.fixture.requests.length),0);
  await ready('?pending');assert(await page.getByLabel('Ask about this comparison',{exact:true}).isEnabled());await fits();
  await ready('?usageError');await page.getByRole('alert').filter({hasText:'Prompt allowance unavailable.'}).waitFor();
@@ -138,6 +140,8 @@ try{
  await ready('?multi');await page.getByLabel('Ask about this comparison',{exact:true}).fill('Explain the evidence.');
  await page.getByRole('button',{name:'Send question',exact:true}).click();
  await page.getByRole('heading',{name:'Analysis',exact:true}).waitFor();
+ await page.getByRole('listitem').filter({hasText:'Keep this useful idea.'}).waitFor();
+ assert.equal(await page.locator('.answer-prose li:empty').count(),0);
  await page.getByRole('cell',{name:'90,328',exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>window.injected),undefined);
  assert.deepEqual(errors,[]);

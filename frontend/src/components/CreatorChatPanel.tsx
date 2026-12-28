@@ -491,7 +491,7 @@ function AssistantMarkdown({ content }: { content: string }) {
               {children}
             </ol>
           ),
-          li: ({ children }) => <li className="leading-6">{children}</li>,
+          li: ({ children, node }) => node?.children.length ? <li className="leading-6">{children}</li> : null,
           // Bold / italic
           strong: ({ children }) => (
             <strong className="font-semibold text-slate-950">{children}</strong>
@@ -677,7 +677,7 @@ function sourceTypeLabel(sourceType: string): string {
 }
 
 function citationDisplayLabel(label: string): string {
-  return label.replace(/\s-\s/g, " / ");
+  return label.trim().replace(/\s-\s/g, " / ") || "Supporting passage";
 }
 
 function chatHistoryMessage(message: StoredChatMessage): ChatMessage {

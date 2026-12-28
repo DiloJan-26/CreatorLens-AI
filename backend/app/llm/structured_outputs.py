@@ -1,7 +1,8 @@
+import re
 from enum import StrEnum
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 ContentSlot: TypeAlias = Literal["content_1", "content_2"]
@@ -129,6 +130,14 @@ class AnswerSection(BaseModel):
     text: str = Field(min_length=1)
     anchor: str = ""
     citation_labels: list[str] = Field(default_factory=list)
+
+    @field_validator("text")
+    @classmethod
+    def meaningful_text(cls, value: str) -> str:
+        # Leave Markdown intact. Renderers omit empty list nodes, including in saved turns.
+        if not value.strip() or not re.search(r"\w", value):
+            raise ValueError("Empty answer section.")
+        return value.strip()
 
 
 class MultiPartAnswer(BaseModel):

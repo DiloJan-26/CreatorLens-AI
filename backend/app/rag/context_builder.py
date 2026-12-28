@@ -250,10 +250,10 @@ def _build_multi_part_context(project_id, question, history, request, intelligen
     if intelligence["status"] != "ready":
         return _finalize_context(project_id, question, history, request, intelligence, [], [], None, True)
     available = [Citation.model_validate(raw) for raw in intelligence["citations"]]
-    # Canonical metadata is needed only for requested deterministic facts.
+    # Keep canonical metadata for factual operations and comparative source context.
     metric_slots = {slot for op in request.operations if op.fields or op.action in {
         "metric", "metric_comparison", "availability", "overview",
-    } for slot in op.slots}
+    } or op.comparative and op.retrieves for slot in op.slots}
     canonical = [c for c in available if c.slot in metric_slots and c.source_type == "metadata"]
     groups = {}
     completed_queries = {}
@@ -268,6 +268,8 @@ def _build_multi_part_context(project_id, question, history, request, intelligen
             plan = plan_operation(replace(operation, action="source"))
         window = requested_verbal_window(operation.text)
         timed = requires_verbal_timing(operation.text)
+        opening_comparison = (operation.intent == "hook_analysis" and operation.comparative
+                              and not operation.first_spoken_line)
         passages = [
             c for c in available if c.slot in operation.slots and c.source_type != "metadata"
             and (not plan["source_type"] or c.source_type == plan["source_type"])
@@ -325,6 +327,10 @@ def _build_multi_part_context(project_id, question, history, request, intelligen
         elif key not in completed_queries:
             intelligence["limitations"].append("Some source lookups could not start within the shared retrieval time budget.")
         passages = [*completed_queries.get(key, []), *passages]
+        if opening_comparison:
+            from app.services.evidence_window import VERBAL_HOOK_SECONDS
+            timed = True
+            window = window or VERBAL_HOOK_SECONDS
         if timed:
             passages = [c for c in passages if c.source_type in {"opening", "hook", "transcript"}
                         and c.start_time is not None and c.end_time is not None
@@ -426,17 +432,28 @@ def _finalize_context(project_id, question, history, request, intelligence, cano
                 snapshot=intelligence.get("snapshot_fingerprint"),
                 canonical=canonical, retrieved=retrieved, base_bytes=frame.base_bytes, byte_limit=limit,
                 comparative=any(op.comparative for op in request.operations), removed_redundant=identity_removed,
+                operation_sources=operation_sources,
             )
         except EvidenceBudgetError:
             if not request.flexible:
                 raise
             intelligence["limitations"].append("The full question and source context did not fit the generation budget. Available verified facts are shown.")
+            _record_coverage(intelligence, request, operation_sources, sources, canonical)
             result = RagContext(project_id=project_id, intent=intent, intelligence=intelligence,
                                 structured_context=structured, retrieved_context="", citations=canonical)
             result._request_plan = request
             return result
         presented = list(manifest.entries)
         balance = manifest.source_balance
+        if operation_sources is not None:
+            presented_labels = {c.citation_label for c in presented}
+            intelligence["operation_evidence"] = {
+                index: [label for label in labels if label in presented_labels]
+                for index, labels in intelligence["operation_evidence"].items()
+            }
+            structured = compact_prompt_context(intelligence, question, request=request)
+            frame = build_prompt_frame(question, intent, structured, history, request=request,
+                                       intelligence=intelligence, citations=canonical)
         if any(balance.values()) or opening_available or flexible_generation and (general or suggestions):
             messages = frame.messages(manifest.catalog)
             if provider_input_size(messages) > limit:
@@ -450,10 +467,11 @@ def _finalize_context(project_id, question, history, request, intelligence, cano
             **manifest.diagnostics,
             "retrieval_returned": len(response.results) if response else 0,
             "retrieval_returned_slots": sorted({c.slot for c in response.results if c.slot}) if response else [],
-            "provider_message_bytes": manifest.input_bytes if prepared else None,
+            "provider_message_bytes": provider_input_size(prepared.messages) if prepared else None,
             "finalization_ms": (perf_counter() - started) * 1000,
         }
     intelligence["citations"] = [c.model_dump(mode="json") for c in presented]
+    _record_coverage(intelligence, request, operation_sources, sources, presented)
     counts = manifest.source_balance if manifest else dict.fromkeys(("content_1", "content_2"), 0)
     result = RagContext(
         project_id=project_id, intent=intent, intelligence=intelligence, structured_context=structured,
@@ -466,6 +484,39 @@ def _finalize_context(project_id, question, history, request, intelligence, cano
     result._evidence_manifest = manifest
     result._prepared_prompt = prepared
     return result
+
+
+def _record_coverage(intelligence, request, groups, sources, presented):
+    from app.rag.evidence_manifest import citation_identity
+
+    available = {citation_identity(c) for c in presented}
+    operations = []
+    for index, operation in enumerate(request.operations[:24], 1):
+        group = groups.get(index, []) if groups is not None else sources if operation.retrieves else []
+        candidates = {citation_identity(c): c for c in group}
+        eligible, shown, coverage = {}, {}, {}
+        for slot in operation.slots:
+            keys = {key for key, citation in candidates.items() if citation.slot == slot}
+            eligible[slot], shown[slot] = len(keys), len(keys & available)
+            if operation.retrieves or operation.action in {"suggest", "recommend"}:
+                stored = intelligence.get("content_evidence", {}).get(slot, {})
+                quality = stored.get("quality", {}).get("status")
+                source_available = ((operation.source_type != "transcript" and stored.get("description"))
+                                    or (operation.source_type != "description" and quality in {"valid", "partial", "not_assessable"}))
+                if not keys:
+                    coverage[slot] = ("no_eligible_evidence" if source_available else "source_unavailable"
+                                      if quality in {"unavailable", "invalid"} else "source_availability_unknown")
+                elif not shown[slot]:
+                    coverage[slot] = "excluded_from_context"
+                else:
+                    coverage[slot] = "presented"
+        operations.append(dict(kind=operation.action, slots=list(operation.slots),
+                               eligible=eligible, presented=shown, coverage=coverage))
+    intelligence["answer_routing"] = dict(
+        continuation="resolved" if request.contextual else "clarification" if request.primary.limitation
+        and request.history_messages_inspected else "independent",
+        operations=operations,
+    )
 
 
 def _source_balance(results: list[RetrievedChunk]) -> dict[str, int]:

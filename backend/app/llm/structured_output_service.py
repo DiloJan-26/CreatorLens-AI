@@ -27,6 +27,7 @@ class StructuredOutputParseResult(BaseModel):
     grounding_outcome: str | None = None
     accepted_components: int = 0
     rejected_components: int = 0
+    rejection_reasons: dict[str, int] = Field(default_factory=dict)
 
 
 def parse_structured_output(
@@ -107,6 +108,7 @@ def validate_structured_answer(
             answer=result.answer, used_fallback=result.outcome == "fallback", warnings=result.warnings,
             grounding_outcome=result.outcome, accepted_components=result.accepted_components,
             rejected_components=result.rejected_components,
+            rejection_reasons=result.rejection_reasons,
         )
     if citations is None:
         return StructuredOutputParseResult(answer=answer)
@@ -151,11 +153,12 @@ def render_structured_answer(answer: StructuredAnswer) -> str:
             f"## Verdict\n{_winner_label(answer.winner)}",
             f"**Objective:** {answer.objective or 'not specified'}; **Evidence status:** {answer.evidence_status}",
         ]
-        if answer.key_reasons:
+        reasons = [reason for reason in answer.key_reasons if reason.strip()]
+        if reasons:
             lines.extend(["", "## Key reasons"])
             lines.extend(
                 f"{index}. {reason}"
-                for index, reason in enumerate(answer.key_reasons, start=1)
+                for index, reason in enumerate(reasons, start=1)
             )
         if answer.recommendations:
             lines.extend(["", "## Recommendations"])
@@ -172,9 +175,10 @@ def render_structured_answer(answer: StructuredAnswer) -> str:
         lines=explanation+['']+lines
     if isinstance(answer, RecommendationAnswer) and answer.hypothetical_draft:
         lines.extend(["", "## Hypothetical draft (not a measured improvement)", answer.hypothetical_draft.text])
-    if answer.limitations:
+    limitations = [limitation for limitation in answer.limitations if limitation.strip()]
+    if limitations:
         lines.extend(["", "## Limitations"])
-        lines.extend(f"- {limitation}" for limitation in answer.limitations)
+        lines.extend(f"- {limitation}" for limitation in limitations)
 
     return "\n".join(lines).strip()
 
@@ -201,8 +205,8 @@ def _render_multi_part(answer: MultiPartAnswer) -> str:
             lines.append("| " + name.replace("_", " ").capitalize() + " | " + " | ".join(cells) + " |")
         lines.append("")
     lines.extend(dict.fromkeys(comparisons))
-    headings = {"observation": "Verified source excerpts", "interpretation": "Analysis",
-                "suggestion": "Suggested actions", "background": "General background"}
+    headings = {"interpretation": "Analysis", "suggestion": "Suggested actions",
+                "background": "General background", "observation": "Verified source excerpts"}
     for kind, heading in headings.items():
         sections = [section for section in answer.sections if section.kind == kind]
         if sections:
@@ -213,7 +217,9 @@ def _render_multi_part(answer: MultiPartAnswer) -> str:
                     text = "> " + text.replace("\n", "\n> ")
                 references = "; ".join(section.citation_labels)
                 lines.extend(["", f"{text} [{references}]" if references else text])
-    limitations = list(dict.fromkeys([*answer.limitations, *[note for fact in answer.facts for note in fact.limitations]]))
+    limitations = list(dict.fromkeys(note.strip() for note in
+                                    [*answer.limitations, *[note for fact in answer.facts for note in fact.limitations]]
+                                    if note.strip()))
     if limitations:
         lines.extend(["", "## What the evidence supports", *[f"- {note}" for note in limitations]])
     return "\n".join(lines).strip() or "The requested information could not be verified."

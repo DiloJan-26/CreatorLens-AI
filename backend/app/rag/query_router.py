@@ -144,6 +144,25 @@ RECOMMEND = re.compile(
     r"|^what should\b.{0,32}\b(?:improve|change|test)\b|\b(?:recommendations?|suggestions?|improvement ideas?|what to test|test next)\b"
 )
 REWRITE = re.compile(r"^(?:please\s+|can you\s+|could you\s+)?(?:rewrite|rephrase|draft|write|revise)\b|\b(?:suggest a better|give me a new) (?:opening|hook|caption)\b")
+EXACT_WORDING = re.compile(
+    r"\b(?:quote|verbatim|exact (?:words?|wording|line|phrase|sentence)|word for word)\b|"
+    r"\b(?:what|which)\b.{0,65}\b(?:says?|said|mention(?:s|ed)?|words|wording)\b|"
+    r"\b(?:does|did|do)\b.{0,65}\b(?:say|mention|ask|state)\b", re.I,
+)
+ANALYTICAL_LANGUAGE = re.compile(
+    r"\b(?:story(?:telling)?|narrative|framing|communication style|interpret\w*|implications|"
+    r"teaching style|approach(?:es)?)\b|"
+    r"\b(?:compare|contrast)\b.{0,80}\b(?:explain|present|tell|introduce|teach|structure|strengths?|weaknesses?)\b", re.I,
+)
+CREATIVE_REQUEST = re.compile(
+    r"\b(?:give|show|offer|share)\b.{0,65}\b(?:improvements?|experiments?|(?:better|alternative|different) (?:hook|opening|approach))\b|"
+    r"\b(?:recreate|design|build|craft|try|suggest)\b.{0,36}\b(?:better|new|different|another|alternative)\b.{0,26}"
+    r"\b(?:hook|opening|approach|strategy|experiment)\b", re.I,
+)
+GENERAL_DEFINITION = re.compile(r"^(?:what (?:is|are)|define|explain the concept of)\s+", re.I)
+PROJECT_DEFINITION = re.compile(r"\b(?:this|that|the|both|each|our|their|its)\s+(?:\w+\s+){0,2}"
+                                r"(?:videos?|clips?|comparisons?|hooks?|openings?|transcripts?|metrics?)\b",
+                                re.I)
 
 
 @dataclass(frozen=True)
@@ -168,7 +187,7 @@ class RequestedOperation:
 
     @property
     def retrieves(self) -> bool:
-        return self.action in {"source", "performance", "rewrite"}
+        return self.action in {"source", "analysis", "performance", "rewrite"}
 
     @property
     def source_type(self) -> str | None:
@@ -215,7 +234,7 @@ class ResolvedRequest:
     def flexible(self) -> bool:
         substantive = [op for op in self.operations if op.action != "limit"]
         return (len(substantive) > 1
-                or any(op.action in {"general", "suggest"}
+                or any(op.action in {"general", "suggest", "analysis"}
                        or len(op.fields) > 1 and op.action == "metric_comparison"
                        or op.action == "source" and re.search(
                            r"\b(?:storytelling|framing|communication style|interpret|implications)\b", op.text, re.I,
@@ -284,6 +303,17 @@ def _classify(text: str) -> tuple[str, QuestionIntent, tuple[str, ...], bool, st
     attributed = bool(source and (not source[1] or source[1].strip() not in {"you", "i", "we"}))
     fields = tuple(dict.fromkeys(match.lastgroup for match in METRIC_TERMS.finditer(text)))
     comparison = bool(COMPARE_PATTERN.search(text) or fields and DESCRIPTIVE_GAP.search(text))
+    literal = FIRST_SPOKEN.search(text) or EXACT_WORDING.search(text)
+    if (not fields and not literal and not comparison and GENERAL_DEFINITION.match(text)
+            and not REFERENCE_PENDING.search(text)
+            and not SLOT_PATTERN.search(text) and not PROJECT_DEFINITION.search(text)
+            and not re.search(r"\b(?:metric|analytics)\b", text)):
+        return "general", "general", (), False, None
+    if not literal and CREATIVE_REQUEST.search(text) and not UNSUPPORTED.search(text) and not CAUSAL.search(text):
+        return "recommend", "improvement_suggestions", (), False, None
+    if (not literal and not fields and not UNSUPPORTED.search(text) and not CAUSAL.search(text)
+            and (ANALYTICAL_LANGUAGE.search(text) or HOOK.search(text) and re.search(r"\b(?:better|stronger|weaker)\b", text))):
+        return "analysis", "hook_analysis" if HOOK.search(text) else "content_summary", (), comparison or bool(re.search(r"\bthan\b", text)), None
     if (attributed or SOURCE_REQUEST.search(text) or re.search(r"\bwhat (?:it|they) (?:says?|shows?|explains?)\b", text)) and not (
         AVAILABILITY.search(text) and re.search(r"^(?:is|are|has|do we have)\b", text)
     ):
@@ -364,7 +394,7 @@ def _request_parts(message: str) -> tuple[list[str], str | None, str | None]:
     if len(parts) == 2 and (
         (LINKED_REASON.match(parts[1]) and not (UNSUPPORTED.search(parts[1]) or OUTCOME.search(parts[1])))
         or (PARTIAL_INSTRUCTION.fullmatch(parts[1]) and (BOTH_PATTERN.search(parts[0]) or COMPARE_PATTERN.search(parts[0])))
-    ) and _classify(parts[0].casefold())[0] == "source":
+    ) and _classify(parts[0].casefold())[0] in {"source", "analysis"}:
         parts = [", and ".join(parts)]
     return parts, target, source_kind
 
@@ -435,7 +465,7 @@ def resolve_request(
         if not explicit and not compare and not local_general_reference and REFERENCE_PENDING.search(scope_text):
             operations.append(_limitation(part, REFERENCE_CLARIFICATION))
             continue
-        compare = len(slots) == 2 and (compare or explicit and action in {"source", "performance"})
+        compare = len(slots) == 2 and (compare or explicit and action in {"source", "analysis", "performance"})
         if action == "metric_comparison" and not compare:
             action = "metric" if fields else "overview"
         operations.append(RequestedOperation(
@@ -479,7 +509,7 @@ def bind_descriptive_targets(request, contents, source_evidence):
         if operation.action == "general":
             operation = replace(operation, slots=())
         match = DESCRIPTIVE_TARGET.search(operation.text) if not operation.explicit and not operation.comparative else None
-        if not match or operation.action not in {"metric", "availability", "source", "performance"}:
+        if not match or operation.action not in {"metric", "availability", "source", "analysis", "performance"}:
             operations.append(operation)
             continue
         words = _identity_words(match[1])
