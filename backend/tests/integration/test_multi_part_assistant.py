@@ -151,9 +151,28 @@ def test_general_knowledge_uses_one_generation_without_project_citations(assista
     answer, text = run(message, lambda _: sdk_response(json.dumps({"sections": [
         {"operation": 1, "kind": "background", "text": reply},
     ]})))
-    assert reply in text and "General background" in text
+    assert text == reply
     assert len(calls.provider) == len(calls.admissions) == 1
     assert not calls.retrieval and not answer["evidence"]
+
+
+def test_effective_thinking_telemetry_includes_reported_count(assistant):
+    calls, run = assistant
+
+    def generate(_):
+        response = sdk_response(json.dumps({"sections": [
+            {"operation": 1, "kind": "background", "text": "A story organizes events into a meaningful sequence."},
+        ]}), usage={"input_tokens": 40, "output_tokens": 20, "total_tokens": 67})
+        response.usage_metadata.thoughts_token_count = 7
+        return response
+
+    _, rendered = run("What is storytelling?", generate)
+    assert rendered.startswith("A story organizes events")
+    telemetry = calls.telemetry[-1]["telemetry"]["native_generation"]
+    assert (telemetry["thinking_level"], telemetry["thinking_tokens"], telemetry["max_output_tokens"]) == (
+        "medium", 7, 4096,
+    )
+    assert len(calls.provider) == len(calls.admissions) == 1
 
 
 @pytest.mark.parametrize("finish", ["STOP", "MAX_TOKENS"])
@@ -228,8 +247,10 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
     assert quality["status"] == "partial"
     calls.project["content_items"] = [
         item(url="https://www.youtube.com/watch?v=jFw2EqdkzdQ", description=description,
+             title="Role of Dopamine in the Brain", creator="Dr. Paulien Moyaert", views=35198, likes=491,
              extraction_status="partial", transcript_evidence={"status": "unavailable"}, duration_seconds=150),
         item("content_2", url="https://www.youtube.com/watch?v=Wa8_nLwQIpg",
+             title="2-Minute Neuroscience: Dopamine", creator="Neuroscientifically Challenged", views=1549549, likes=18963,
              description="A technical explanation of receptor pathways.",
              extraction_status="partial", transcript_evidence=quality, duration_seconds=500),
     ]
@@ -241,8 +262,10 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
         for i, op in enumerate(plan.operations, 1):
             if op.action == "analysis":
                 for slot, sentence in (
-                    ("content_1", "Content 1's description uses practical examples to make dopamine approachable."),
-                    ("content_2", "Content 2 opens with a returning series introduction to orient the viewer."),
+                    ("content_1", "Content 1's description uses practical examples to make dopamine approachable. "
+                     "The topic-based timecodes also suggest a lesson people can revisit for particular questions."),
+                    ("content_2", "Content 2 opens with a returning series introduction to orient the viewer. "
+                     "Naming dopamine pathways immediately gives the episode a narrow technical focus."),
                 ):
                     relevant = [c for c in context.citations if c.slot == slot and
                                 c.citation_label in context.intelligence["operation_evidence"].get(i, [])]
@@ -252,11 +275,20 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
                         sections.append(dict(operation=i, kind="interpretation", text=sentence, anchor=selected.text,
                                              citation_labels=[selected.citation_label]))
             if op.action == "suggest":
-                sections.extend(dict(operation=i, kind="suggestion", text=text, citation_labels=[]) for text in (
-                    "Open with a relatable everyday choice before explaining dopamine.",
-                    "Try a visual example alongside the first definition.",
-                ))
+                sections.extend([
+                    dict(operation=i, kind="suggestion",
+                         text="Open with a relatable everyday choice before explaining dopamine. Then return to that "
+                              "choice after the definition so it forms a narrative thread.",
+                         example="Why does the same notification feel impossible to ignore one day and easy to dismiss the next?",
+                         citation_labels=[]),
+                    dict(operation=i, kind="suggestion",
+                         text="Try a visual example alongside the first definition. Show a cue and a choice side by side, "
+                              "and revisit the same visual when explaining the mechanism.", citation_labels=[]),
+                ])
             if op.comparative and op.intent == "hook_analysis":
+                qualifier = next(section for section in sections
+                                 if section["operation"] == i and section["text"].startswith("Content 2 opens"))
+                qualifier["text"] += " We cannot determine which hook is better."
                 sections.append(_section(context, operation=i, slot="content_2",
                                          text="Content 2 has the better hook because its series introduction is stronger."))
         return sdk_response(json.dumps({"sections": sections}))
@@ -264,7 +296,7 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
     messages = [
         "Compare the storytelling approaches of both videos and suggest two practical improvements for Content 1.",
         "Reason it.", "Content 1.", "How can we recreate a better hook?",
-        "Is Content 1's hook actually better than Content 2's? Correct me if I am wrong.",
+        "Is Content 1's hook actually better than Content 2's? Correct me if I am wrong and explain your reasoning.",
     ]
     for i, message in enumerate(messages):
         answer, rendered = run(message, mock_answer)
@@ -273,14 +305,27 @@ def test_dopamine_continuation_and_partial_evidence(assistant):
         if i < 2:
             assert "approachable" in rendered and "orient the viewer" in rendered
             assert {row["slot"] for row in answer["evidence"]} == {"content_1", "content_2"}
+        if i == 0:
+            assert len(rendered.split()) >= 100
+            assert "[1]" in rendered and "[2]" in rendered
+            prompt = calls.provider[-1][1].content
+            assert all(f'"{metric}": {value}' in prompt for metric, value in (
+                ("views", 35198), ("likes", 491), ("views", 1549549), ("likes", 18963),
+            ))
         if i in {2, 3}:
             assert plan.scoped_slots == ("content_1",)
         if i < 4:
             assert rendered.count("**Content 1:**") == 2
             assert "everyday choice" in rendered and "visual example" in rendered
-        else:
+        if i == 3:
+            assert "**Example wording**" in rendered and "same notification feel impossible to ignore" in rendered
+            assert all(c["citation_label"] not in rendered for c in answer["evidence"])
+        if i == 4:
             assert "better hook because" not in rendered
-            assert any("Content 1" in note for note in answer["limitations"])
+            assert "We cannot determine which hook is better" in rendered and "description uses practical examples" in rendered
+            assert {row["slot"] for row in answer["evidence"]} == {"content_1", "content_2"}
+            assert any("Opening speech is unverified for Content 1" in note for note in answer["limitations"])
+            assert len(plan.operations) == 1
             assert calls.telemetry[-1]["telemetry"]["native_generation"]["rejection_reasons"]["unverified_hook_ranking"] == 1
         for role, content in (("user", message), ("assistant", rendered)):
             j = len(calls.history)
@@ -300,7 +345,8 @@ def test_suggestions_cannot_escape_operation_or_target(assistant):
             {"operation": target, "kind": "suggestion", "text": "Try a shorter intro for Content 2.", "citation_labels": []},
             _section(context, operation=1, slot="content_1", text="The narrative is a beachside travel guide."),
             {"operation": target, "kind": "suggestion", "text": "Try an opening that guarantees 20% growth.", "citation_labels": []},
-            {"operation": target, "kind": "suggestion", "text": "Try an analogy before the explanation.", "citation_labels": []},
+            {"operation": target, "kind": "suggestion", "text": "Try an analogy before the explanation.",
+             "example": "Content 2 guarantees 20% growth.", "citation_labels": []},
         ]}))
 
     _, text = run(STORY, generated)
@@ -308,5 +354,5 @@ def test_suggestions_cannot_escape_operation_or_target(assistant):
     assert not any(value in text for value in ("shorter intro", "beachside", "20% growth", "Fireship could open"))
     assert calls.telemetry[-1]["telemetry"]["native_generation"]["rejection_reasons"] == {
         "suggestion_wrong_operation": 1, "wrong_content_target": 1, "unsupported_interpretation": 1,
-        "unverified_number_or_link": 1,
+        "unverified_number_or_link": 1, "unsupported_creative_example": 1,
     }

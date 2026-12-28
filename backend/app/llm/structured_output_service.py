@@ -205,18 +205,25 @@ def _render_multi_part(answer: MultiPartAnswer) -> str:
             lines.append("| " + name.replace("_", " ").capitalize() + " | " + " | ".join(cells) + " |")
         lines.append("")
     lines.extend(dict.fromkeys(comparisons))
+    reference_numbers = {item.citation_label: index for index, item in enumerate(answer.evidence, 1)}
     headings = {"interpretation": "Analysis", "suggestion": "Suggested actions",
                 "background": "General background", "observation": "Verified source excerpts"}
-    for kind, heading in headings.items():
-        sections = [section for section in answer.sections if section.kind == kind]
-        if sections:
-            lines.extend(["", f"## {heading}"])
-            for section in sections:
-                text = section.text.strip()
-                if kind == "observation":
-                    text = "> " + text.replace("\n", "\n> ")
-                references = "; ".join(section.citation_labels)
-                lines.extend(["", f"{text} [{references}]" if references else text])
+    sections = [section for section in answer.sections if not section._support_only]
+    mixed = len({section.kind for section in sections}) > 1
+    previous_kind = None
+    for section in sections:
+        kind = section.kind
+        if kind != previous_kind and (kind == "observation" or mixed and previous_kind):
+            lines.extend(["", f"## {headings[kind]}"])
+        previous_kind = kind
+        text = section.text.strip()
+        if kind == "observation":
+            text = "> " + text.replace("\n", "\n> ")
+        references = " ".join(f"[{reference_numbers[label]}]" for label in section.citation_labels
+                              if label in reference_numbers and kind != "suggestion")
+        lines.extend(["", f"{text} {references}" if references else text])
+        if kind == "suggestion" and section.example.strip():
+            lines.extend(["", "**Example wording**", "", section.example.strip()])
     limitations = list(dict.fromkeys(note.strip() for note in
                                     [*answer.limitations, *[note for fact in answer.facts for note in fact.limitations]]
                                     if note.strip()))

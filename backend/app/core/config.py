@@ -75,7 +75,10 @@ class Settings(BaseSettings):
     redis_request_timeout_seconds: int = Field(default=2, alias="REDIS_REQUEST_TIMEOUT_SECONDS", ge=1, le=30)
     provider_schema_token_allowance: int = Field(default=2048, alias="PROVIDER_SCHEMA_TOKEN_ALLOWANCE", ge=2048, le=16384)
     llm_timeout_seconds: int = Field(default=30, alias="LLM_TIMEOUT_SECONDS", ge=1, le=65)
-    assistant_max_output_tokens: int = Field(default=2400, alias="ASSISTANT_MAX_OUTPUT_TOKENS", ge=1, le=8192)
+    assistant_max_output_tokens: int = Field(default=4096, alias="ASSISTANT_MAX_OUTPUT_TOKENS", ge=1, le=8192)
+    assistant_thinking_level: Literal["minimal", "low", "medium", "high"] = Field(
+        default="medium", alias="ASSISTANT_THINKING_LEVEL",
+    )
     semantic_max_output_tokens: int = Field(default=4096, alias="SEMANTIC_MAX_OUTPUT_TOKENS", ge=1, le=8192)
     semantic_timeout_seconds: int = Field(default=60, alias="SEMANTIC_TIMEOUT_SECONDS", ge=1, le=65)
     inference_deadline_grace_seconds: int = Field(default=5, alias="INFERENCE_DEADLINE_GRACE_SECONDS", ge=1, le=30)

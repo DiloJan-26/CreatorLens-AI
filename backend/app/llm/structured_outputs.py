@@ -2,7 +2,7 @@ import re
 from enum import StrEnum
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 
 ContentSlot: TypeAlias = Literal["content_1", "content_2"]
@@ -125,10 +125,12 @@ class RecommendationAnswer(BaseModel):
 
 
 class AnswerSection(BaseModel):
+    _support_only: bool = PrivateAttr(default=False)
     operation: int = Field(ge=1)
     kind: Literal["observation", "interpretation", "suggestion", "background"]
     text: str = Field(min_length=1)
     anchor: str = ""
+    example: str = Field(default="", max_length=1200, description="Original proposed wording for a suggestion.")
     citation_labels: list[str] = Field(default_factory=list)
 
     @field_validator("text")

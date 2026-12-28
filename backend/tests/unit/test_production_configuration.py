@@ -14,10 +14,29 @@ def test_approved_product_defaults_need_no_environment_overrides():
     s=Settings(_env_file=None)
     assert (s.initial_free_analyses,s.concurrent_analyses_per_user,s.assistant_admissions_per_analysis,s.semantic_attempts_per_slot)==(5,1,20,2)
     assert s.assistant_prompt_limit == 20
+    assert (s.assistant_thinking_level, s.assistant_max_output_tokens) == ("medium", 4096)
     assert (s.authenticated_requests_per_minute,s.analysis_requests_per_minute,s.paid_requests_per_minute)==(120,2,12)
     assert (s.extraction_max_video_seconds,s.extraction_max_url_bytes,s.extraction_max_response_bytes,s.extraction_timeout_seconds,s.extraction_max_concurrent_operations)==(300,2048,2097152,30,1)
     assert (s.provider_operation_ceiling_usd,s.user_budget_usd,s.global_budget_usd)==(Decimal(".05"),Decimal(".50"),Decimal("2"))
     assert s.supadata_credit_pool_cap==100 and s.supadata_credit_limit==0 and s.provider_emergency_stop
+
+
+def test_assistant_reasoning_configuration_and_admission_ceiling(monkeypatch):
+    from app.core.model_policy import model_configuration_error
+
+    monkeypatch.setenv("ASSISTANT_THINKING_LEVEL", "low")
+    settings = Settings(_env_file=None, PROVIDER_EMERGENCY_STOP=False, GEMINI_API_KEY="offline-only")
+    assert settings.assistant_thinking_level == "low"
+    assert paid_configuration(settings, "assistant") == Decimal("0.05")
+    too_low = settings.model_copy(update={"provider_operation_ceiling_usd": Decimal("0.03051")})
+    with pytest.raises(HTTPException, match="Operation ceiling"):
+        paid_configuration(too_low, "assistant")
+    assert model_configuration_error(settings) is None
+    monkeypatch.setenv("ASSISTANT_THINKING_LEVEL", "minimal")
+    assert model_configuration_error(Settings(_env_file=None, LLM_MODEL="gemini-3.8-flash"))
+    monkeypatch.setenv("ASSISTANT_THINKING_LEVEL", "unsupported")
+    with pytest.raises(ValidationError, match="ASSISTANT_THINKING_LEVEL"):
+        Settings(_env_file=None)
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "2.5", "invalid", ""])
