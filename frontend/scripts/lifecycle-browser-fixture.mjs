@@ -98,8 +98,14 @@ window.fetch=async(input,init)=>{
       status:isWorking?cancellable.job_status:"FAILED", progress_percent:100, created_at:timestamp, updated_at:timestamp,
       terminal_reason:isWorking?cancellable.terminal_reason:"failed",error_code:isWorking?cancellable.error_code:"NEEDS_RECONCILIATION"});
   }
+  const presentationStatus=/^\/api\/projects\/presentation-(ready|partial|pending)\/status$/.exec(path);
+  if(presentationStatus){
+    const state=presentationStatus[1],id="presentation-"+state;
+    return response({project_id:id,job_id:"job-"+id,status:{ready:"READY",partial:"PARTIAL_READY",pending:"INDEXING"}[state],
+      progress_percent:state==="pending"?80:100,created_at:timestamp,updated_at:timestamp});
+  }
   if(path.endsWith("/chunks"))return response({detail:"Evidence check unavailable",code:"VECTOR_STORE_UNAVAILABLE"},503);
-  if(path.endsWith("/usage"))return response({analysis_state:"failed",assistant_remaining:0});
+  if(path.endsWith("/usage"))return response({analysis_state:"failed",assistant_prompt_limit:20,assistant_remaining:15});
   if(path.endsWith("/insights/summary"))return response({detail:"Insights unavailable."},503);
   const matched=/^\/api\/projects\/([^/]+)$/.exec(path);
   if(matched){
@@ -210,10 +216,33 @@ async function main() {
   const recoveredRoute=location.pathname+location.search;
   const recoveredParams=new URLSearchParams(location.search);
   check(recoveredParams.get("project")==="submitted"&&recoveredParams.get("job")==="job-submitted"&&!recoveredParams.has("new"),"Recovered route lost the exact job");
+  await until(()=>calls.some(([method,path,search])=>method==="GET"&&path==="/api/projects/submitted/status"&&search==="?job_id=job-submitted"),
+    "Recovered terminal route did not confirm the exact job");
   const stopped=statusReads;
   await delay(1300);
   check(statusReads===stopped,"Terminal job resumed polling");
   await until(()=>text().includes("90,311"),"Retained public metrics missing");
+  const storedWarning="These may include partial results or evidence from another attempt.";
+  check(text().includes(storedWarning),"Failed attempt lost its stored-result warning");
+  for(const state of ["ready","partial"]){
+    const current="/analyze?project=presentation-"+state+"&job=job-presentation-"+state;
+    route(current,ComparisonWorkspace);
+    await until(()=>text().includes("Analysis ready")&&text().includes("90,311"),"Successful result missing for "+state);
+    check(text().includes("Content unavailable"),"Specific missing-content indicator was hidden");
+    for(const tab of ["Overview","Insights","Evidence"]){
+      const link=[...document.querySelectorAll('[aria-label="Comparison sections"] a')].find(el=>el.textContent===tab);
+      link.click();
+      await until(()=>link.getAttribute("aria-current")==="location","Could not open "+tab);
+      check(text().includes("Analysis ready")&&!text().includes(storedWarning)&&!text().includes("timing evidence")
+        &&!document.querySelector('[role="progressbar"]'),"Unexpected success presentation for "+state+" "+tab);
+    }
+    await until(()=>text().includes("Search unavailable"),"Evidence Search readiness was obscured by successful analysis");
+  }
+  route("/analyze?project=presentation-ready&job=job-presentation-ready&history=1",ComparisonWorkspace);
+  await until(()=>text().includes("Analysis ready")&&text().includes(storedWarning),"Successful historical result lost its warning");
+  route("/analyze?project=presentation-pending&job=job-presentation-pending",ComparisonWorkspace);
+  await until(()=>document.querySelector('[role="progressbar"][aria-valuenow="80"]')&&text().includes(storedWarning),"Pending progress or stored-results warning missing");
+  check(!text().includes("Analysis ready"),"Pending result shown as ready");
 
   route("/workspace",AccountWorkspace);
   route(recoveredRoute,ComparisonWorkspace);
@@ -232,7 +261,8 @@ async function main() {
   route("/chat?project=submitted",CreatorChatPage);
   await until(()=>text().includes("Evidence check unavailable"),"Unknown readiness not disclosed");
   check(!text().includes("Current evidence index verified"),"Unknown index shown as ready");
-  check(document.querySelector("textarea")&&!document.querySelector("textarea").disabled,"Canonical questions unavailable");
+  await until(()=>text().includes("15 prompts remaining")&&document.querySelector("textarea")&&!document.querySelector("textarea").disabled,
+    "Canonical questions unavailable despite a verified Assistant allowance");
 
   blockAdmission=true;
   available=4;

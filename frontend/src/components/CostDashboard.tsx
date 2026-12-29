@@ -151,7 +151,7 @@ function AccountCostDashboard({initialScope = "account", initialProjectId}: Dash
         />
         <div className="engineering-meta flex flex-wrap gap-3 justify-between items-center">
           <p className="muted text-sm">
-            {projectId ? `Selected comparison ${shortId(projectId)}` : "All my comparisons"}
+            {projectId ? `Selected comparison ${shortId(projectId)}` : "All comparisons"}
           </p>
           {isLoading ? (
             <span role="status" className="muted text-sm">
@@ -165,17 +165,14 @@ function AccountCostDashboard({initialScope = "account", initialProjectId}: Dash
         </div>
         <div className="obs-operation-filter" role="group" aria-label="Observability scope">
           <button type="button" aria-pressed={scope === "comparison"} disabled={!comparisonId} onClick={()=>switchScope("comparison")}>Selected comparison</button>
-          <button type="button" aria-pressed={scope === "account"} onClick={()=>switchScope("account")}>All my comparisons</button>
+          <button type="button" aria-pressed={scope === "account"} onClick={()=>switchScope("account")}>All comparisons</button>
         </div>
         <div className="obs-operation-filter" role="group" aria-label="Operation filter">
-          {([[null,"All operations"],["rag_assistant_generation","RAG Assistant"],["deterministic_metric_answer","Metric answers"],["diagnostic_generation","LLM checks"],["semantic_feature_extraction","Semantic analysis"]] as const).map(([value,label])=><button type="button" key={value??"all"} aria-pressed={operationType===value} onClick={()=>{
+          {([[null,"All operations"],["rag_assistant_generation","RAG Assistant"],["deterministic_metric_answer","Metric answers"],["diagnostic_generation","LLM checks"]] as const).map(([value,label])=><button type="button" key={value??"all"} aria-pressed={operationType===value} onClick={()=>{
             if(value===operationType)return;
             clearScope(); setOperationType(value);
           }}>{label}</button>)}
         </div>
-        {operationType === "semantic_feature_extraction" && (
-          <p className="muted text-sm">Historical operations only. Semantic generation is retired. Current Insights use deterministic evidence.</p>
-        )}
         {error ? <ErrorBanner message={error} onRetry={loadMetrics} /> : null}
 
         {isLoading && !metrics ? (
@@ -748,7 +745,12 @@ export function OperationCoverage({metrics}: {metrics: CostMetricsResponse}) {
   const coverage=totals.verified_pricing_coverage;
   const noModelCalls = totals.model_invocations === 0 && !!totals.deterministic_operations && !totals.legacy_invocation_unknown;
   const percent=coverage != null && Number.isFinite(coverage) ? Math.round(coverage*100) : null;
-  const latencies=Object.entries(metrics.analytics?.latencies ?? {});
+  const calls = totals.model_invocations;
+  const coveredCalls = totals.complete_model_calls != null && totals.partial_model_calls != null
+    ? totals.complete_model_calls + totals.partial_model_calls : null;
+  const anyEstimatePercent = calls != null && calls > 0 && coveredCalls != null
+    && coveredCalls >= 0 && coveredCalls <= calls ? Math.round(coveredCalls / calls * 100) : null;
+  const latencies=Object.entries(metrics.analytics?.latencies ?? {}).filter(([name]) => name !== "semantic_inference");
   const maxMean=Math.max(1,...latencies.map(([,value]) => value.mean_ms ?? 0));
   return <div className="obs-health-grid">
     <section className="observability-panel obs-pricing-coverage" aria-label="Pricing coverage">
@@ -758,6 +760,7 @@ export function OperationCoverage({metrics}: {metrics: CostMetricsResponse}) {
         <div><span className="obs-key obs-input">Complete estimates</span><strong>{formatInteger(totals.complete_model_calls)}</strong></div>
         <div><span className="obs-key obs-warning">Partial estimates</span><strong>{formatInteger(totals.partial_model_calls)}</strong></div>
         <div><span>Unpriced model calls</span><strong>{formatInteger(totals.unpriced_model_calls)}</strong></div>
+        <div><span>Complete or partial estimate</span><strong>{anyEstimatePercent == null ? "Not measured" : `${anyEstimatePercent}%`}</strong></div>
       </div></div>
       <div className="obs-coverage-footer"><div><strong>{formatInteger(totals.deterministic_operations)}</strong><span>Deterministic</span></div><div><strong>{formatInteger(totals.legacy_invocation_unknown)}</strong><span>Unknown calls</span></div><div><strong>{formatInteger(totals.legacy_estimate_events)}</strong><span>Unverified estimates</span></div></div>
     </section>

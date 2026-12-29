@@ -235,9 +235,6 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
   const results = Boolean(stored?.content_items.length);
   const status = ingestionStatus?.project_id === projectId ? ingestionStatus : null;
   const completed = status?.status === "READY" || status?.status === "PARTIAL_READY";
-  const message = historical || status?.status === "FAILED" || !completed
-    ? "Showing stored project results. These may include partial results or evidence from another attempt."
-    : "Showing the public metrics and evidence currently stored for this project.";
   const currentUrl = projectId ? `/analyze?${new URLSearchParams({
     project: projectId, ...(jobId ? {job:jobId} : {}), ...(historical ? {history:"1"} : {}),
   })}` : "/analyze";
@@ -282,7 +279,7 @@ function Comparison({ owner, selectedProject, selectedJob, newComparison, histor
       {status && !isTerminal(status.status) && <p className="muted text-sm">Open <Link href="/workspace">Workspace</Link> for available analysis actions.</p>}
     </div>
     {results && stored && <>
-      <Notice>{message}</Notice>
+      {(historical || !completed) && <Notice>Showing stored project results. These may include partial results or evidence from another attempt.</Notice>}
       <nav className="section-tabs" aria-label="Comparison sections">
         {[["overview","Overview"],["insights","Insights"],["evidence","Evidence"]].map(([id,label])=>
           <a key={id} href={`#${id}`} aria-current={activeTab===id?"location":undefined}>{label}</a>)}
