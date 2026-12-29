@@ -34,6 +34,8 @@ COPY --from=deps /usr/local/bin /usr/local/bin
 
 # Copy application source
 COPY app/ app/
+# The evaluation source fingerprint includes this file in both environments.
+COPY requirements.txt .
 COPY alembic.ini .
 COPY alembic/ alembic/
 

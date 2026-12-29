@@ -40,6 +40,23 @@ jobs:
           context: ./backend
           file: ./backend/Dockerfile
           push: false
+          load: true
           tags: creatorlens-backend:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Check evaluation source fingerprint in the runtime image
+        run: |
+          docker run --rm -i --network none \
+            --volume "$GITHUB_WORKSPACE/backend:/checkout:ro" \
+            --entrypoint python creatorlens-backend:ci -B - <<'PY'
+          from pathlib import Path
+          from app.evaluations import publication
+
+          runtime = publication.source_fingerprint()
+          publication.BACKEND = Path("/checkout")
+          checkout = publication.source_fingerprint()
+          if runtime != checkout:
+              raise SystemExit(f"Evaluation source mismatch: image {runtime}, checkout {checkout}")
+          print(f"Evaluation source fingerprint matches: {runtime}")
+          PY

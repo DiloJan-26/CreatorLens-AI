@@ -56,9 +56,25 @@ try {
  await page.screenshot({path:path.join(temp,'evaluations-desktop.png'),fullPage:true});
  await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.screenshot({path:path.join(temp,'evaluations-mobile.png'),fullPage:true});
- await page.evaluate(()=>window.fixture.mode='error');await page.getByRole('button',{name:'Refresh results',exact:true}).click();await page.getByRole('alert').waitFor();
+ const refresh=page.getByRole('button',{name:'Refresh published results',exact:true});
+ await page.evaluate(()=>{
+  const previous=window.fixture.runs[0];
+  const fresh={...previous,id:'fresh-run',source_status:'current',created_at:'2026-12-29T10:00:00Z',
+   completed_at:'2026-12-29T10:01:00Z',publication:{...previous.publication,source_commit:'d'.repeat(40)}};
+  window.fixture.details[fresh.id]={...window.fixture.details[previous.id],run:fresh};
+  window.fixture.runs.unshift(fresh);
+ });
+ await refresh.click();
+ await page.getByText('Current backend source',{exact:true}).waitFor();
+ await page.getByText('Different backend source',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'View latest run',exact:true}).click();
+ await page.getByText('Matches current backend',{exact:true}).waitFor();
+ await page.getByText('Offline / no provider inference',{exact:true}).waitFor();
+ await page.getByRole('button').filter({has:page.getByText('Different source',{exact:true})}).click();
+ await page.getByText('Different backend source',{exact:true}).waitFor();
+ await page.evaluate(()=>window.fixture.mode='error');await refresh.click();await page.getByRole('alert').waitFor();
  assert((await page.getByRole('alert').textContent()).includes('Showing previously loaded results'));
- await page.evaluate(()=>window.fixture.mode='empty');await page.getByRole('button',{name:'Refresh results',exact:true}).click();await page.getByRole('heading',{name:'No evaluation published',exact:true}).waitFor();
+ await page.evaluate(()=>window.fixture.mode='empty');await refresh.click();await page.getByRole('heading',{name:'No evaluation published',exact:true}).waitFor();
  assert.equal(await page.getByText('Different backend source',{exact:true}).count(),0);assert.equal(await page.getByRole('heading',{name:'Case results',exact:true}).count(),0);
  assert.equal(await page.getByRole('heading',{name:'Available evaluation suites',exact:true}).count(),1);
  await page.screenshot({path:path.join(temp,'evaluations-empty-mobile.png'),fullPage:true});

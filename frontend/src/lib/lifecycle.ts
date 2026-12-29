@@ -9,7 +9,7 @@ const stages: Record<IngestionJobStatus, string> = {
   EMBEDDING: "Preparing the search index",
   INDEXING: "Verifying the search index",
   READY: "Analysis ready",
-  PARTIAL_READY: "Analysis ready with limitations",
+  PARTIAL_READY: "Analysis ready",
   FAILED: "Analysis interrupted",
 };
 

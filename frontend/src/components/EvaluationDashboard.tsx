@@ -35,12 +35,14 @@ export function EvaluationDashboard(){
   return()=>{active=false;clearTimeout(timer);};
  },[selectedId,refreshVersion]);
  const selected=runs.find(r=>r.id===selectedId)??null;
+ const latest=runs[0];
  const activeDetail=detail?.run.id===selectedId?detail:null;
  return <main className="page-container engineering-view evaluation-dashboard"><div className="mx-auto max-w-7xl space-y-6">
-  <PageHeading eyebrow="Engineering / Read-only" title="RAG Evaluation" icon="shield" action={<div className="engineering-header-actions"><button className="button-secondary" onClick={()=>void refresh()} disabled={loading}><Icon name="refresh" size={15}/>{loading?"Refreshing...":"Refresh results"}</button><EngineeringLockButton/></div>}/>
+  <PageHeading eyebrow="Engineering / Read-only" title="RAG Evaluation" icon="shield" action={<div className="engineering-header-actions"><button className="button-secondary" onClick={()=>void refresh()} disabled={loading}><Icon name="refresh" size={15}/>{loading?"Refreshing...":"Refresh published results"}</button><EngineeringLockButton/></div>}/>
   {error&&<p role="alert" className="notice notice-error">{error}{runs.length>0?" Showing previously loaded results.":""}</p>}
   {loading&&!runs.length?<p role="status" className="ui-panel">Loading evaluation results...</p>:!selected&&!error?<EvaluationEmptyState/>:null}
   {selected&&<>
+   {latest && latest.id!==selected.id && <button type="button" className="button-secondary" onClick={()=>setSelectedId(latest.id)}>View latest run</button>}
    <EvaluationRunView run={activeDetail?.run??selected}/>
    <div className="engineering-grid"><EvaluationMeasurements run={activeDetail?.run??selected}/><EvaluationHistory runs={runs} selectedId={selectedId} onSelect={setSelectedId}/></div>
    {detailError?<p role="alert" className="notice notice-error">Case results could not be loaded: {detailError}</p>:detailLoading?<p role="status" className="ui-panel">Loading case results...</p>:activeDetail?<EvaluationCaseResults key={activeDetail.run.id} detail={activeDetail}/>:null}
@@ -94,7 +96,7 @@ export function EvaluationMeasurements({run}:{run:EvaluationRunSummary}){
 }
 
 export function EvaluationHistory({runs,selectedId,onSelect}:{runs:EvaluationRunSummary[];selectedId:string|null;onSelect:(id:string)=>void}){
- return <section className="ui-panel"><h2 className="text-lg font-semibold">Run history</h2><div className="evaluation-history mt-4">{runs.map(run=><button key={run.id} type="button" aria-pressed={run.id===selectedId} onClick={()=>onSelect(run.id)}><div className="flex flex-wrap items-start justify-between gap-2"><div><span className="signal-label">{family(run)}</span><h3>{datasetName(run.dataset_name)}</h3></div><RunBadge run={run}/></div><p className="muted text-xs mt-2">v{run.dataset_version} / {date(run.completed_at??run.created_at)}</p><p className="text-sm mt-2">{run.passed_cases} passed / {run.failed_cases} failed / {run.skipped_cases??0} skipped</p></button>)}</div></section>;
+ return <section className="ui-panel"><h2 className="text-lg font-semibold">Run history</h2><div className="evaluation-history mt-4">{runs.map(run=><button key={run.id} type="button" aria-pressed={run.id===selectedId} onClick={()=>onSelect(run.id)}><div className="flex flex-wrap items-start justify-between gap-2"><div><span className="signal-label">{family(run)}</span><h3>{datasetName(run.dataset_name)}</h3></div><RunBadge run={run}/></div><p className="muted text-xs mt-2">v{run.dataset_version} / {date(run.completed_at??run.created_at)}</p><p className="muted text-xs">{run.source_status==="current"?"Current backend source":run.source_status==="different"?"Different source":"Source unverified"}</p><p className="text-sm mt-2">{run.passed_cases} passed / {run.failed_cases} failed / {run.skipped_cases??0} skipped</p></button>)}</div></section>;
 }
 
 export function EvaluationCaseResults({detail}:{detail:EvaluationRunDetail}){

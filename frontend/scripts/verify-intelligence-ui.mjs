@@ -66,9 +66,9 @@ const semantic = render(SemanticAnalysisPanel, { projectId: "synthetic-ui", slot
 assert(semantic.includes("Creative review") && !semantic.includes("<details") && !semantic.includes("Review this video"));
 const {IngestionProgressPanel}=load(path.join(sourceRoot,"components/IngestionProgressPanel.tsx"));
 const status={job_id:"synthetic-job",status:"PARTIAL_READY",progress_percent:100,retry_count:0};
-assert.equal(render(IngestionProgressPanel,{status:{...status,status:"READY"},isPolling:false}),"");
 const partialProgress=render(IngestionProgressPanel,{status,isPolling:false});
-assert(partialProgress.includes("ready with limitations")&&partialProgress.includes("timing evidence")&&!partialProgress.includes("100%"));
+assert.equal(render(IngestionProgressPanel,{status:{...status,status:"READY"},isPolling:false}),partialProgress);
+assert(partialProgress.includes("Analysis ready")&&!partialProgress.includes("timing evidence")&&!partialProgress.includes("100%")&&!partialProgress.includes('role="progressbar"'));
 for(const [terminal_reason,label] of [["failed","interrupted"],["cancelled","cancelled"],["expired","expired"]]){
   const stopped=render(IngestionProgressPanel,{status:{...status,status:"FAILED",terminal_reason},isPolling:false});
   assert(stopped.includes("Analysis "+label)&&!stopped.includes("100%")&&!stopped.includes('role="progressbar"'));
@@ -250,8 +250,18 @@ const historicalHealth=render(ReliabilityPanels,{metrics:{...telemetry,analytics
 assert(historicalHealth.includes('Outcomes not recorded.')&&!historicalHealth.includes('0.0% failed'));
 const latencyCoverage=render(OperationCoverage,{metrics:telemetry});
 assert(latencyCoverage.includes('Pricing coverage')&&latencyCoverage.includes('Latency by stage'));
-assert(latencyCoverage.includes('9.32 s')&&latencyCoverage.includes('Semantic analysis'));
+assert(latencyCoverage.includes('9.32 s')&&!latencyCoverage.includes('Semantic analysis'));
 assert(latencyCoverage.includes('100%')&&latencyCoverage.includes('Samples'));
+const pricingCases=[
+  {model_invocations:22,complete_model_calls:3,partial_model_calls:15,unpriced_model_calls:4,verified_pricing_coverage:3/22,primary:'14%',secondary:'82%'},
+  {model_invocations:14,complete_model_calls:0,partial_model_calls:14,unpriced_model_calls:0,verified_pricing_coverage:0,primary:'0%',secondary:'100%'},
+  {model_invocations:0,complete_model_calls:0,partial_model_calls:0,unpriced_model_calls:0,verified_pricing_coverage:null,primary:'—',secondary:'Not measured'},
+];
+for(const {primary,secondary,...counts} of pricingCases){
+  const coverage=render(OperationCoverage,{metrics:{...telemetry,totals:{...telemetry.totals,...counts}}});
+  assert(coverage.includes(`<strong>${primary}</strong>`));
+  assert(coverage.includes(`<span>Complete or partial estimate</span><strong>${secondary}</strong>`));
+}
 assert(!latencyCoverage.includes('4 samples / mean')&&!latencyCoverage.includes('Operation mix and daily reported activity'));
 const usageChart=render(UsagePanel,{metrics:telemetry});assert(usageChart.includes('6,803')&&usageChart.includes('946')&&usageChart.includes('Operation mix')&&usageChart.includes('Recent activity'));
 assert(!usageChart.includes('<pre'));

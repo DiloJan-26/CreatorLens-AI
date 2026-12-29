@@ -17,7 +17,7 @@ const entry=write('entry.tsx',`
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {CostDashboard} from '${components}/CostDashboard';
 import {observabilityFixture} from '${path.join(root,'scripts/observability-fixture.mjs').replaceAll('\\','/')}';
-window.fixture={user:'owner-a',metrics:observabilityFixture(),responses:Object.fromEntries(['rag_assistant_generation','deterministic_metric_answer','diagnostic_generation','semantic_feature_extraction'].map(type=>[type,observabilityFixture(type)])),projects:[],filters:[],reads:0,inference:0,fail:false};
+window.fixture={user:'owner-a',metrics:observabilityFixture(),responses:Object.fromEntries(['rag_assistant_generation','deterministic_metric_answer','diagnostic_generation'].map(type=>[type,observabilityFixture(type)])),projects:[],filters:[],reads:0,inference:0,fail:false};
 const root=createRoot(document.getElementById('root'));
 window.fixture.switchAccount=id=>{window.fixture.user=id;root.render(<CostDashboard/>);};
 root.render(<CostDashboard/>);
@@ -37,7 +37,7 @@ try {
  await page.getByRole('heading',{name:'Latency by stage',exact:true}).waitFor();
  const scopes=page.getByRole('group',{name:'Observability scope'});
  const comparison=scopes.getByRole('button',{name:'Selected comparison',exact:true});
- const accountScope=scopes.getByRole('button',{name:'All my comparisons',exact:true});
+ const accountScope=scopes.getByRole('button',{name:'All comparisons',exact:true});
  assert.equal(await accountScope.getAttribute('aria-pressed'),'true');
  assert.deepEqual(await page.evaluate(()=>window.fixture.projects),[null]);
  assert(await page.getByRole('button',{name:'Check LLM availability',exact:true}).isDisabled());
@@ -52,7 +52,7 @@ try {
  await comparison.click();
  await page.getByText('Latest run traced',{exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>window.fixture.inference),0);
- assert.equal(await page.locator('.obs-latency-table tbody tr').count(),6);
+ assert.equal(await page.locator('.obs-latency-table tbody tr').count(),5);
  assert.equal(await page.locator('.obs-latency-table tr').filter({hasText:'Model inference'}).locator('td').last().textContent(),'1');
  assert.equal(await page.locator('.engineering-stat').filter({hasText:'Mean model latency'}).locator('.stat-value').textContent(),'9.32 s');
  assert.equal(await page.locator('.obs-activity-day').count(),2);
@@ -67,6 +67,7 @@ try {
  await page.waitForFunction(()=>window.fixture.filters.at(-1)==='deterministic_metric_answer');
  await page.locator('.engineering-stat').filter({hasText:'Inference estimate'}).getByText('$0.00',{exact:true}).waitFor();
  await page.locator('.engineering-stat').filter({hasText:'Mean model latency'}).getByText('Not applicable',{exact:true}).waitFor();
+ await page.getByText('Complete or partial estimate',{exact:true}).locator('..').getByText('Not measured',{exact:true}).waitFor();
  assert.equal(await page.locator('.obs-latency-table tr').filter({hasText:'Model inference'}).locator('td').last().textContent(),'0');
  assert.equal(await page.locator('.obs-run-inspector').getByText('Deterministic answer',{exact:true}).count(),1);
  await page.getByRole('group',{name:'Operation filter'}).getByRole('button',{name:'All operations',exact:true}).click();
@@ -93,28 +94,52 @@ try {
  await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.screenshot({path:path.join(temp,'observability-mobile.png'),fullPage:true});
  const filter=page.getByRole('group',{name:'Operation filter'});
+ assert.deepEqual(await filter.getByRole('button').allTextContents(),['All operations','RAG Assistant','Metric answers','LLM checks']);
+ await page.evaluate(()=>{
+  const metrics=window.fixture.metrics;
+  metrics.runs.push({...metrics.runs[0],id:'historic-semantic-run',operation_type:'semantic_feature_extraction'});
+  metrics.analytics.operations.semantic_feature_extraction=1;
+  metrics.analytics.latencies.semantic_inference={samples:1,mean_ms:600,p50_ms:600,p95_ms:600};
+  Object.assign(metrics.totals,{total_operations:3,model_invocations:2,complete_model_calls:2});
+ });
  for(const scope of [comparison,accountScope]){
   await scope.click();
-  await filter.getByRole('button',{name:'LLM checks',exact:true}).click();
+  for(const [label,operation] of [['RAG Assistant','rag_assistant_generation'],['Metric answers','deterministic_metric_answer'],['LLM checks','diagnostic_generation']]){
+   await filter.getByRole('button',{name:label,exact:true}).click();
+   await page.waitForFunction(type=>window.fixture.filters.at(-1)===type,operation);
+   await page.locator('.engineering-stat').filter({hasText:'Application operations'}).locator('.stat-value').getByText('1',{exact:true}).waitFor();
+  }
   await page.locator('.obs-operation-list').getByText('LLM availability checks',{exact:true}).waitFor();
-  await filter.getByRole('button',{name:'Semantic analysis',exact:true}).click();
-  await page.getByText(/Semantic generation is retired/).waitFor();
-  await page.locator('.engineering-stat').filter({hasText:'Application operations'}).locator('.stat-value').getByText('0',{exact:true}).waitFor();
+  await filter.getByRole('button',{name:'All operations',exact:true}).click();
+  await page.locator('.obs-operation-list').getByText('Semantic analysis',{exact:true}).waitFor();
+  assert.equal(await page.locator('.obs-latency-table').getByText('Semantic analysis',{exact:true}).count(),0);
+  assert.equal(await page.getByText(/Semantic generation is retired/).count(),0);
+  if(scope===comparison) await page.getByRole('button').filter({hasText:'Semantic analysis'}).waitFor();
+  else assert.equal(await inspector.count(),0);
  }
  await comparison.click();
- await filter.getByRole('button',{name:'All operations',exact:true}).click();
- await page.locator('.engineering-stat').filter({hasText:'Application operations'}).locator('.stat-value').getByText('2',{exact:true}).waitFor();
+ await page.locator('.engineering-stat').filter({hasText:'Application operations'}).locator('.stat-value').getByText('3',{exact:true}).waitFor();
  await page.evaluate(()=>{
   const totals=window.fixture.metrics.totals;
   Object.assign(totals,{estimated_cost_usd:null,priced_subtotal_usd:'0.0179475',cost_status:'partial',
-   verified_pricing_coverage:0,complete_model_calls:0,partial_model_calls:15,unpriced_model_calls:1,model_invocations:16});
+   verified_pricing_coverage:3/22,complete_model_calls:3,partial_model_calls:15,unpriced_model_calls:4,model_invocations:22});
+  Object.assign(window.fixture.responses.rag_assistant_generation.totals,{estimated_cost_usd:null,priced_subtotal_usd:'0.0179475',cost_status:'partial',
+   verified_pricing_coverage:0,complete_model_calls:0,partial_model_calls:14,unpriced_model_calls:0,model_invocations:14});
  });
  await page.getByRole('button',{name:'Refresh telemetry',exact:true}).click();
  await page.locator('.engineering-stat').filter({hasText:'Partial inference estimate'}).getByText('$0.0179475',{exact:true}).waitFor();
  const pricing=page.getByRole('region',{name:'Pricing coverage'});
- await pricing.getByText('0%',{exact:true}).waitFor();
+ await pricing.getByText('14%',{exact:true}).waitFor();
+ const anyEstimate=pricing.getByText('Complete or partial estimate',{exact:true}).locator('..');
+ await anyEstimate.getByText('82%',{exact:true}).waitFor();
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await pricing.getByText('Partial estimates',{exact:true}).locator('..').getByText('15',{exact:true}).waitFor();
- await pricing.getByText('Unpriced model calls',{exact:true}).locator('..').getByText('1',{exact:true}).waitFor();
+ await pricing.getByText('Unpriced model calls',{exact:true}).locator('..').getByText('4',{exact:true}).waitFor();
+ await filter.getByRole('button',{name:'RAG Assistant',exact:true}).click();
+ await pricing.getByText('0%',{exact:true}).waitFor();
+ await anyEstimate.getByText('100%',{exact:true}).waitFor();
+ await filter.getByRole('button',{name:'All operations',exact:true}).click();
+ await anyEstimate.getByText('82%',{exact:true}).waitFor();
  await page.evaluate(()=>{window.fixture.metrics.totals.estimated_cost_usd=null;window.fixture.metrics.totals.priced_subtotal_usd='0';window.fixture.metrics.totals.cost_status='unavailable';window.fixture.metrics.totals.pricing_coverage=null;window.fixture.metrics.totals.verified_pricing_coverage=null;});
  await page.getByRole('button',{name:'Refresh telemetry',exact:true}).click();
  await page.locator('.engineering-stat').filter({hasText:'Inference estimate'}).getByText('Unavailable',{exact:true}).waitFor();

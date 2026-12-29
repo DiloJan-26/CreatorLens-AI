@@ -45,6 +45,25 @@ def test_source_fingerprint_ignores_secrets_and_runtime_but_detects_code(tmp_pat
     source.write_text("x=2");assert pub.source_fingerprint()!=first
 
 
+def test_runtime_source_parity_includes_requirements(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    runtime = tmp_path / "runtime"
+    for root in (checkout, runtime):
+        (root / "app").mkdir(parents=True)
+        (root / "app/main.py").write_bytes(b"x=1\n")
+    (checkout / "requirements.txt").write_bytes(b"dependency==1\r\n")
+    monkeypatch.setattr(pub, "BACKEND", checkout)
+    expected = pub.source_fingerprint()
+
+    monkeypatch.setattr(pub, "BACKEND", runtime)
+    requirements = runtime / "requirements.txt"
+    assert pub.source_fingerprint() != expected
+    requirements.write_bytes(b"dependency==1\n")
+    assert pub.source_fingerprint() == expected
+    requirements.write_bytes(b"dependency==2\n")
+    assert pub.source_fingerprint() != expected
+
+
 @pytest.mark.parametrize("sha",["latest","abc","g"*40,"0"*39])
 def test_source_commit_identifiers_are_exact(sha):
     with pytest.raises(ValueError):pub.source_identity(sha)
